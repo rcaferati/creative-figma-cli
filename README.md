@@ -21,6 +21,38 @@ creative-figma guide
 
 The guide works offline and leaves Figma closed. It returns JSON with the workflow, the example recipe path and its hash. Run `creative-figma --version` to check the installed version.
 
+### Give your agent the skill
+
+Install the CLI above first. Pick **one** method per agent. Each uses the same [Creative Figma skill](skills/creative-figma/SKILL.md) to plan a change, apply it once and check the result. If your agent already has the skill, skip this step.
+
+**Claude Code** · Add the Caferati marketplace and install the plugin from your terminal.
+
+```sh
+claude plugin marketplace add rcaferati/creative-figma-cli
+claude plugin install creative-figma@caferati
+```
+
+**Codex** · Use a current Codex CLI with `codex plugin` support.
+
+```sh
+codex plugin marketplace add rcaferati/creative-figma-cli
+codex plugin add creative-figma@caferati
+```
+
+**Cursor and other agents** · Run the [Agent Skills installer](https://github.com/vercel-labs/skills) from your project.
+
+```sh
+npx skills add rcaferati/creative-figma-cli --skill creative-figma -a cursor
+```
+
+Replace `cursor` with `github-copilot`, `gemini-cli`, `opencode`, `windsurf`, `cline`, `amp`, `antigravity`, `claude-code` or `codex`. You can also [install the bundled skill offline](docs/first-session.md#before-opening-figma).
+
+Start a new session and try this prompt before connecting Figma.
+
+> Use Creative Figma CLI to run the offline guide and explain how you would verify a change. Keep Figma closed.
+
+Installing the skill leaves [your authorization mode](#choose-how-the-agent-can-write) unchanged.
+
 ## Propose your first two posters
 
 **On macOS**, follow the [Desktop setup guide](docs/local.md#one-time-setup) for permissions. In Figma Desktop, open a blank, single-page Design file named **My design**. Make sure no other tab has that name. Leave the file selected and visible behind your terminal. Run each command separately.

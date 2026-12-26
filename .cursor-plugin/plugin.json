@@ -1,0 +1,13 @@
+{
+  "name": "creative-figma",
+  "displayName": "Creative Figma CLI",
+  "version": "0.1.1",
+  "description": "Use Creative Figma CLI to draw editable designs, revise layers and verify every write independently. Requires the creative-figma command.",
+  "author": {
+    "name": "Rafael Caferati"
+  },
+  "homepage": "https://github.com/rcaferati/creative-figma-cli#readme",
+  "repository": "https://github.com/rcaferati/creative-figma-cli",
+  "license": "MIT",
+  "keywords": ["figma", "design", "cli", "cape"]
+}

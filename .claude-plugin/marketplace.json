@@ -1,0 +1,23 @@
+{
+  "name": "caferati",
+  "owner": {
+    "name": "Rafael Caferati"
+  },
+  "metadata": {
+    "description": "Design tools and agent skills from Rafael Caferati."
+  },
+  "plugins": [
+    {
+      "name": "creative-figma",
+      "source": "./skills",
+      "strict": false,
+      "skills": ["./creative-figma"],
+      "version": "0.1.1",
+      "description": "Use Creative Figma CLI to draw editable designs, revise layers and verify every write independently. Requires the creative-figma command.",
+      "homepage": "https://github.com/rcaferati/creative-figma-cli#readme",
+      "repository": "https://github.com/rcaferati/creative-figma-cli",
+      "license": "MIT",
+      "keywords": ["figma", "design", "cli", "cape"]
+    }
+  ]
+}

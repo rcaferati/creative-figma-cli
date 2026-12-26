@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "creative-figma",
+  "version": "0.1.1",
+  "description": "Use Creative Figma CLI to draw editable designs, revise layers and verify every write independently. Requires the creative-figma command.",
+  "author": {
+    "name": "Rafael Caferati"
+  },
+  "homepage": "https://github.com/rcaferati/creative-figma-cli#readme",
+  "repository": "https://github.com/rcaferati/creative-figma-cli",
+  "license": "MIT",
+  "keywords": ["figma", "design", "cli", "cape"],
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "Creative Figma CLI",
+        "shortDescription": "Draw editable Figma designs and verify changes",
+        "category": "Design",
+        "defaultPrompt": [
+          "Use Creative Figma CLI to explain the offline workflow without opening Figma."
+        ]
+      }
+    }
+  }
+}

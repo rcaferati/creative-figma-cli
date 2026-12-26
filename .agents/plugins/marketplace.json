@@ -1,0 +1,20 @@
+{
+  "name": "caferati",
+  "interface": {
+    "displayName": "Caferati"
+  },
+  "plugins": [
+    {
+      "name": "creative-figma",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Design"
+    }
+  ]
+}
