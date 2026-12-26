@@ -52,6 +52,9 @@ const hints = {
   'swift-build-failed': 'The Swift compiler failed before launch. Check your compiler and macOS SDK versions, then run creative-figma health.',
   'accessibility-required': 'In System Settings → Privacy & Security → Accessibility, allow the app running this command. Return here and rerun setup.',
   'expected-one-figma': 'Open one instance of Figma Desktop with English menus and a Design file, then return to the terminal.',
+  'figma-foreground': 'Wait until Figma is inactive for the initial setup check.',
+  'figma-hidden': 'The Figma window is hidden. Setup needs an accessible editor window.',
+  'window-minimized': 'The Figma window is minimized. Setup needs an accessible editor window.',
   'inactive-window-required': 'Close any open Figma dialog. Keep the Mac unlocked and Figma visible, unminimized and in the background. Return to the terminal before rerunning setup.',
   'bridge-registration-required': registration,
   'registration-conflict': 'A different or duplicate Creative Figma Bridge was detected. Check the development plugins and their manifest paths.',
@@ -89,6 +92,7 @@ export function setupHint(code) {
 }
 
 function desktopIssue(desktop) {
+  if (['figma-foreground', 'figma-hidden', 'window-minimized'].includes(desktop.reason)) return desktop.reason
   if (desktop.inactive === false || desktop.reason === 'inactive-window-required') return 'inactive-window-required'
   if (desktop.accessibility === false) return 'accessibility-required'
   if (desktop.menuBusy) return 'menu-busy'

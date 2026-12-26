@@ -524,7 +524,7 @@ test('only the guarded setup import can switch apps, with no pointer or keyboard
   assert.equal(swift.match(/\.activate\(/g)?.length, 2)
   assert.equal(swift.match(/foregroundImport\(\)/g)?.length, 2)
   assert.match(dispatch, /if !importing \{ return run\(state\) \}\s+return foregroundImport\(\)/)
-  assert.match(swift, /registered\(\), validTarget\(\), pipeStatus\(\) == 0/)
+  assert.match(swift, /registered\(\), validTarget\(\), !incompleteAX, pipeStatus\(\) == 0/)
   assert.match(swift, /"AXPress" as CFString/)
   assert.match(swift, /let commands = \["Read only", "Pair"\]/)
   assert.match(swift, /if let prior = pinned, actual != prior/)
@@ -634,6 +634,10 @@ test('native guards check registration, idle bridge files, windows, tabs and fil
     names["copy"] = "Poster"
     groups[window] = ["tab", "copy"]
     precondition(tabState() == .conflict)
+    groups[window] = ["copy"]
+    selected = ["copy"]
+    precondition(tabState() == .conflict)
+    selected = ["tab"]
     groups[window] = ["tab"]
     windows.append("other")
     names["other"] = "Poster"
@@ -713,5 +717,93 @@ test('native guards check registration, idle bridge files, windows, tabs and fil
   `
   execFileSync('/usr/bin/swift', ['-module-cache-path', join(root, 'modules'), '-'], {
     input: code, timeout: 180_000
+  })
+})
+
+test('passive health distinguishes foreground, hidden, minimized, modal, ambiguous and lost windows', {
+  skip: process.platform !== 'darwin'
+}, t => {
+  const source = readFileSync(new URL('../desktop/background.swift', import.meta.url), 'utf8')
+  const fragment = (start, end) => {
+    const part = source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)))
+    assert.ok(part.startsWith(start))
+    assert.doesNotMatch(part, /AXUIElement(?:PerformAction|SetAttributeValue)|NSWorkspace|AXIsProcessTrusted|import /)
+    return part
+  }
+  const code = `
+    import Foundation
+    ${fragment('struct Target', 'let reporting =')}
+    ${fragment('struct SetupFocus {', 'var focus = SetupFocus')}
+    struct App {
+      let processIdentifier: pid_t
+      var isHidden = false, isActive = false, isTerminated = false
+    }
+    struct Workspace { var frontmostApplication: App? }
+    var app = App(processIdentifier: 2), ws = Workspace(frontmostApplication: App(processIdentifier: 1))
+    var focus = SetupFocus(caller: 1, editor: 2, importing: false)
+    let root = "application", originalMain = "window", window = originalMain, command = "Health"
+    let reporting = "reporting", originalTitle = "Private title"
+    let target = Target(title: originalTitle, fileKey: nil)
+    var minimized: Bool? = false, focused = window, sheets: [String] = []
+    var result: [String: Any] = [:]
+    enum TabState { case selected, missing, conflict }
+    var selection = TabState.selected
+    func tabState() -> TabState { selection }
+    func registrationState() -> String { "ready" }
+    func identity() -> String { "matching" }
+    func CFEqual(_ a: String, _ b: String) -> Bool { a == b }
+    func title(_ node: String) -> String { originalTitle }
+    func child(_ node: String, _ name: String) -> String? { name == "AXFocusedWindow" ? focused : window }
+    func attribute(_ node: String, _ name: String) -> Any? { name == "AXMinimized" ? minimized : false }
+    func pickerSheets() -> [String] { sheets }
+    func idleEditor(_ items: [String]) -> Bool { sheets.isEmpty }
+    func controls(_ node: String) -> [String] { ["popup"] }
+    func initialControls(settle: Bool) -> [String]? { controls(window) }
+    func canPress(_ item: String) -> Bool { true }
+    func fail(_ reason: String) -> Never { fatalError(reason) }
+    func emit(_ line: String) {
+      precondition(line.hasPrefix("HEALTH ") && !line.contains(originalTitle))
+      result = try! JSONSerialization.jsonObject(with: Data(line.dropFirst(7).utf8)) as! [String: Any]
+    }
+    ${fragment('func windowIssue()', 'func registrationState()').replace('CFRunLoopRunInMode(.defaultMode, 0, false)', '')}
+    ${fragment('func health()', 'func pipeStatus(')}
+    func check(_ reason: String?) {
+      health()
+      precondition(result["ready"] as? Bool == (reason == nil))
+      precondition(result["reason"] as? String == reason)
+      precondition(result["menuBusy"] as? Bool == (reason == "menu-busy"))
+      precondition(result["inactive"] as? Bool == background())
+    }
+    check(nil)
+    app.isActive = true
+    check("figma-foreground")
+    app.isActive = false
+    ws.frontmostApplication = app
+    check("figma-foreground")
+    ws.frontmostApplication = App(processIdentifier: 1)
+    app.isHidden = true
+    check("figma-hidden")
+    app.isHidden = false
+    minimized = true
+    check("window-minimized")
+    minimized = nil
+    check("inactive-window-required")
+    minimized = false
+    sheets = ["sheet"]
+    check("menu-busy")
+    focused = "sheet"
+    check("menu-busy")
+    sheets = []
+    check("inactive-window-required")
+    focused = window
+    selection = .conflict
+    check("target-ambiguous-or-unselected")
+    selection = .selected
+    focus.observe(3)
+    focus.observe(1)
+    check("desktop-context-lost")
+  `
+  execFileSync('/usr/bin/swift', ['-module-cache-path', join(temporary(t), 'modules'), '-'], {
+    input: code, timeout: 120_000
   })
 })

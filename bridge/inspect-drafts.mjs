@@ -1,22 +1,26 @@
 // Serialized into a fresh observer. It receives IDs only, never drawing code.
-export async function inspectDrafts(figma, request, onGuard, fonts) {
+export async function inspectDrafts(figma, request, onGuard, fonts, onFrame) {
   function check(ok, message) {
     if (!ok) throw new Error(message)
   }
   const directId = id => typeof id === 'string' && id.length <= 512 && /^\d+:\d+$/.test(id)
+  const pinned = request && Object.prototype.hasOwnProperty.call(request, 'basePageId')
   check(request && typeof request === 'object' && !Array.isArray(request) &&
-    Object.keys(request).length === 2 && directId(request.pageId) &&
+    Object.keys(request).length === (pinned ? 3 : 2) && directId(request.pageId) &&
+    (!pinned || directId(request.basePageId)) &&
     Array.isArray(request.frameIds) && request.frameIds.length && request.frameIds.length <= 8 &&
     request.frameIds.every(directId), 'Invalid draft request')
   const pageId = request.pageId
+  const basePageId = pinned ? request.basePageId : figma.currentPage.id
   const frameIds = request.frameIds.slice()
   const wanted = new Set(frameIds)
   check(wanted.size === frameIds.length && !wanted.has(pageId), 'Ambiguous draft request')
 
+  const key = () => { try { return figma.fileKey || '' } catch { return '' } }
   function view() {
     const active = figma.currentPage
     const camera = figma.viewport
-    return JSON.stringify([figma.root.id, figma.root.name, active.id,
+    return JSON.stringify([key(), figma.root.id, figma.root.name, active.id,
       active.selection.map(node => node.id), camera.center, camera.zoom, camera.bounds])
   }
   const initial = view()
@@ -26,12 +30,15 @@ export async function inspectDrafts(figma, request, onGuard, fonts) {
   function findPage() {
     checkView()
     const pages = figma.root.children.filter(node => node.id === pageId)
-    check(pages.length === 1 && pages[0].type === 'PAGE' && !pages[0].removed &&
-      figma.currentPage.id !== pageId, 'Expected a separate draft page')
+    // Separation is a property of the original file and draft, independent
+    // of the page the operator is viewing during this read.
+    const base = figma.root.children.filter(node => node.id === basePageId)
+    check(basePageId !== pageId && base.length === 1 && base[0].type === 'PAGE' && !base[0].removed &&
+      pages.length === 1 && pages[0].type === 'PAGE' && !pages[0].removed, 'Expected a separate draft page')
     return pages[0]
   }
   const draft = findPage()
-  await draft.loadAsync()
+  if (figma.currentPage.id !== pageId) await draft.loadAsync()
   function members() {
     const page = findPage()
     const frames = page.children.filter(node => wanted.has(node.id))
@@ -146,6 +153,11 @@ export async function inspectDrafts(figma, request, onGuard, fonts) {
     remaining -= 4 * Math.ceil(bytes.length / 3)
     check(remaining >= 0, 'Draft evidence too large')
     frame.png = figma.base64Encode(bytes)
+    if (onFrame) {
+      await onFrame(frame.id, frame.png)
+      checkView()
+      frame.png = null
+    }
   }
   for (const node of instances) {
     check(await component(node) === links.get(node.id), 'Draft component changed')

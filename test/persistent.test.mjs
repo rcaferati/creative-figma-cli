@@ -175,11 +175,47 @@ test('reconnecting refuses a changed continuation credential without issuing a r
   assert.ok(ready(root))
 })
 
-test('reconnecting rechecks the original view and refuses to follow a changed viewport', async t => {
+test('idle zoom and page changes survive reconnect and later reads without moving the view', async t => {
   const { cli, driver, root } = setup(t)
   await cli(...pair)
   const first = await cli(...read, '--pair-code', driver.code)
-  driver.document.viewport.zoom++
+  const session = ['--session', first.session]
+  const figma = driver.document
+  const [original, other] = figma.root.children
+  figma.viewport.zoom++
+  const zoom = figma.viewport.zoom
+  const status = await cli('reconnect', ...session)
+  assert.equal(status.reconnects, 1)
+  assert.equal(status.remainingReads, first.remainingReads)
+  assert.deepEqual(readdirSync(join(root, 'reads')), [first.id])
+  assert.equal(present(await cli(...read, ...session)).data.pageId, original.id)
+  assert.equal(figma.viewport.zoom, zoom)
+  figma.currentPage = other
+  other.selection = [other.children[0]]
+  figma.viewport.center = { x: 14, y: 20 }
+  const view = structuredClone(figma.viewport)
+  const index = present(await cli(...read, ...session))
+  assert.equal(index.data.pageId, other.id)
+  assert.equal(index.data.children[0].id, other.children[0].id)
+  assert.equal(index.read, 3)
+  assert.equal(index.session, first.session)
+  assert.equal(index.expiresAt, first.expiresAt)
+  const text = present(await cli('read', '1:2', ...title, ...session, '--scope', 'text'))
+  assert.equal(text.data.texts[0].characters, 'Last Light')
+  assert.equal(text.documentWrites, 0)
+  assert.equal(figma.currentPage, other)
+  assert.deepEqual(other.selection, [other.children[0]])
+  assert.deepEqual(figma.viewport, view)
+  assert.equal(driver.launches, 1)
+  assert.equal(driver.checks, 3)
+  await cli('end-reads', ...session)
+})
+
+test('reconnecting still refuses a changed document identity during an idle interval', async t => {
+  const { cli, driver, root } = setup(t)
+  await cli(...pair)
+  const first = await cli(...read, '--pair-code', driver.code)
+  driver.document.root.name = 'Another file'
   await assert.rejects(cli('reconnect', '--session', first.session), /plugin-read-refused/)
   await Promise.all(driver.plugins)
   assert.deepEqual(readdirSync(join(root, 'reads')), [first.id])
@@ -231,17 +267,53 @@ test('failed desktop restoration withholds the first receipt and retires the plu
   assert.ok(ready(root))
 })
 
-test('plugin context loss after desktop release retires the reader without replay or evidence', async t => {
+test('the original view must hold from pairing through the first read', async t => {
+  const { cli, driver, root, p } = setup(t)
+  await cli(...pair)
+  driver.document.currentPage = driver.document.root.children[1]
+  await assert.rejects(cli(...read, '--pair-code', driver.code), /plugin-read-refused/)
+  assert.equal(existsSync(join(root, 'reads')), false)
+  assert.equal(existsSync(p.socket), false)
+  assert.equal(driver.launches, 1)
+})
+
+for (const [what, change] of [
+  ['a different file key between reads', figma => { figma.fileKey = 'UnexpectedKey' }],
+  ['a different root ID between reads', figma => { figma.root.id = '7:1' }],
+  ['page navigation during a read', figma => {
+    const lookup = figma.getNodeByIdAsync
+    figma.getNodeByIdAsync = async id => {
+      const node = await lookup(id)
+      figma.currentPage = figma.root.children[1]
+      return node
+    }
+  }]
+]) test(what + ' retires the reader without replay or evidence', async t => {
   const { cli, driver, root, p } = setup(t)
   await cli(...pair)
   const first = await cli(...read, '--pair-code', driver.code)
   const session = ['--session', first.session]
-  driver.document.viewport.zoom++
-  await assert.rejects(cli(...read, ...session), /plugin-read-refused/)
+  change(driver.document)
+  await assert.rejects(cli('read', '1:2', ...title, ...session, '--scope', 'text'), /plugin-read-refused/)
   assert.deepEqual(readdirSync(join(root, 'reads')), [first.id])
   assert.equal(existsSync(p.socket), false)
   assert.ok(ready(root))
   await assert.rejects(cli(...read, ...session), /reader-session-unavailable/)
+  assert.equal(driver.launches, 1)
+})
+
+test('the view remains pinned while the host acknowledges a later result', async t => {
+  let results = 0
+  const { cli, driver, root } = setup(t, {
+    fetch(url, options, state) {
+      if (url.endsWith('/result') && ++results === 2) state.document.viewport.zoom++
+    }
+  })
+  await cli(...pair)
+  const first = await cli(...read, '--pair-code', driver.code)
+  await assert.rejects(cli(...read, '--session', first.session), /plugin-read-refused/)
+  assert.deepEqual(readdirSync(join(root, 'reads')), [first.id])
+  assert.equal(results, 2)
   assert.equal(driver.launches, 1)
 })
 

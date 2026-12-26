@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test, { after } from 'node:test'
 
 const source = readFileSync(new URL('../desktop/background.swift', import.meta.url), 'utf8')
+let modules
+after(() => { if (modules) rmSync(modules, { recursive: true, force: true }) })
+function fixture(input) {
+  modules ??= mkdtempSync(join(tmpdir(), 'cf-native-'))
+  execFileSync('/usr/bin/swift', ['-module-cache-path', modules, '-'], { input, timeout: 120_000 })
+}
+
 function part(a, b, adapt = code => code) {
   const code = adapt(source.slice(source.indexOf(a), source.indexOf(b, source.indexOf(a) + 1)))
   assert.ok(code.startsWith(a) && code.length > a.length)
@@ -17,8 +26,9 @@ test('only the keyed Pair item can be dispatched without the editor popup', () =
   assert.equal(gate.match(/AXUIElementSetAttributeValue\(root, reporting as CFString,/g)?.length, 2)
   assert.doesNotMatch(gate, /performPress|AXUIElementPerformAction/)
   const code = part('func sendColdPair()', 'func watchSession()')
-  assert.match(part('func clearForPairing()', 'func coldHealth()'), /notifications\(pin.editor\)\?\.isEmpty == true/)
-  assert.equal(code.match(/clearForPairing\(\)/g).length, 2)
+  assert.match(part('func clearForPairing(', 'func coldHealth()'), /notifications\(pin.editor\)\?\.isEmpty == true/)
+  assert.match(code, /clearForPairing\(settle: true\).*\{ return reason \}/)
+  assert.equal(code.match(/clearForPairing\(\)/g).length, 1)
   assert.match(code, /arm\(\).*nativePairItem\(\).*CFEqual\(current, item\)/)
   assert.match(code, /registered\(\), validTarget\(\), canPress\(current\), !incompleteAX, pipeStatus\(\) == 0, performPress\(current\)/)
   assert.equal(code.match(/performPress/g).length, 1)
@@ -54,6 +64,13 @@ test('keyed health requires a pressable Main menu only on the current Space', {
       return .success
     }
     func background() -> Bool { true }
+    func pickerSheets() -> [String] { [] }
+    func validTarget() -> Bool { true }
+    func registered() -> Bool { registration == "ready" }
+    func waitFor(_ timeout: Double, _ observe: () -> Readiness) -> Bool {
+      precondition(timeout == 2)
+      return observe() == .ready
+    }
     func offSpaceState() -> Bool? { off }
     func registrationState() -> String { registration }
     func nativePairItem() -> String? { available ? "pair" : nil }
@@ -72,7 +89,7 @@ test('keyed health requires a pressable Main menu only on the current Space', {
     ${part('enum Readiness', 'func waitFor(')}
     ${part('func popupReadiness()', 'func prepare(')}
     ${part('struct ColdPin', 'func offSpaceState()')}
-    ${part('func idleEditor()', 'func coldDispatch()')}
+    ${part('func idleEditor(', 'func coldDispatch()')}
     func check(_ reason: String?, reportingRequired: Bool = false) {
       coldHealth()
       precondition(result["ready"] as? Bool == (reason == nil))
@@ -113,7 +130,7 @@ test('keyed health requires a pressable Main menu only on the current Space', {
     registration = "missing"
     check("bridge-registration-required")
   `
-  execFileSync('/usr/bin/swift', ['-'], { input: swift, timeout: 120_000 })
+  fixture(swift)
 })
 
 test('keyed dispatch scopes reporting to pending actions and restores it without retrying Pair', {
@@ -145,7 +162,10 @@ test('keyed dispatch scopes reporting to pending actions and restores it without
     func popupReadiness() -> Readiness { popup }
     func registered() -> Bool { installed }
     func nativePairItem() -> String? { installed ? "pair" : nil }
-    func clearForPairing() -> String? { busy ? "menu-busy" : nil }
+    func clearForPairing(settle: Bool) -> String? {
+      precondition(settle)
+      return busy ? "menu-busy" : nil
+    }
     func offSpaceState() -> Bool? { off }
     func background() -> Bool { true }
     func pipeStatus() -> Int { 0 }
@@ -178,7 +198,7 @@ test('keyed dispatch scopes reporting to pending actions and restores it without
     check("editor-not-ready", [])
     installed = true
     busy = true
-    check("editor-not-ready", [])
+    check("menu-busy", [])
     busy = false
     popup = .ready
     check(nil, ["pair"])
@@ -205,7 +225,7 @@ test('keyed dispatch scopes reporting to pending actions and restores it without
     stuck = true
     check("reporting-restore-failed", ["enable", "pair", "restore"])
   `
-  execFileSync('/usr/bin/swift', ['-'], { input: swift, timeout: 120_000 })
+  fixture(swift)
 })
 
 test('cold pairing pins a selected tab, editor and Space, rejects embedded URLs and ambiguous codes', {
@@ -240,6 +260,7 @@ test('cold pairing pins a selected tab, editor and Space, rejects embedded URLs 
     func title(_ n:String) -> String { "Poster" }
     func matches(_ n:String,_ expected:String) -> Bool { title(n) == expected }
     func background() -> Bool { inactive }
+    func windowIssue() -> String? { inactive ? nil : "figma-foreground" }
     func tabs(_ n:String) -> [String] { all }
     func tabGroup(_ n:String) -> String? { "group" }
     func identity() -> String { "unavailable" }
@@ -249,7 +270,7 @@ test('cold pairing pins a selected tab, editor and Space, rejects embedded URLs 
     ${part('func editorRoots(', 'func nativePairItem()')}
     ${part('func notifications(', 'func pairingNotification()')}
     inactive = false
-    precondition(coldContext() != nil)
+    precondition(coldContext() == "figma-foreground")
     inactive = true
     all = []
     precondition(coldContext() == "tab-unavailable")
@@ -299,5 +320,140 @@ test('cold pairing pins a selected tab, editor and Space, rejects embedded URLs 
     incompleteAX = true
     precondition(notifications("editor") == nil)
   `
-  execFileSync('/usr/bin/swift', ['-'], { input: swift, timeout: 120_000 })
+  fixture(swift)
+})
+
+// Use string handles for AX elements. Run the same popup traversal and cleanup
+// that both visible-window launch paths use, with no Desktop or UI access.
+test('editor readiness waits passively and only the interrupted owner can close its menu', {
+  skip: process.platform !== 'darwin'
+}, () => {
+  const swift = `
+    import Foundation
+    typealias AXUIElement = String
+    ${part('struct Target', 'let reporting =')}
+    ${part('enum Readiness', 'func waitFor(')}
+    ${part('func unique(', 'func submenu(')}
+    ${part('func busy(', 'func canPress(')}
+    ${part('struct ColdPin', 'func offSpaceState()')}
+    enum TabState { case selected, missing, conflict }
+    let window = "window", main = "Main menu", command = "Pair"
+    let request = Target(title: "Poster", fileKey: nil, backgroundKey: "Expected123")
+    coldPin = ColdPin(offSpace: false, tab: "tab", editor: "editor")
+    let path = [main, "Plugins", "Development", bridge, command]
+    var scenario = "", watches = 0, polls = 0
+    var actions: [String] = [], messages: [String] = [], items: [String] = []
+    var incompleteAX = false, inactive = true, valid = true, installed = true
+    var open: Bool? = false, sheets: [String] = []
+    func CFEqual(_ a: String, _ b: String) -> Bool { a == b }
+    func role(_ item: String) -> String { [main, "new"].contains(item) ? "AXPopUpButton" : "AXMenuItem" }
+    func matches(_ item: String, _ expected: String) -> Bool {
+      (["new": main, "other": "Plugins"][item] ?? item) == expected
+    }
+    func attribute(_ item: String, _ key: String) -> Any? {
+      precondition(key == "AXExpanded")
+      return open
+    }
+    func controls(_ node: String) -> [String] { items }
+    func pickerSheets() -> [String] { sheets }
+    func background() -> Bool { inactive }
+    func validTarget() -> Bool { inactive && valid }
+    func tabState() -> TabState { .selected }
+    func identity() -> String { "unavailable" }
+    func registered() -> Bool { installed }
+    func registrationState() -> String { installed ? "ready" : "missing" }
+    func canPress(_ item: String) -> Bool {
+      if scenario == "closes-during-check" && item == main && open == true { open = false }
+      return !(scenario == "disabled" && item == main && open == true)
+    }
+    func notifications(_ editor: String) -> Set<String>? { [] }
+    func pipeStatus() -> Int { scenario == "eof" && actions.count == 4 ? 1 : 0 }
+    func emit(_ line: String) { messages.append(line) }
+    func watchSession() -> String? { watches += 1; return nil }
+    func waitFor(_ timeout: Double, _ observe: () -> Readiness) -> Bool {
+      for index in 1...4 {
+        if timeout == 2 {
+          polls += 1
+          if scenario == "settles" && index == 3 { open = false; items = [main] }
+        }
+        if !inactive || pipeStatus() != 0 { return false }
+        switch observe() {
+        case .ready: return true
+        case .refused: return false
+        case .pending: continue
+        }
+      }
+      return false
+    }
+    func arm(_ current: () -> Bool) -> Bool {
+      precondition(actions == path.dropLast().map { $0 })
+      precondition(current())
+      switch scenario {
+      case "cancel": return false
+      case "reopened":
+        open = false
+        precondition(!current())
+        open = true
+        return false
+      case "inactive": inactive = false
+      case "target": valid = false
+      case "unregistered": installed = false
+      case "sheet": sheets = ["picker"]
+      case "incomplete": incompleteAX = true
+      case "closed": open = false
+      case "unknown": open = nil
+      case "replaced": items[0] = "new"
+      case "other-menu": items[1] = "other"
+      case "duplicate": items.append("new")
+      case "disabled", "closes-during-check", "close-failed": return false
+      default: break
+      }
+      return true
+    }
+    func performPress(_ item: String) -> Bool {
+      actions.append(item)
+      if item == main && open == true {
+        precondition(validTarget() && registered() && sheets.isEmpty && !incompleteAX)
+        open = false
+        return scenario != "close-failed"
+      }
+      precondition(item == path[actions.count - 1])
+      if item == main { open = true }
+      if actions.count < path.count { items.append(path[actions.count]) }
+      return !(scenario == "open-failed" && item == main ||
+        scenario == "submenu-failed" && item == "Development" ||
+        scenario == "command-failed" && item == command)
+    }
+    ${part('func popupReadiness()', 'func arm()')}
+    ${part('func idleEditor(', 'func clearForPairing(')}
+    ${part('struct EditorMenu', 'func performPress(')}
+    ${part('func run(', 'struct ColdPin')}
+    func check(_ mode: String, _ expected: [String]) {
+      scenario = mode
+      watches = 0; polls = 0; messages = []; actions = []; sheets = []
+      incompleteAX = false; inactive = true; valid = true; installed = true
+      open = false; items = [main]
+      if ["user", "settles"].contains(mode) { open = true; items.append("user-menu") }
+      if mode == "dialog" { sheets = ["dialog"] }
+      let ready = initialControls(settle: true).map(idleEditor) == true
+      precondition(actions.isEmpty && polls == (mode == "user" ? 4 : mode == "settles" ? 3 : 0))
+      let result = ready ? run(.selected) : "menu-busy"
+      let sent = ["normal", "settles"].contains(mode)
+      precondition(actions == expected, mode)
+      precondition(result == (!ready ? "menu-busy" : sent ? nil : "dispatch-interrupted"), mode)
+      precondition(messages == (sent ? ["SENT"] : []) && watches == (sent ? 1 : 0))
+    }
+    let walked = Array(path.dropLast())
+    check("user", [])
+    check("dialog", [])
+    check("settles", path)
+    check("normal", path)
+    check("open-failed", [main])
+    check("submenu-failed", Array(path.prefix(3)) + [main])
+    check("command-failed", path)
+    for mode in ["cancel", "close-failed", "eof"] { check(mode, walked + [main]) }
+    for mode in ["inactive", "target", "unregistered", "sheet", "incomplete", "closed", "reopened", "unknown",
+      "replaced", "other-menu", "duplicate", "disabled", "closes-during-check"] { check(mode, walked) }
+  `
+  fixture(swift)
 })

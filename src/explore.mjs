@@ -12,6 +12,7 @@ import { captureBaseline } from './session.mjs'
 import { context } from './context.mjs'
 import { focus } from './focus.mjs'
 import { focusReceipt } from './focus-receipt.mjs'
+import { prepareDocument, observeDocument, targetFor } from './document.mjs'
 import { review } from './drafts.mjs'
 import { recheck, reconcileOperation } from './recovery.mjs'
 import { history, inspect, status } from './journal.mjs'
@@ -71,6 +72,10 @@ export async function prepareExplore(root, values, runtime) {
   // Check syntax before asking for a pairing code. Don't execute a recipe here.
   const expected = recipe(input.recipe).sha256
   const set = sources === undefined ? undefined : sourceRequest(sources, {}, values.derive)
+  if (!browserHome(root) && (runtime.driver === desktop || runtime.launchResident)) {
+    const request = set ?? (node === undefined ? undefined : { kind:'layers', target:node })
+    return prepareDocument(root, { ...input, expectedRecipeHash:expected }, request, runtime)
+  }
   const evidence = browserHome(root)
     ? await browserRequest(root, { action: 'capture', title, node, sources: set })
     : await captureBaseline(title, node, { ...runtime, root }, set)
@@ -118,13 +123,18 @@ export async function exploreCommand([action, ...args]) {
     : reviewing || reconciling || action === 'inspect' || action === 'context' ? ['operation']
     : ['title', 'page', 'index', 'reference', 'recipe', 'options', 'apply', 'blank', 'from-node', 'sources', 'derive']
   if (promoting || revising || reviewing || reconciling) flags.push('session')
+  if (action === 'explore' || promoting || revising || reviewing || reconciling) flags.push('background-key')
   const { values: parsed, tokens } = parseArgs({ args, tokens: true, allowPositionals: false,
     options: Object.fromEntries(flags.map(name => [name, { type: ['blank', 'changed', 'derive'].includes(name) ? 'boolean' : 'string' }])) })
   check(tokens.every(t => t.kind === 'option') && Object.keys(parsed).length === tokens.length, 'unexpected-options')
-  const { session, ...values } = parsed
+  const { session, 'background-key': key, ...values } = parsed
+  const { backgroundKey } = backgroundBinding(key)
   const count = Object.keys(values).length
   const root = home()
-  if (action === 'author') return author(root, values.from, values['background-key'])
+  if (action === 'author') return author(root, values.from, backgroundKey)
+  if (backgroundKey) check(!session && !browserHome(root) && values.index === undefined &&
+    values.reference === undefined && values.status === undefined &&
+    (!revising || values.verify !== undefined || values.apply !== undefined), 'unexpected-options')
   if (action === 'inspect') return inspect(root, values.operation)
   if (action === 'context') return context(root, values.operation)
   if (action === 'focus') {
@@ -156,7 +166,7 @@ export async function exploreCommand([action, ...args]) {
     process.once('SIGTERM', cancel)
     try {
       const { runReadyWrite } = await import('./ready-write.mjs')
-      return await runReadyWrite(root, { operation: values.apply, session,
+      return await runReadyWrite(root, { operation: values.apply, session, backgroundKey,
         recipe: drawing ? resolveRecipe(values.recipe) : undefined },
       { driver: desktop, codeFromEditor, signal: controller.signal }, (ready, signal) => {
         check(ready.action === action, 'wrong-operation-kind')
@@ -185,6 +195,12 @@ export async function exploreCommand([action, ...args]) {
       try { values.value = JSON.parse(values.value) } catch { throw new Error('invalid-edit-value') }
     }
     if (session) return send({ action: 'preview-revision', input: values })
+    if (!browserHome(root)) {
+      const target = targetFor(root, values.from)
+      const local = await observeDocument(root, { ...target, optional:true }, {},
+        { action:'preview-revision', input:values })
+      if (local) return local
+    }
     return previewRevision(root, values)
   }
   if (promoting && values.apply === undefined && values.status === undefined) {
@@ -200,28 +216,43 @@ export async function exploreCommand([action, ...args]) {
   process.once('SIGINT', cancel)
   process.once('SIGTERM', cancel)
   try {
-    const runtime = { driver: desktop, codeFromEditor, signal: controller.signal }
+    const runtime = { driver: desktop, codeFromEditor, signal: controller.signal, backgroundKey }
     if (action === 'explore' && values.apply === undefined) return await prepareExplore(root, values, runtime)
     if (browserHome(root)) {
       if (reviewing || reconciling) return await browserRequest(root, { action, operation: values.operation })
       if (revising) {
-        check(tokens.length === 1, 'unexpected-options')
+        check(count === 1, 'unexpected-options')
         return await browserRequest(root, { action: 'verify', operation: values.verify })
       }
       if (promoting && values.status === undefined) {
         return await browserRequest(root, { action: 'destination', input: values })
       }
     }
+    if (!browserHome(root) && !values.status) {
+      const operation = values.operation ?? values.verify ?? values.from
+      if (revising) check(count === 1, 'unexpected-options')
+      const target = targetFor(root, operation)
+      if (promoting) {
+        const { 'new-page': newPage, ...input } = values
+        if (newPage !== undefined) input.newPage = newPage
+        return await observeDocument(root, target, runtime, { action:'preview-promotion', input })
+      }
+      const row = inspect(root, operation, { rechecking:true })
+      check(row.issued, 'operation-not-issued')
+      if (reviewing || revising) check(row.action === (reviewing ? 'explore' : 'revise'), 'wrong-operation-kind')
+      if (!row.supersededBy) return await observeDocument(root, target, runtime,
+        { action:revising ? 'verify' : action, operation })
+    }
     if (reconciling) return await reconcileOperation(root, values.operation, runtime)
     if (promoting) {
       if (values.status !== undefined) {
-        check(tokens.length === 1, 'unexpected-options')
+        check(count === 1, 'unexpected-options')
         return promotionStatus(root, values.status)
       }
       return await previewPromotion(root, { ...values, newPage: values['new-page'] }, runtime)
     }
     if (revising) {
-      check(tokens.length === 1, 'unexpected-options')
+      check(count === 1, 'unexpected-options')
       return await recheck(root, values.verify, runtime, 'revise')
     }
     if (reviewing) return await recheck(root, values.operation, runtime, 'explore')

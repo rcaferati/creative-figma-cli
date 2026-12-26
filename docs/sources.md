@@ -24,7 +24,7 @@ creative-figma focus --operation "$REVISION" --changed
 
 ## Capture a source set
 
-When the IDs are known and no reader or author is open, a single command can capture an index and the selected sources in one private reader. Use [Desktop pairing](local.md#establish-identity) or the [bound Chrome owner](browser.md#read-and-prepare). This command prepares a proposal and exits before any write.
+With the IDs in hand, capture the index and sources through the document resident. Use [Desktop pairing](local.md#establish-identity) or the [bound Chrome owner](browser.md#read-and-prepare). This command prepares a proposal and exits before any write.
 
 ```sh
 creative-figma explore --title "$TITLE" --page "Combined direction" \

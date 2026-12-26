@@ -1,5 +1,6 @@
 import { roundStamps } from './rounds.mjs'
-import { inspect } from './once.mjs'
+import { derivationTools } from './derive.mjs'
+import { draw, inspect } from './once.mjs'
 import { idleRequests } from './idle.mjs'
 import { readers } from './readers.mjs'
 import { capture, revise } from './revise.mjs'
@@ -8,7 +9,7 @@ import { inspectPromotion, readPromotion, promote } from './promote.mjs'
 // Only the fixed functions below are staged. The host can send data for a
 // single task at a time, never a recipe or the implementation of a task.
 async function author(figma, config, validate, observe, inspectDrafts, inspect, capture, revise,
-  inspectPromotion, readPromotion, promote, idleRequests, roundStamps, transport) {
+  inspectPromotion, readPromotion, promote, idleRequests, roundStamps, create, transport) {
   let stage = 'context'
   let notice, task
   const step = name => { stage = name }
@@ -31,10 +32,15 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
       return JSON.stringify([key(), figma.root.id, figma.currentPage.id,
         figma.currentPage.selection.map(n => n.id), v.center, v.zoom, v.bounds])
     }
-    const initial = view()
+    // Never inherit a camera or selection from a previous task. Keep the
+    // editor identity pinned even during long idle intervals.
+    const identity = JSON.stringify([key(), figma.root.id])
+    let initial = view()
     function check() {
       if ((transport ? !transport.valid() : figma.command !== 'pair') || figma.editorType !== 'figma' || figma.root.name !== config.title ||
-          figma.currentPage.id !== config.basePageId || view() !== initial) throw Error('context-changed')
+          JSON.stringify([key(), figma.root.id]) !== identity ||
+          (initial !== null && view() !== initial)) throw Error('context-changed')
+      if (!config.pageId && (config.fresh || config.discovery)) return
       const draft = figma.root.children.find(p => p.id === config.pageId)
       if (!draft || draft.removed || draft.type !== 'PAGE' || draft.name !== config.page ||
           draft.id === config.basePageId ||
@@ -45,26 +51,61 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
       const request = config.sourceIds ? { kind: 'sources', targets: config.sourceIds }
         : { kind: 'layers', target: config.referenceId }
       if (config.derive) request.native = true
-      const reference = config.referenceId === null ? null : await observe(figma, request)
-      const index = await observe(figma, { kind: 'index' })
+      const guards = []
+      const pin = fn => guards.push(fn)
+      const laterLoad = task.roundBaseIds || config.basePageId !== figma.currentPage.id
+      const reference = config.referenceId === null ? null : await observe(figma, request, undefined, laterLoad && pin)
       check()
-      return { reference, index, rounds: roundStamps(figma, check) }
+      const index = await observe(figma, { kind: 'index', basePageId: config.basePageId }, undefined, task.roundBaseIds && pin)
+      check()
+      const rounds = await roundStamps(figma, check, task.roundBaseIds)
+      check()
+      for (const guard of guards) guard()
+      if (check.afterRead) {
+        check.afterRead()
+        delete check.afterRead
+      }
+      return { reference, index, rounds }
     }
     async function run(job) {
       const kind = validate(config, job)
       check()
       // Readers receive only scope, with fresh captures and no write callback.
-      const scope = { request: job.request, page: config.page, referenceId: config.referenceId,
+      if (kind === 'observe') {
+        const data = await observe(figma, job.request.observe)
+        check()
+        if (config.bootstrap && !config.basePageId) {
+          if (data.kind !== 'index') throw Error('invalid-task')
+          config.basePageId = data.pageId
+        }
+        return data
+      }
+      if (kind === 'baseline') return {}
+      const scope = { request: job.request, basePageId: config.basePageId, page: config.page, referenceId: config.referenceId,
         sourceIds: config.sourceIds, derive: config.derive,
         operation: job.operation, parentOperation: job.parentOperation }
       if (kind === 'review') {
         // Recovered reviews discover IDs from the completion marker. Verify
         // those IDs against the pairing before any layer reads or exports.
-        return inspect(figma, scope, undefined, undefined, check, (editor, request) => {
+        return inspect(figma, scope, undefined, undefined, check, (editor, request, onGuard) => {
           check()
+          if (config.discovery && !config.pageId) {
+            config.pageId = request.pageId
+            config.frameIds = request.frameIds
+            check()
+          }
           if (request.pageId !== config.pageId ||
               JSON.stringify(request.frameIds) !== JSON.stringify(config.frameIds)) throw Error('wrong-draft')
-          return inspectDrafts(editor, request)
+          // Avoid one enormous plugin fetch on a multi-board review. An
+          // incomplete transfer never reaches the verification journal.
+          const transfer = !transport && config.resident && job.request.frameIds?.length > 2
+            ? async (id, png) => {
+              check()
+              const reply = await post(task, 'frame', { id, png })
+              if (reply.accepted !== id) throw Error('invalid-task')
+              check()
+            } : undefined
+          return inspectDrafts(editor, request, onGuard, undefined, transfer)
         })
       }
       if (kind === 'capture') return capture(figma, scope, check, observe, inspectDrafts)
@@ -81,6 +122,14 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
         check()
         if (permit.operation !== job.operation || !Number.isFinite(permit.deadline)) throw Error('stale-baseline')
         return permit
+      }
+      if (kind === 'draw') {
+        if (!create) throw Error('invalid-task')
+        const result = await create(figma, job, snapshot, authorize, check, step)
+        config.pageId = result.pageId
+        config.frameIds = result.frameIds
+        check()
+        return result
       }
       if (kind === 'revise') return revise(figma, job, snapshot, authorize, check, step, capture, observe, inspectDrafts)
       if (kind === 'promote') {
@@ -105,7 +154,8 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
     const receive = idleRequests(config, bound.continuation, check)
     if (notice) notice.cancel()
     notice = null
-    for (;;) {
+    serve: for (;;) {
+      if (config.resident) initial = null
       step('wait-for-task')
       check()
       const next = await receive()
@@ -133,23 +183,62 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
           [job.ticket, job.proof].some(s => typeof s !== 'string' || !s || used.has(s))) throw Error('invalid-task')
       used.add(job.ticket)
       used.add(job.proof)
-      task = { url: job.url, ticket: job.ticket, proof: job.proof }
-      step('observe')
-      const result = await run(job)
-      step('capture-result')
-      const state = await snapshot()
-      check()
+      initial = view()
+      task = { url: job.url, ticket: job.ticket, proof: job.proof, roundBaseIds: job.roundBaseIds }
+      let result, state
+      for (let attempt = 0; ; attempt++) {
+        try {
+          step('observe')
+          result = await run(job)
+          step('capture-result')
+          state = job.request?.observe ? null : await snapshot()
+          check()
+          break
+        } catch (error) {
+          // Retry only a read that lost a stable view. Revalidate the editor
+          // and discard the entire previous observation, including streamed
+          // PNGs. Never repeat a recipe, an assignment or a promotion.
+          if (!config.resident || transport || !['review','capture','readPromotion','observe'].includes(validate(config, job)) ||
+              !['context-changed','Operator view changed during draft inspection',
+                'Document or view changed during read'].includes(error.message) || view() === initial) throw error
+          initial = null
+          check()
+          delete check.afterRead
+          result = state = undefined
+          if (attempt >= 2) {
+            // Keep the document binding for a future read. No partial
+            // result or stale task handle survives this exchange.
+            const response = await post(task, 'view-moved', {})
+            if (response.discarded !== true) throw Error('invalid-task')
+            task = null
+            continue serve
+          }
+          if (!job.parentOperation && job.request.frameIds?.length > 2) {
+            const reset = await post(task, 'discard-frames', { attempt:attempt + 1 })
+            if (reset.discarded !== attempt + 1) throw Error('invalid-task')
+          }
+          await new Promise(resolve => setTimeout(resolve, attempt ? 900 : 300))
+          check()
+          initial = view()
+        }
+      }
       step('confirm')
+      const payload = { result, state }
+      if (job.edit || job.picks) {
+        const v = figma.viewport
+        payload.view = { page: figma.currentPage.id, selection: figma.currentPage.selection.map(n => n.id),
+          center: v.center, zoom: v.zoom, bounds: v.bounds }
+      }
       if (transport && job.picks) {
-        await post(task, 'checkpoint', { result, state })
+        await post(task, 'checkpoint', payload)
         check()
       }
-      await post(task, 'complete', { result, state })
+      await post(task, 'complete', payload)
       task = null
     }
   } catch (error) {
-    const reasons = ['browser-font-unavailable', 'context-changed', 'wrong-draft', 'draft-changed', 'stale-baseline', 'payload-too-large',
-      'stale-target', 'locked-target', 'unsafe-target', 'invalid-destination', 'destination-changed',
+    const reasons = ['index-changed', 'invalid-order', 'invalid-draft-frames', 'protected-reference', 'invalid-derivation', 'stale-source', 'placement-uncertain', 'browser-font-unavailable', 'context-changed', 'wrong-draft', 'draft-changed', 'stale-baseline', 'payload-too-large',
+      'stale-target', 'locked-target', 'unsafe-target', 'invalid-destination', 'destination-changed', 'reference-changed',
       'destination-exists', 'placement-failed', 'draft-ambiguous', 'draft-checkpoint-missing', 'draft-checkpoint-invalid']
     let reason = 'plugin-task-failed'
     try {
@@ -171,12 +260,33 @@ function validate(config, job) {
     const keys = Object.keys(value)
     ensure(required.every(k => keys.includes(k)) && keys.every(k => required.includes(k) || optional.includes(k)))
   }
-  fields(job, ['url', 'ticket', 'proof', 'title', 'page', 'referenceId', 'operation', 'request'],
-    ['parentOperation', 'destination', 'picks', 'edit', 'sourceIds', 'derive'])
+  fields(job, ['url', 'ticket', 'proof', 'title', 'page', 'referenceId', 'operation', 'basePageId'],
+    ['request', 'options', 'roundBaseIds', 'parentOperation', 'destination', 'picks', 'edit', 'sourceIds', 'derive'])
+  if (job.roundBaseIds !== undefined) ensure(Array.isArray(job.roundBaseIds) && job.roundBaseIds.length <= 10000 &&
+    job.roundBaseIds.every(id => typeof id === 'string' && /^\d+:\d+$/.test(id)) &&
+    new Set(job.roundBaseIds).size === job.roundBaseIds.length)
+  ensure(job.basePageId === (config.basePageId ?? null))
   ensure(job.derive === config.derive)
   ensure(JSON.stringify(job.sourceIds) === JSON.stringify(config.sourceIds))
   ensure(job.title === config.title && job.page === config.page && job.referenceId === config.referenceId)
   const { parentOperation, operation, destination, picks, edit } = job
+  if (job.options !== undefined || job.request?.baseline || job.request?.observe) {
+    ensure(!parentOperation && operation === config.parentOperation && destination === undefined &&
+      picks === undefined && edit === undefined && config.resident)
+    if (job.request?.observe) {
+      fields(job.request, ['observe'])
+      ensure(!('basePageId' in job.request.observe) && job.options === undefined && ['index','children','layers','sources','text','render'].includes(job.request.observe.kind))
+      return 'observe'
+    }
+    ensure(config.fresh && !config.pageId && config.basePageId)
+    if (job.options !== undefined) {
+      ensure(!('request' in job) && JSON.stringify(job.options) === JSON.stringify(config.options))
+      return 'draw'
+    }
+    fields(job.request, ['baseline'])
+    ensure(job.request.baseline === true)
+    return 'baseline'
+  }
   if (parentOperation === undefined && job.request && job.request.discover === true) {
     fields(job.request, ['discover', 'checkpoint', 'reverse'])
     ensure(typeof job.request.checkpoint === 'string' && job.request.checkpoint && typeof job.request.reverse === 'boolean')
@@ -249,10 +359,12 @@ function validate(config, job) {
   return 'revise'
 }
 
-export function authorBundle({ url, ticket, proof, title, page, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId }, browser = false) {
-  const config = { url, ticket, proof, title, page, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId }
+export function authorBundle({ url, ticket, proof, title, page, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId, resident, bootstrap, discovery, options }, browser = false, source) {
+  const config = { url, ticket, proof, title, page, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId, resident, bootstrap, discovery, options, fresh: !!source }
   const data = JSON.stringify(JSON.stringify(config)).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
   const { observe, inspectDrafts } = readers(browser)
-  const functions = [validate, observe, inspectDrafts, inspect, capture, revise, inspectPromotion, readPromotion, promote, idleRequests, roundStamps]
+  const create = source ? '(...args) => (' + draw + ')(...args, (...values) => {const fn = (' +
+    source + '\n);return fn(...values)},' + (derive ? derivationTools : 'undefined') + ')' : 'undefined'
+  const functions = [validate, observe, inspectDrafts, inspect, capture, revise, inspectPromotion, readPromotion, promote, idleRequests, roundStamps, create]
   return '(' + author + ')(figma,JSON.parse(' + data + '),' + functions.join(',') + (browser ? ',transport' : '') + ')\n'
 }

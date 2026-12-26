@@ -142,6 +142,37 @@ async function draft(t, { reverse = false, blank = false, multi = false } = {}) 
 const fresh = { newPage: 'New approvals' }
 const existing = { destination: '2:1' }
 
+test('a verified promotion can be read on the destination or the source draft without another copy', async t => {
+  const d = await draft(t)
+  const op = await d.propose(existing)
+  const original = await op.apply()
+  for (const visible of [d.approved, d.page]) {
+    d.figma.currentPage = visible
+    visible.selection = [visible.children.at(-1)]
+    d.figma.viewport.zoom += 0.5
+    const before = d.protectedState()
+    const check = await op.recover()
+    assert.equal(check.pageChangedSinceWrite, true)
+    assert.equal(check.viewportBaseline, basename(original.directory))
+    assert.deepEqual(check.copies, original.copies)
+    assert.equal(d.protectedState(), before)
+  }
+  assert.equal(d.clones.length, 1)
+  assert.equal(d.permits(), 1)
+})
+
+test('an existing visible destination is available for read-only review and refuses a write', async t => {
+  const d = await draft(t)
+  d.figma.currentPage = d.approved
+  d.approved.selection = [d.previous]
+  const before = d.protectedState()
+  const op = await d.propose(existing)
+  await assert.rejects(op.apply(), /invalid-destination/)
+  assert.equal(d.protectedState(), before)
+  assert.equal(d.clones.length, 0)
+  assert.equal(d.permits(), 0)
+})
+
 for (const target of [fresh, existing]) {
   test('standalone promotion checks the ' + (target === fresh ? 'new' : 'existing') +
     ' destination before asking and verifies one approved copy', async t => {

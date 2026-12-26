@@ -10,15 +10,17 @@ import { apply, prepareExplore, review } from '../src/explore.mjs'
 import { loadPlan, once } from '../src/plan.mjs'
 import { applyPromotion, previewPromotion } from '../src/promote.mjs'
 import { applyRevision, previewRevision } from '../src/revise.mjs'
-import { extendRounds } from '../src/rounds.mjs'
+import { extendRounds, roundBases } from '../src/rounds.mjs'
+import { reconcileOperation } from '../src/recovery.mjs'
 import { setup } from './support/drawing.mjs'
 
 // Use the same offline editor and independently saved receipts as explore.
 // A fresh index is taken for each round, never patched together in the test.
-async function rounds(t) {
+async function rounds(t, switchPage = false) {
   const env = await setup(t)
   const { figma, runtime, root, input } = env
   const a = await env.execute()
+  if (switchPage) figma.currentPage = figma.root.children[1]
   const next = async (page, values) => {
     const { plan, digest } = await prepareExplore(root, { title: input.title, page, ...values }, runtime)
     return apply(root, plan.operation, values.recipe, () => ({ operation: plan.operation, approve: digest }), runtime)
@@ -30,6 +32,94 @@ async function rounds(t) {
   const state = async () => ({ index: await observe(figma, { kind: 'index' }), rounds: roundStamps(figma) })
   return { ...env, a, b, ctx, expected, state }
 }
+
+test('a different round base requires its own unchanged live children and original receipt', async t => {
+  const { ctx, expected, inspect, figma, a } = await rounds(t, true)
+  const [original, later, firstDraft] = figma.root.children
+  assert.deepEqual(roundBases(ctx), [later.id])
+  figma.currentPage = firstDraft
+  firstDraft.selection = [firstDraft.children[0]]
+  const before = JSON.stringify(figma)
+  assert.deepEqual((await inspect()).files, a.files)
+  assert.equal(JSON.stringify(figma), before)
+  const index = await observe(figma, { kind: 'index', basePageId: original.id })
+  const live = { index, rounds: roundStamps(figma) }
+  assert.throws(() => extendRounds(ctx, live, expected, a.pageId), /index-changed/)
+  later.children[0].name += '!'
+  await assert.rejects(inspect(), /index-changed/)
+  assert.equal(figma.currentPage.id, a.pageId)
+})
+
+test('a lost completion is recovered on the visible draft without switching pages or replaying', async t => {
+  let drop = true
+  const d = await setup(t, { fetch(url, options, driver) {
+    if (drop && url.endsWith('/complete')) {
+      drop = false
+      driver.takeover()
+      throw Error('lost confirmation')
+    }
+  } })
+  await assert.rejects(d.execute(), /write-unresolved/)
+  const { figma } = d
+  const [base, other, draft] = figma.root.children
+  figma.currentPage = draft
+  draft.selection = [draft.children[0]]
+  figma.viewport.zoom *= 2
+  const before = JSON.stringify(figma)
+  const result = await reconcileOperation(d.root, d.grant.operation, d.runtime)
+  assert.equal(result.status, 'verified')
+  assert.equal(result.pageId, draft.id)
+  assert.equal(JSON.stringify(figma), before)
+  figma.currentPage = other
+  assert.deepEqual((await d.inspect()).files, result.files)
+  base.children[1].name += '!'
+  await assert.rejects(d.inspect(), /index-changed/)
+  assert.equal(figma.currentPage, other)
+  assert.equal(d.driver.endpoints.filter(path => path === '/authorize').length, 1)
+  assert.equal(d.stats.pages, 1)
+})
+
+test('a recipe prepared from another page cannot leave an extra root on the visible page', async t => {
+  const d = await setup(t)
+  const visible = d.figma.root.children[1]
+  d.figma.currentPage = visible
+  const frame = d.figma.createFrame
+  d.figma.createFrame = () => {
+    const node = frame()
+    visible.children.push({ id: '91:2', type: 'FRAME', name: 'Unexpected' })
+    return node
+  }
+  await assert.rejects(d.execute(), error => error.message === 'write-unresolved' &&
+    error.operationFailure.reason === 'index-changed' && error.operationFailure.stage === 'validate-draft')
+  assert.equal(d.figma.currentPage, visible)
+  assert.equal(d.stats.pages, 1)
+})
+
+test('an edit to the already captured reference during a hidden index load stops drawing', async t => {
+  const d = await setup(t)
+  const [base, visible] = d.figma.root.children
+  d.figma.currentPage = visible
+  let reads = 0
+  base.loadAsync = async () => {
+    // Each capture loads the reference and then its page index.
+    if (++reads === 2) base.children[0].children[0].characters += '!'
+  }
+  await assert.rejects(d.execute(), /reference-changed/)
+  assert.equal(d.figma.currentPage, visible)
+  assert.equal(d.driver.endpoints.filter(path => path === '/authorize').length, 0)
+  assert.equal(d.stats.pages, 0)
+})
+
+test('the final base load cannot hide an edit after exporting the visible draft', async t => {
+  const d = await setup(t)
+  await d.execute()
+  const [base, , draft] = d.figma.root.children
+  d.figma.currentPage = draft
+  base.loadAsync = async () => { draft.children[0].children[0].characters += '!' }
+  await assert.rejects(d.inspect(), /draft-changed/)
+  assert.equal(d.figma.currentPage, draft)
+  assert.equal(d.driver.endpoints.filter(path => path === '/authorize').length, 1)
+})
 
 test('a verified later round permits an earlier review without issuing another grant', async t => {
   const { inspect, a, b, figma, driver } = await rounds(t)

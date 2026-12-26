@@ -41,7 +41,7 @@ test('packed executable, detached worker and follow-up processes work outside th
   const installed = join(root, 'node_modules', 'creative-figma')
   assert.ok(existsSync(shim) && shim.includes(' '))
   // Exercise the actual npm shim on Windows with a fixed command line.
-  // Keep dynamic args and the extra test-only pipe out of cmd.exe.
+  // Keep dynamic args out of cmd.exe.
   const cli = windows ? process.execPath : shim
   const argv = windows ? [join(installed, 'bin', 'creative-figma')] : []
   const viaCmd = (dir, command, executable = shim) => execFileSync(join(process.env.SystemRoot, 'System32', 'cmd.exe'),
@@ -187,11 +187,12 @@ export function launchChrome() {
           const label = page.children[0].children[0]
           Object.assign(label, { width: 120, height: 40, hasMissingFont: false })
         }
-        if (process.argv.includes('--blank')) {
+        if (process.env.FIXTURE_BLANK === 'yes') {
           figma.root.children.splice(1)
           figma.currentPage.children.length = figma.currentPage.selection.length = 0
         }`)
-      .replace('return { cancel()', 'writeFileSync(4, state.code); return { cancel()') + `
+      .replace('closed: end.promise', 'readPairingCode:async () => state.code, closed: end.promise')
+      .replace('return { cancel()', 'if (process.env.FIXTURE_NOTICE) writeFileSync(process.env.FIXTURE_NOTICE, state.code, {mode:0o600,flag:"wx"}); return { cancel()') + `
 import { existsSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 const registration = join(process.cwd(), 'mock-registration.json')
@@ -304,6 +305,8 @@ export async function health(target) {
       JSON.parse(error.stderr).error === 'plugin-context-mismatch')
     const solo = run(...inspect, '--once')
     const first = run('read', ...target)
+    assert.equal(first.reader, 'persistent')
+    assert.equal(first.desktopReleased, true)
     const second = run(...inspect)
     assert.equal(first.session, second.session)
     assert.equal(second.reused, true)
@@ -390,22 +393,26 @@ export async function health(target) {
     assert.throws(() => run(...explore, '--blank', '--from-node', '1:2'), error =>
       JSON.parse(error.stderr).error === 'invalid-reference-mode' &&
       JSON.parse(error.stderr).next === 'creative-figma guide')
-    // Only the isolated simulator emits a synthetic pairing notice on
-    // a test-only pipe. Exercise the real CLI prompt and reader over stdin.
+    // A detached worker cannot inherit the foreground CLI's stdin.
+    // Only this disposable driver emits the notice into the private fixture.
     for (const mode of [['--blank'], ['--from-node', '1:2'], ['--sources', '1:3,2:3'], ['--sources', '1:3,2:3', '--derive']]) {
       const recipeArgs = mode.includes('--derive') ? [...explore.slice(0, -1), 'stack-sources'] : explore
-      const child = spawn(cli, [...argv, ...recipeArgs, ...mode], { cwd: root, env, timeout: windows ? 45000 : 10000, windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe', 'ignore', 'pipe'] })
+      const notice = join(root, 'notice-' + mode[0] + (mode.includes('--derive') ? '-derive' : ''))
+      const child = spawn(cli, [...argv, ...recipeArgs, ...mode], { cwd: root,
+        env: { ...env, FIXTURE_BLANK:mode.includes('--blank') ? 'yes' : 'no', FIXTURE_NOTICE:notice },
+        timeout: windows ? 45000 : 10000, windowsHide: true })
       const ended = once(child, 'close')
-      let output = '', diagnostics = '', notice = ''
+      let output = '', diagnostics = '', answered = false
       child.stdout.on('data', bytes => { output += bytes })
-      child.stderr.on('data', bytes => { diagnostics += bytes })
-      child.stdio[4].on('data', bytes => {
-        notice += bytes
-        if (notice.length === 8) child.stdin.end(notice + '\n')
+      child.stderr.on('data', bytes => {
+        diagnostics += bytes
+        if (!answered && diagnostics.includes('pairingRequired')) {
+          answered = true
+          child.stdin.end(readFileSync(notice, 'utf8') + '\n')
+        }
       })
       assert.equal((await ended)[0], 0, diagnostics)
-      assert.deepEqual(JSON.parse(diagnostics), { pairingRequired: 'reader', expiresInMs: 60000 })
+      assert.deepEqual(JSON.parse(diagnostics), { pairingRequired: 'author', expiresInMs: 60000 })
       const proposal = JSON.parse(output)
       assert.equal(proposal.plan.referenceId, mode[1]?.split(',')[0] ?? null)
       if (mode[0] === '--sources') assert.deepEqual(proposal.plan.sources.map(s => s.target), ['1:3', '2:3'])
@@ -417,6 +424,12 @@ export async function health(target) {
       assert.equal(proposal.next, expectedCli + ' apply --operation ' +
         proposal.plan.operation + ' --recipe ' + (mode.includes('--derive') ? 'stack-sources' : 'last-light'))
       assert.equal(run('inspect', '--operation', proposal.plan.operation).status, 'prepared')
+      const owner = run('resident', 'status')
+      assert.equal(owner.managed, true)
+      assert.equal(owner.from, proposal.plan.operation)
+      assert.equal(owner.writeAuthority, false)
+      assert.equal(owner.attached, false)
+      assert.equal(run('resident','stop','--resident',owner.resident).stopped, true)
       assert.equal(readFileSync(code, 'utf8'), idle)
     }
     assert.equal(run('auth', 'revoke').mode, 'manual')
@@ -426,6 +439,9 @@ export async function health(target) {
     t.diagnostic(pack.files.length + ' files, ' + pack.size + ' packed bytes. Simulated browser and desktop.')
     t.diagnostic('SHA-256 ' + sha256 + ' on ' + process.platform + ' with Node ' + process.version)
   } finally {
+    let owner
+    try { owner = run('resident', 'status') } catch {}
+    if (owner?.managed && !owner.attached) run('resident', 'stop', '--resident', owner.resident)
     run('end-reads')
   }
 })

@@ -6,7 +6,7 @@ Use a disposable design and trusted local code. The drawing command creates a ne
 
 ## Prepare a proposal
 
-For the shortest path, use [one paired reader](first-session.md#prepare-a-first-proposal) with `--blank`, `--from-node ID` or [`--sources ID,ID`](sources.md). The last option supports nested layers on different pages of one file. Add [`--derive`](derive.md) for native copies of the selected pieces. You can supply `--recipe last-light` from any directory. The explicit receipt path below accepts either a top-level layers receipt or one ordered sources receipt.
+For the shortest path, use [the document resident](first-session.md#prepare-a-first-proposal) with `--blank`, `--from-node ID` or [`--sources ID,ID`](sources.md). The last option supports nested layers on different pages of one file. Add [`--derive`](derive.md) for native copies of the selected pieces. You can supply `--recipe last-light` from any directory. The explicit receipt path below accepts either a top-level layers receipt or one ordered sources receipt.
 
 From the package root, follow the [Desktop pairing guide](local.md#establish-identity) or [Chrome guide](browser.md#read-and-prepare). Obtain an index and a layer snapshot of a top-level reference on the same reader. In Chrome, `pair` returns the index directly. Skip the line containing `--pair-code`. For example, if the index shows the reference has ID `1:2`, the sequence is
 
@@ -31,14 +31,14 @@ The output includes a fresh operation ID, target title, proposed page, hashes of
 
 Use `creative-figma apply --operation "$OPERATION_ID" --recipe last-light` for the bundled example. For a custom recipe supply the same trusted file. Autonomous is the default. A file scope also permits new drawings in that file. Page and session scopes exclude new pages drawn by a recipe. In Manual, the operator uses [`approve` in a private terminal](first-session.md#authorize-one-change).
 
-Drawing always needs a standalone writer. The CLI checks the recipe without running it, pairs the writer and verifies the live file, reference and destination. Once authorized, the writer captures the live state again. Only a match can receive a short-lived permit. A separate read-only observer verifies the result. Chrome handles pairing in the owner. On Desktop enter one fresh code per pairing prompt, first for the writer and later for the observer. Each code expires after 60 seconds. [Desktop background pairing](local.md#background-pairing) handles both codes when you add `--background-key "$KEY"` to `apply` or `approve`.
+Desktop checks the recipe without running it. The [resident](local.md#resident-bridge) pins that code at launch, pairs once and verifies the document, reference and destination. The host checks the digest again before it grants a short-lived permit. A fresh observer task on the same connection verifies the result without access to the grant. Use `--background-key "$KEY"` for the live proposal and its follow-ups to pair without entering a code. A different recipe requires a new pairing. Chrome handles pairing in its dedicated owner.
 
 ### Trusted hosts
 
 For an independent decision on each write, a trusted Node.js host can call [`runReadyWrite(root, job, runtime, ask)`](../src/ready-write.mjs).
 
 - `root` is the private home containing the prepared proposal.
-- `job` contains `operation` and, only for a drawing, the resolved `recipe` path. Add `backgroundKey` for standalone background pairing or `session` for an existing author or attached resident running a revision or promotion. Omit both for manual pairing.
+- `job` contains `operation` and, for a drawing, the resolved `recipe` path. Add `backgroundKey` for hands-off Desktop pairing or `session` for an explicitly attached author running a revision or promotion. Omit both for manual pairing.
 - `runtime` supplies a cancellation `signal`. Desktop also uses the trusted desktop `driver` and the private `codeFromEditor` pairing prompt. A browser home uses its owner. Omit `backgroundKey` and never supply a browser driver.
 - The asynchronous `ask(ready, signal)` callback runs only after live preflight. Its `ready` object has the fields shown inside `approvalRequired` below. Check them against the proposal under review. Present the exact effects, target, expiry, digest and any trusted code for an independent decision. Close the prompt on cancellation or expiry. Reject a decline. Only after confirmation return the two-field approval object below.
 

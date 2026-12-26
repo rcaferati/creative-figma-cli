@@ -341,6 +341,75 @@ test('a later observer cannot excuse viewport drift before the first verified re
   assert.equal(d.permits(), 1)
 })
 
+test('a revision can run from another page, then be rechecked while viewing the draft', async t => {
+  const d = await draft(t)
+  const [base, visible] = d.figma.root.children
+  d.figma.currentPage = visible
+  visible.selection = [visible.children[0]]
+  const first = await d.apply()
+  const saved = JSON.parse(readFileSync(join(first.directory, 'scope.json')))
+  assert.equal(first.viewUnchanged, true)
+  assert.equal(saved.view.page, visible.id)
+  assert.equal(saved.index.pageId, base.id)
+  d.figma.currentPage = d.page
+  d.page.selection = [d.target]
+  d.figma.viewport.center.x += 24
+  const prior = JSON.stringify(d.figma)
+  const observed = await d.verify()
+  assert.equal(observed.viewportBaseline, basename(first.directory))
+  assert.equal(observed.pageChangedSinceWrite, true)
+  assert.equal(observed.viewUnchanged, false)
+  assert.equal(JSON.stringify(d.figma), prior)
+  base.children[1].name += '!'
+  await assert.rejects(d.verify(), /index-changed/)
+  assert.deepEqual(d.writes, [d.input.value])
+  assert.equal(d.permits(), 1)
+})
+
+test('an active draft remains read-only during revision preflight', async t => {
+  const d = await draft(t)
+  d.figma.currentPage = d.page
+  d.page.selection = [d.target]
+  await assert.rejects(d.apply(), /wrong-draft/)
+  assert.equal(d.permits(), 0)
+  assert.deepEqual(d.writes, [])
+  assert.equal(d.figma.currentPage, d.page)
+})
+
+for (const intact of [true, false]) {
+  test('first revision recovery on another page ' + (intact ? 'checks writer evidence' : 'requires writer evidence'), async t => {
+    const d = await draft(t)
+    d.hooks.observer = () => { d.stats.failRender = true }
+    await assert.rejects(d.apply(), /revised-unverified/)
+    d.hooks.observer = null
+    d.stats.failRender = false
+    d.figma.currentPage = d.page
+    d.page.selection = [d.cover]
+    d.figma.viewport.zoom += 0.25
+    const file = join(d.dir, 'writer-view.json')
+    if (!intact) unlinkSync(file)
+    const result = await reconcileOperation(d.root, d.id, d.runtime)
+    if (intact) {
+      assert.equal(result.status, 'verified')
+      assert.equal(result.pageChangedSinceWrite, true)
+      assert.equal(result.viewUnchanged, false)
+      assert.match(result.writerViewHash, /^[0-9a-f]{64}$/)
+      assert.equal(inspect(d.root, d.id).status, 'verified')
+      d.figma.currentPage = d.figma.root.children[1]
+      const next = await d.verify()
+      assert.equal(next.viewportBaseline, basename(result.directory))
+      assert.equal(next.pageChangedSinceWrite, true)
+      unlinkSync(file)
+      assert.equal(inspect(d.root, d.id).status, 'damaged')
+    } else {
+      assert.equal(result.status, 'revised-unverified')
+      assert.equal(result.reason, 'context-changed')
+    }
+    assert.equal(d.permits(), 1)
+    assert.deepEqual(d.writes, [d.input.value])
+  })
+}
+
 test('auto-named text permits opacity only and refuses a text proposal before approval', async t => {
   const d = await draft(t)
   d.target.autoRename = true

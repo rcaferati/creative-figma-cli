@@ -1,6 +1,6 @@
 // Serialized into the development plugin. Keep this function self-contained.
 // The reader accepts data requests only. It has no script or mutation path.
-export async function observe(figma, request, fonts) {
+export async function observe(figma, request, fonts, onGuard) {
   const limit = 10000
   function check(condition, message) {
     if (!condition) throw new Error(message)
@@ -11,8 +11,10 @@ export async function observe(figma, request, fonts) {
   const id = value => typeof value === 'string' && value.length <= 512 && /^I?\d+:\d+(;\d+:\d+)*$/.test(value)
   const keys = Object.keys(request)
   const native = keys.includes('native')
+  const pinned = keys.includes('basePageId')
   if (native) check(request.native === true && (kind === 'sources' || kind === 'render'), 'Invalid read scope')
-  check(keys.includes('kind') && keys.length === (native ? 3 : kind === 'index' ? 1 : 2), 'Invalid read scope')
+  if (pinned) check(kind === 'index' && id(request.basePageId), 'Invalid read scope')
+  check(keys.includes('kind') && keys.length === (native ? 3 : kind === 'index' && !pinned ? 1 : 2), 'Invalid read scope')
   if (kind === 'sources') {
     check(keys.includes('targets') && Array.isArray(targets) &&
       targets.length > 0 && targets.length <= 16 && new Set(targets).size === targets.length &&
@@ -22,10 +24,11 @@ export async function observe(figma, request, fonts) {
   }
 
   // Observe the operator's view at await boundaries. Never restore a changed view.
+  const key = () => { try { return figma.fileKey || '' } catch { return '' } }
   function context() {
     const page = figma.currentPage
     const view = figma.viewport
-    return JSON.stringify([figma.root.id, figma.root.name, page.id,
+    return JSON.stringify([key(), figma.root.id, figma.root.name, page.id,
       (page.selection || []).map(node => node.id),
       view && view.center, view && view.zoom, view && view.bounds])
   }
@@ -35,27 +38,44 @@ export async function observe(figma, request, fonts) {
   }
   if (kind === 'index' || kind === 'children') {
     let page = figma.currentPage
-    if (kind === 'children') {
-      check(/^\d+:\d+$/.test(target), 'Invalid page target')
-      const index = figma.root.children.findIndex(node => node.id === target)
-      page = figma.root.children[index]
-      check(page && page.type === 'PAGE' && !page.removed, 'Missing or invalid page target')
+    // A fresh index describes the visible page. A staged operation re-reads
+    // the original page's children even if the operator has since navigated.
+    if (kind === 'children' || pinned) {
+      const pageId = pinned ? request.basePageId : target
+      check(/^\d+:\d+$/.test(pageId), 'Invalid page target')
+      function findPage() {
+        const matches = figma.root.children.filter(node => node.id === pageId)
+        check(matches.length === 1 && matches[0].type === 'PAGE' && !matches[0].removed,
+          pinned ? 'index-changed' : 'Missing or invalid page target')
+        return matches[0]
+      }
+      page = findPage()
       if (page.id !== figma.currentPage.id) {
         const name = page.name
+        const index = figma.root.children.findIndex(node => node.id === pageId)
         await page.loadAsync()
         checkContext()
-        page = figma.root.children[index]
-        check(page && page.id === target && !page.removed && page.type === 'PAGE' &&
-          page.name === name, 'Page changed during read')
+        page = findPage()
+        check(figma.root.children[index]?.id === pageId && page.name === name,
+          pinned ? 'index-changed' : 'Page changed during read')
       }
     }
-    const pages = figma.root.children
-    const children = page.children
-    check(pages.length <= limit && children.length <= limit, 'Index exceeds read limit')
-    const entries = children.map(node => ({ id: node.id, name: node.name, type: node.type }))
-    const result = kind === 'children' ? { kind, target, children: entries } : {
-      kind, pageId: page.id, pages: pages.map(node => ({ id: node.id, name: node.name })), children: entries
+    function capture(current) {
+      const pages = figma.root.children
+      const children = current.children
+      check(pages.length <= limit && children.length <= limit, 'Index exceeds read limit')
+      const entries = children.map(node => ({ id: node.id, name: node.name, type: node.type }))
+      return kind === 'children' ? { kind, target, children: entries } : {
+        kind, pageId: current.id, pages: pages.map(node => ({ id: node.id, name: node.name })), children: entries
+      }
     }
+    const result = capture(page)
+    if (onGuard) onGuard(() => {
+      const current = figma.root.children.find(n => n.id === page.id)
+      check(current && current.type === 'PAGE' && !current.removed &&
+        JSON.stringify(capture(current)) === JSON.stringify(result), 'index-changed')
+      checkContext()
+    })
     checkContext()
     return result
   }
@@ -222,6 +242,7 @@ export async function observe(figma, request, fonts) {
       }
       if (kind === 'render') return { kind, target, layers: sources[0].layers, png }
     }
+    if (onGuard) onGuard(unchanged)
     return { kind, sources }
   }
 
@@ -258,7 +279,14 @@ export async function observe(figma, request, fonts) {
       check(owner(root).id === pageId && root.parent.id === parentId, 'Target moved during read')
     })
   }
-  if (kind === 'layers') return { kind, target, layers }
+  if (kind === 'layers') {
+    if (onGuard) onGuard(() => {
+      checkContext()
+      check(owner(root).id === pageId && root.parent.id === parentId &&
+        snapshot(root) === before, 'reference-changed')
+    })
+    return { kind, target, layers }
+  }
 
   const bytes = await root.exportAsync({
     format: 'PNG', constraint: { type: 'SCALE', value: 1 }, useAbsoluteBounds: true

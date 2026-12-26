@@ -76,6 +76,25 @@ test('manually named text keeps the shape of archived draft receipts', async () 
   assert.doesNotThrow(() => verifyDrafts(request, wire))
 })
 
+test('a visible draft requires a separate original page and an unchanged live view', async () => {
+  const { figma, draft, request, calls, a, b } = setup()
+  const basePageId = figma.currentPage.id
+  figma.currentPage = draft
+  draft.selection = [a]
+  for (const bad of [request, { ...request, basePageId: '9:3' }, { ...request, basePageId: draft.id }]) {
+    await assert.rejects(read(figma, bad))
+  }
+  assert.deepEqual(calls, [])
+  const result = await read(figma, { ...request, basePageId })
+  assert.equal(verifyDrafts(request, result).data.pageId, draft.id)
+  assert.equal(calls.includes('load'), false)
+  const render = b.exportAsync
+  b.exportAsync = async options => { draft.selection = [b]; return render.call(b, options) }
+  await assert.rejects(read(figma, { ...request, basePageId }), /view changed/)
+  assert.equal(figma.currentPage, draft)
+  assert.deepEqual(draft.selection, [b])
+})
+
 test('rejects invalid scope, nonmembers and oversized drafts before exporting', async () => {
   const { request, figma, a, calls, title } = setup()
   for (const bad of [

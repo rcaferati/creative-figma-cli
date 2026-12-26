@@ -19,6 +19,48 @@ function validCamera(view) {
         bounds.width > 0 && bounds.height > 0))
 }
 
+export function validView(view) {
+  return validCamera(view) && typeof view.page === 'string' && /^\d+:\d+$/.test(view.page) &&
+    Object.keys(view).every(k => ['page', 'selection', 'center', 'zoom', 'bounds'].includes(k)) &&
+    Array.isArray(view.selection) && new Set(view.selection).size === view.selection.length &&
+    view.selection.every(id => typeof id === 'string' && /^I?\d+:\d+(;\d+:\d+)*$/.test(id))
+}
+
+const hash = value => digest(JSON.stringify(value))
+
+function writerView({ dir, plan }, result, view) {
+  const issued = read(join(dir, 'issued.json'))
+  check(issued.operation === plan.operation && validView(view), 'invalid-view')
+  return { operation: plan.operation, planHash: hash(plan), before: issued.before, resultHash: hash(result), view }
+}
+
+// Only a completed writer can attest that the view stayed fixed through the
+// write. Bind the second measurement to the exact permit and acknowledgement.
+export function recordWriterView(ctx, result, view) {
+  const record = writerView(ctx, result, view)
+  const dir = privateDir(join(ctx.dir, 'before'))
+  const files = read(join(dir, 'files.json'))
+  const scope = readPrivate(join(dir, 'scope.json'))
+  check(hash(files) === record.before && digest(scope) === files['scope.json'], 'before-evidence-changed')
+  check(equal(JSON.parse(scope).view, view), 'context-changed')
+  once(ctx.dir, 'writer-view.json', record)
+}
+
+function writerReceipt(ctx, view) {
+  const { dir, plan } = ctx
+  const ack = plan.action === 'revise' ? 'changed.json' : 'promoted.json'
+  const file = join(dir, 'writer-view.json')
+  check(lstatSync(file, { throwIfNoEntry: false }) && lstatSync(join(dir, ack), { throwIfNoEntry: false }),
+    'context-changed')
+  const record = read(file)
+  check(equal(record, writerView(ctx, read(join(dir, ack)), view)), 'context-changed')
+  return record
+}
+
+export function verifiedWriterView(ctx, view) {
+  return hash(writerReceipt(ctx, view))
+}
+
 export const referenceFile = index => index ? 'reference-' + (index + 1) + '.png' : 'reference.png'
 export const referenceTrees = ref => ref === null ? [] : ref.kind === 'sources' ? ref.sources : [ref]
 
@@ -55,7 +97,9 @@ export function evidence(ctx, result) {
     equal(roots.filter(id => !request.frameIds.includes(id)), additional.map(a => a.target)), 'draft-changed')
   for (const item of additional) verify({ kind: 'layers', target: item.target }, item)
   const ref = verifyReferences(ctx, reference)
-  check(view?.page === ctx.index.pageId && Array.isArray(view.selection) && validCamera(view), 'invalid-view')
+  // The receiver checks membership against the live, verified page list.
+  // The saved base index intentionally excludes later drafts and promotions.
+  check(validView(view), 'invalid-view')
   const scope = { view, roots, additional, reference: ref.data, index: ctx.index, parentOperation: plan.parentOperation }
   return { data, scope, pngs, reference: ref.png }
 }
@@ -109,28 +153,42 @@ export function loadSample(ctx, name, manifestHash) {
     pngs: ctx.request.frameIds.map((_, i) => bytes('frame-' + (i + 1) + '.png')) }
 }
 
-// A later read is allowed to start with a different camera only after the
-// original effect passed the strict comparison. Never change either capture.
-// The plugin still pins its own full view throughout each observation.
-export function compareObservation(ctx, before, after, baseline, strict) {
-  if (!baseline || equal(before.scope.view, after.scope.view)) return strict(before, after)
+// A different page has a different selection and camera. Keep both original
+// captures. For the first independent observation only the writer's own
+// matching final measurement can establish the view part of the comparison.
+function compareAtWrite(ctx, before, after, strict) {
+  const initial = before.scope.view, observed = after.scope.view
+  if (initial.page === observed.page) return strict(before, after)
+  const writer = writerReceipt(ctx, initial)
+  const measured = { ...after, scope: { ...after.scope, view: writer.view } }
+  return { ...strict(before, measured), viewUnchanged: false, pageChangedSinceWrite: true, writerViewHash: hash(writer) }
+}
 
-  function context({ center, zoom, bounds, ...rest }) { return rest }
+// Every later observation must reproduce all protected data and native
+// renders from an independent verification. Never chain camera exceptions.
+export function compareObservation(ctx, before, after, baseline, strict) {
+  const initial = before.scope.view, observed = after.scope.view
+  if (equal(initial, observed)) return strict(before, after)
+  check(validView(initial) && validView(observed) && (!initial.bounds || observed.bounds), 'invalid-view')
+  const switched = initial.page !== observed.page
+  check(switched || equal(initial.selection, observed.selection), 'context-changed')
+  if (!baseline) return compareAtWrite(ctx, before, after, strict)
   function surroundings({ view, ...rest }) { return rest }
-  check(validCamera(before.scope.view) && validCamera(after.scope.view), 'invalid-view')
-  check(!before.scope.view.bounds || after.scope.view.bounds, 'invalid-view')
-  check(equal(context(before.scope.view), context(after.scope.view)), 'context-changed')
   check(typeof baseline === 'string' && baseline.startsWith('after-') && uuid(baseline.slice(6)), 'invalid-review')
   const dir = privateDir(join(ctx.dir, baseline))
   const proof = read(join(dir, 'verified.json'))
   check(proof.operation === ctx.plan.operation && proof.parentOperation === ctx.plan.parentOperation &&
-    proof.status === 'verified' && win32.basename(proof.directory) === baseline &&
-    proof.viewUnchanged === true && !proof.viewportBaseline, 'invalid-review')
+    proof.status === 'verified' && win32.basename(proof.directory) === baseline && !proof.viewportBaseline, 'invalid-review')
   const original = loadSample(ctx, baseline, proof.afterHash)
-  const changes = strict(before, original)
+  check(validView(original.scope.view), 'invalid-view')
+  const changes = compareAtWrite(ctx, before, original, strict)
+  check(proof.viewUnchanged === changes.viewUnchanged && proof.writerViewHash === changes.writerViewHash &&
+    proof.pageChangedSinceWrite === changes.pageChangedSinceWrite, 'invalid-review')
   check(equal(surroundings(original.scope), surroundings(after.scope)) && equal(original.data, after.data) &&
     equal(original.pngs, after.pngs) && equal(original.reference, after.reference), 'protected-state-changed')
-  return { ...changes, viewUnchanged: false, viewportChangedSinceWrite: true, viewportBaseline: baseline }
+  const { writerViewHash, pageChangedSinceWrite, ...verified } = changes
+  return { ...verified, viewUnchanged: false, viewportChangedSinceWrite: true, viewportBaseline: baseline,
+    ...(switched && { pageChangedSinceWrite: true }) }
 }
 
 function within(bounds, box) {

@@ -9,6 +9,8 @@ import { applyRevision } from './revise.mjs'
 import { applyPromotion } from './promote.mjs'
 import { browserHome, checkBinding, readiness } from './browser-home.mjs'
 import { browserRequest } from './browser-client.mjs'
+import * as desktop from '../desktop/mac.mjs'
+import { withDocument, recoverWrite } from './document.mjs'
 import { sendAuthor } from './author.mjs'
 
 // Single entry for policy decisions, the operator terminal and trusted hosts.
@@ -73,6 +75,21 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
     } finally {
       clearTimeout(timer)
       signal.removeEventListener('abort', abort)
+    }
+  }
+  if (!session && !browser && (runtime.driver === desktop || runtime.launchResident)) {
+    const target = { title:ctx.plan.title, from:ctx.plan.parentOperation ?? operation, backgroundKey, recipe }
+    let submitted = false
+    try {
+      return await withDocument(root, target, runtime, async handle => {
+        const proof = await sendAuthor(root, { session:handle, operation, action:'preflight' })
+        const grant = await request(proof)
+        submitted = true
+        return sendAuthor(root, { action, session:handle, operation, grant, preflight:proof.preflight })
+      })
+    } catch (error) {
+      if (!submitted) throw error
+      return recoverWrite(root, operation, { ...runtime, backgroundKey }, error)
     }
   }
   if (session !== undefined) {

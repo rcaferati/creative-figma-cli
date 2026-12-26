@@ -5,7 +5,7 @@ import { inspectDrafts } from './inspect-drafts.mjs'
 // Desktop plugin still receives its original self-contained functions.
 export function readers(browser) {
   return browser ? {
-    observe: '(f,r)=>(' + observe + ')(f,r,transport.fonts)',
+    observe: '(f,r,_,g)=>(' + observe + ')(f,r,transport.fonts,g)',
     inspectDrafts: '(f,r,g)=>(' + inspectDrafts + ')(f,r,g,transport.fonts)'
   } : { observe, inspectDrafts }
 }

@@ -6,7 +6,8 @@ import { closeSync, cpSync, mkdirSync, openSync, readFileSync, writeFileSync } f
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import test from 'node:test'
-import { digest } from '../src/local.mjs'
+import { reuse } from '../src/socket.mjs'
+import { paths, digest } from '../src/local.mjs'
 import { inspect } from '../src/journal.mjs'
 import { setup } from './support/drawing.mjs'
 
@@ -80,7 +81,11 @@ async function run({ args, root, fd = 'pipe', preload, send, cancel, challenge =
   for await (const line of createInterface({ input: child.stderr })) {
     const event = JSON.parse(line)
     events.push(event)
-    if (event.pairingRequired) child.stdin.write((await codes.next()).value + '\n')
+    if (event.pairingRequired) {
+      const code = root && event.pairingRequired === 'author'
+        ? readFileSync(join(root,'mock-notice'),'utf8') : (await codes.next()).value
+      child.stdin.write(code + '\n')
+    }
     if (event.approvalRequired) {
       if (challenge) {
         assert.match(event.approvalRequired.challenge, /^[0-9a-f]{32}$/)
@@ -147,24 +152,25 @@ test('empty, malformed, repeated, oversized and unrelated answers fail closed', 
   }
 })
 
-test('explore --apply pairs the simulated writer, waits for fd 3, then pairs an independent observer', async t => {
+test('explore --apply pairs once, waits for fd 3 and verifies with the same resident', async t => {
   const d = await setup(t)
   const installed = join(d.root, 'installed')
   for (const part of ['bin', 'src', 'bridge', 'examples', 'package.json', 'test/support']) {
     cpSync(new URL('../' + part, import.meta.url), join(installed, part), { recursive: true })
   }
   // Isolate the loopback port and desktop in this disposable installation.
-  // Only the test host receives the simulated editor's pairing codes on fd 4.
+  // The detached fixture uses a private notification file, independent of the approval pipe.
   const receiver = join(installed, 'src', 'receiver.mjs')
   writeFileSync(receiver, readFileSync(receiver, 'utf8').replace('number = port', 'number = 0'))
   mkdirSync(join(installed, 'desktop'))
   writeFileSync(join(installed, 'desktop', 'mac.mjs'), `
-    import { writeSync } from 'node:fs'
+    import { writeFileSync } from 'node:fs'
+    import { join } from 'node:path'
     import { simulate } from '../test/support/driver.mjs'
     import { editor } from '../test/support/drawing.mjs'
     const driver = simulate(process.env.CREATIVE_FIGMA_HOME, {
       fetch(url, _, state) {
-        if (url.endsWith('/bind')) writeSync(4, state.code + '\\n')
+        if (url.endsWith('/bind')) writeFileSync(join(process.env.CREATIVE_FIGMA_HOME, 'mock-notice'), state.code, { mode:0o600, flag:'wx' })
       }
     })
     driver.document.fileKey = undefined
@@ -180,7 +186,12 @@ test('explore --apply pairs the simulated writer, waits for fd 3, then pairs an 
     pipe.end(JSON.stringify({ ...d.grant, challenge }))
   } })
   assert.equal(code, 0, JSON.stringify(events))
-  assert.deepEqual(events.map(e => e.pairingRequired ?? 'approval'), ['writer', 'approval', 'observer'])
+  const address = paths(d.root).socket + '.r'
+  const info = await reuse(address, {action:'status'})
+  assert.equal(info.from, operation)
+  assert.equal(info.attached, false)
+  await reuse(address, {action:'stop', resident:info.resident})
+  assert.deepEqual(events.map(e => e.pairingRequired ?? 'approval'), ['author', 'approval'])
   assert.equal(JSON.parse(output).status, 'verified')
   assert.equal(inspect(d.root, operation).status, 'verified')
 })

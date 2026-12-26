@@ -33,10 +33,22 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
       const request = job.sourceIds ? { kind: 'sources', targets: job.sourceIds }
         : { kind: 'layers', target: job.referenceId }
       if (job.derive) request.native = true
-      const reference = job.referenceId === null ? null : await observe(figma, request)
-      const index = await observe(figma, { kind: 'index' })
+      // Loading another page may yield to an edit of an earlier capture.
+      const guards = []
+      const pin = fn => guards.push(fn)
+      const laterLoad = job.roundBaseIds || job.basePageId !== figma.currentPage.id
+      const reference = job.referenceId === null ? null : await observe(figma, request, undefined, laterLoad && pin)
       check()
-      return { reference, index, rounds: roundStamps(figma, check) }
+      const index = await observe(figma, { kind: 'index', basePageId: job.basePageId }, undefined, job.roundBaseIds && pin)
+      check()
+      const rounds = await roundStamps(figma, check, job.roundBaseIds)
+      check()
+      for (const guard of guards) guard()
+      if (check.afterRead) {
+        check.afterRead()
+        delete check.afterRead
+      }
+      return { reference, index, rounds }
     }
     if (transport) {
       check.tags = transport.tags
@@ -77,11 +89,17 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
     const state = await snapshot()
     check()
     step('confirm')
+    const completion = { result, state }
+    if (job.edit || job.picks) {
+      const v = figma.viewport
+      completion.view = { page: figma.currentPage.id, selection: figma.currentPage.selection.map(n => n.id),
+        center: v.center, zoom: v.zoom, bounds: v.bounds }
+    }
     if (transport && job.preflight && !job.edit) {
-      await post('checkpoint', { result, state })
+      await post('checkpoint', completion)
       check()
     }
-    await post('complete', { result, state })
+    await post('complete', completion)
   } catch (e) {
     // Only fixed diagnostic categories can leave the editor on an error.
     let reason = 'plugin-task-failed'
@@ -101,7 +119,21 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
 // factory facade constrain ordinary effects. Neither is a hostile-code sandbox.
 export async function draw(figma, job, snapshot, post, check, step, recipe, makeDerivation) {
   step('capture-baseline')
+  // Factories can briefly append to the visible page. When it differs from
+  // the pinned index, protect that page's top-level entries independently.
+  function visibleRoots() {
+    check()
+    if (figma.currentPage.id === job.basePageId) return null
+    const nodes = figma.currentPage.children
+    if (nodes.length > 10000) throw Error('payload-too-large')
+    return JSON.stringify(nodes.map(node => [node.id, node.type, node.name]))
+  }
+  const initialRoots = visibleRoots()
+  function checkRoots() {
+    if (visibleRoots() !== initialRoots) throw Error('index-changed')
+  }
   const before = await snapshot()
+  checkRoots()
   if (before.index.pages.some(p => p.name === job.page)) throw Error('destination-exists')
   step('authorize')
   if (job.validationOnly === true) return before
@@ -112,7 +144,7 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
   if (JSON.stringify(current) !== JSON.stringify(before) || Date.now() >= permit.deadline) {
     throw Error('stale-baseline')
   }
-  check()
+  checkRoots()
   step('create-page')
   const page = figma.createPage()
   step('initialize-page')
@@ -202,8 +234,10 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
     }
   }
   step('run-recipe')
+  checkRoots()
   const frames = await recipe(tools, page, job.options, currentDraft)
   step('validate-draft')
+  checkRoots()
   currentDraft()
   for (const node of owned) {
     if (node.removed) continue
@@ -237,6 +271,7 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
 
 export async function inspect(figma, job, snapshot, post, check, inspectDrafts) {
   check()
+  const { basePageId } = job
   if (job.request.discover === true) {
     // Include both collisions on name and duplicates of the operation tag.
     // A copied or renamed page must never be chosen by position.
@@ -249,7 +284,7 @@ export async function inspect(figma, job, snapshot, post, check, inspectDrafts) 
     if (matches.length !== 1) throw Error('draft-ambiguous')
     const page = matches[0]
     if (page.name !== job.page || (check?.tags ? check.tags.read(page, tag) : page.getPluginData(tag)) !== job.operation ||
-        page.id === figma.currentPage.id) throw Error('wrong-draft')
+        page.id === basePageId) throw Error('wrong-draft')
     const raw = (check?.tags ? check.tags.read(page, key) : page.getPluginData(key))
     if (!raw) throw Error('draft-checkpoint-missing')
     let marker
@@ -259,8 +294,8 @@ export async function inspect(figma, job, snapshot, post, check, inspectDrafts) 
         !Array.isArray(marker.frameIds) || !marker.frameIds.length || marker.frameIds.length > 8 ||
         !marker.frameIds.every(id => typeof id === 'string' && /^\d+:\d+$/.test(id)) ||
         new Set(marker.frameIds).size !== marker.frameIds.length) throw Error('draft-checkpoint-invalid')
-    await page.loadAsync()
-    const request = { pageId: page.id, frameIds: marker.frameIds }
+    if (page.id !== figma.currentPage.id) await page.loadAsync()
+    const request = { pageId: page.id, frameIds: marker.frameIds, basePageId }
     const order = job.request.reverse ? marker.frameIds.slice().reverse() : marker.frameIds
     function unchanged() {
       check()
@@ -273,25 +308,41 @@ export async function inspect(figma, job, snapshot, post, check, inspectDrafts) 
       }
     }
     unchanged()
-    const draft = await inspectDrafts(figma, request)
+    const draft = await inspectDrafts(figma, request, verify => {
+      check.afterRead = () => { unchanged(); verify() }
+    })
     unchanged()
     const found = { pageId: page.id, frameIds: marker.frameIds, checkpoint: marker.checkpoint, order, draft }
     if (job.derive) found.derivations = marker.derivations
     return found
   }
-  const page = figma.root.children.find(n => n.id === job.request.pageId)
-  if (!page || page.name !== job.page || (check?.tags ? check.tags.read(page, 'creative-figma-operation') : page.getPluginData('creative-figma-operation')) !== job.operation) {
-    throw Error('wrong-draft')
+  function ownedPage() {
+    const page = figma.root.children.find(n => n.id === job.request.pageId)
+    if (!page || page.removed || page.id === basePageId || page.name !== job.page ||
+        (check?.tags ? check.tags.read(page, 'creative-figma-operation') : page.getPluginData('creative-figma-operation')) !== job.operation) {
+      throw Error('wrong-draft')
+    }
+    return page
   }
+  const page = ownedPage()
   const raw = job.derive && (check?.tags ? check.tags.read(page, 'creative-figma-completed') : page.getPluginData('creative-figma-completed'))
-  const result = await inspectDrafts(figma, job.request)
+  const result = await inspectDrafts(figma, { ...job.request, basePageId }, verify => {
+    // The final reference and page-index loads may yield after PNG export.
+    check.afterRead = () => {
+      const current = ownedPage()
+      if (job.derive && (current.children.length !== job.request.frameIds.length ||
+          (check.tags ? check.tags.read(current, 'creative-figma-completed') :
+            current.getPluginData('creative-figma-completed')) !== raw)) throw Error('draft-checkpoint-invalid')
+      verify()
+    }
+  })
   check()
+  ownedPage()
   if (!job.derive) return result
   let marker
   try { marker = JSON.parse(raw) } catch { throw Error('draft-checkpoint-invalid') }
   if (!marker || marker.pageId !== page.id || marker.operation !== job.operation ||
       page.children.length !== job.request.frameIds.length ||
-      (check?.tags ? check.tags.read(page, 'creative-figma-operation') : page.getPluginData('creative-figma-operation')) !== job.operation ||
       JSON.stringify(marker.frameIds) !== JSON.stringify(job.request.frameIds) ||
       (check?.tags ? check.tags.read(page, 'creative-figma-completed') : page.getPluginData('creative-figma-completed')) !== raw) throw Error('draft-checkpoint-invalid')
   return { draft: result, checkpoint: marker.checkpoint, derivations: marker.derivations }

@@ -3,6 +3,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { crc32, deflateSync } from 'node:zlib'
 import { observe } from '../bridge/observe.mjs'
+import { readers } from '../bridge/readers.mjs'
 import { verify } from '../src/verify.mjs'
 
 function chunk(type, data = Buffer.alloc(0)) {
@@ -67,6 +68,57 @@ test('index stays on the open page and excludes nested layers and selection', as
   assert.deepEqual(calls, [])
   assert.throws(() => verify(request, { ...result, pageId: '2:9' }), /current page/)
   assert.throws(() => verify(request, { ...result, selection: [] }), /fields/)
+})
+
+test('a staged index loads only its pinned base and preserves the visible page and selection', async () => {
+  const { figma } = fixture()
+  const base = figma.currentPage
+  const expected = await read(figma, { kind: 'index' })
+  const visible = figma.root.children[1]
+  visible.selection = [{ id: '2:1' }]
+  Object.defineProperty(visible, 'children', { get() { assert.fail('unrelated page read') } })
+  Object.defineProperty(figma, 'currentPage', { get: () => visible, set() { assert.fail('page switch') } })
+  let loaded = false
+  const entries = base.children
+  Object.defineProperty(base, 'children', { get() { assert(loaded); return entries } })
+  base.loadAsync = async () => { loaded = true }
+  const request = { kind: 'index', basePageId: base.id }
+  assert.deepEqual(await read(figma, request), expected)
+  assert.deepEqual(visible.selection, [{ id: '2:1' }])
+  for (const basePageId of ['1:3', null, 'I1:1;2:2', 1]) {
+    await assert.rejects(read(figma, { ...request, basePageId }))
+  }
+  await assert.rejects(read(figma, { ...request, target: base.id }))
+  figma.root.children.push(base)
+  await assert.rejects(read(figma, request))
+})
+
+test('a pinned index rejects target, document and view drift during hidden page loading', async () => {
+  for (const change of [
+    (figma, page) => { page.removed = true }, (figma, page) => { page.name += '!' },
+    figma => { figma.root.children.reverse() }, figma => { figma.fileKey = 'AnotherFile' },
+    figma => { figma.currentPage.selection = [] }, figma => { figma.viewport.zoom++ },
+    (figma, page) => { figma.currentPage = page }
+  ]) {
+    const { figma } = fixture()
+    const page = figma.root.children[1]
+    page.loadAsync = async () => change(figma, page)
+    await assert.rejects(read(figma, { kind: 'index', basePageId: page.id }))
+  }
+})
+
+test('the staged browser reader forwards guards for the reference and pinned index', async () => {
+  const { figma, text } = fixture()
+  const staged = runInNewContext(readers(true).observe, { transport: {} })
+  const guards = []
+  for (const request of [layersRead, { kind: 'index', basePageId: figma.currentPage.id }]) {
+    await staged(figma, request, undefined, guard => guards.push(guard))
+  }
+  guards.forEach(guard => guard())
+  text.characters += '!'
+  figma.currentPage.children[0].name += '!'
+  assert.throws(guards[0], /reference-changed/)
+  assert.throws(guards[1], /index-changed/)
 })
 
 test('text reads avoid visual getters and preserve order, Unicode and empty strings', async () => {

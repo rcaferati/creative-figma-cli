@@ -8,17 +8,18 @@ import { listen } from './receiver.mjs'
 import { checkGrant, once, stamp } from './plan.mjs'
 import { derivationTools } from '../bridge/derive.mjs'
 import { roundStamps } from '../bridge/rounds.mjs'
-import { checkDerivedParent, extendRounds } from './rounds.mjs'
+import { checkDerivedParent, extendRounds, roundBases } from './rounds.mjs'
 import { checkClaims } from './derive-proof.mjs'
 import { oneShot, draw, inspect } from '../bridge/once.mjs'
 import { readers as stagedReaders } from '../bridge/readers.mjs'
 import { expectedRevision } from './layout-report.mjs'
+import { recordWriterView } from './revision-evidence.mjs'
 import { capture, revise } from '../bridge/revise.mjs'
 import { promote, readPromotion, inspectPromotion } from '../bridge/promote.mjs'
 
 const secret = () => randomBytes(32).toString('hex')
-const blockedReasons = ['browser-font-unavailable', 'context-changed', 'stale-baseline', 'destination-exists', 'placement-failed', 'payload-too-large',
-  'wrong-draft', 'invalid-draft-frames', 'invalid-order', 'draft-changed',
+const blockedReasons = ['index-changed', 'browser-font-unavailable', 'context-changed', 'stale-baseline', 'destination-exists', 'placement-failed', 'payload-too-large',
+  'wrong-draft', 'invalid-draft-frames', 'invalid-order', 'draft-changed', 'reference-changed',
   'stale-target', 'locked-target', 'unsafe-target', 'invalid-destination', 'destination-changed',
   'invalid-derivation', 'stale-source', 'placement-uncertain',
   'protected-reference', 'draft-ambiguous', 'draft-checkpoint-missing', 'draft-checkpoint-invalid']
@@ -92,6 +93,10 @@ function checkState(ctx, state, newPage, destination) {
     checkDerivedParent(ctx, state)
   }
   check(equal(state.index, expected), 'index-changed')
+  if (state.before) {
+    const view = ctx.plan.action === 'promote' ? state.before.source?.view : state.before.view
+    check(state.index.pages.some(page => page.id === view?.page), 'invalid-view')
+  }
 }
 
 function validateCreation(plan, result) {
@@ -130,10 +135,13 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
   const privateProof = !!(plan.binding && write && !revision)
   let proofHash
   const deferred = write && typeof grant === 'function'
+  const split = link?.resident && !write && plan.action === 'explore' && request?.frameIds?.length > 2
+  const images = []
+  let transferred = 0, discarded = 0
   check(!write || deferred === !link, 'invalid-task')
   let staged, detached = false, baseline, decision, poll = 0, waiting = false
   const approval = new AbortController()
-  if (link) check(!source && request && !driver, 'invalid-task')
+  if (link) check(!driver && (source ? link.recipeHash === plan.recipeHash && link.stagedSource === source : request), 'invalid-task')
   check(revision || promotion ? request && !source && plan.parentOperation && Boolean(prepare) === Boolean(grant)
     : !prepare && write !== Boolean(request), 'invalid-task')
   const ticket = secret()
@@ -177,6 +185,35 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
     })
     try {
       const data = await readBody(req)
+      if (link?.resident && !write && req.url === '/view-moved') {
+        active('bound')
+        check(equal(data, {}), 'unexpected-bridge-message')
+        link.check(ctx)
+        link.complete()
+        reply({ discarded:true })
+        return fail(new Error('context-changed'))
+      }
+      if (split && req.url === '/discard-frames') {
+        active('bound')
+        check(discarded < 2 && data?.attempt === discarded + 1 &&
+          Object.keys(data).length === 1, 'invalid-draft-frames')
+        images.length = 0
+        transferred = 0
+        link.progress(0, request.frameIds.length)
+        return reply({ discarded:++discarded })
+      }
+      if (split && req.url === '/frame') {
+        active('bound')
+        const { id, png } = data
+        check(Object.keys(data).length === 2 && typeof id === 'string' &&
+          request.frameIds[images.length] === id && typeof png === 'string' && png.length &&
+          png.length <= 16 * 1024 * 1024, 'invalid-draft-frames')
+        transferred += Buffer.byteLength(png)
+        check(transferred <= 30 * 1024 * 1024, 'payload-too-large')
+        images.push(png)
+        link.progress(images.length, request.frameIds.length)
+        return reply({ accepted:id })
+      }
       if (req.url === '/blocked') {
         // The host owns the role. Ignore any unrecognized label and preserve
         // the last observed host step when the plugin cannot report a cause.
@@ -280,6 +317,16 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
       check(witnessing || req.url === '/complete', 'unexpected-bridge-message')
       phase = 'confirming'
       step('confirm')
+      if (split) {
+        const frames = (plan.derive ? data.result?.draft : data.result)?.frames
+        check(images.length === request.frameIds.length && Array.isArray(frames) &&
+          frames.length === images.length, 'invalid-draft-frames')
+        check(transferred + Buffer.byteLength(JSON.stringify(data)) <= 32 * 1024 * 1024, 'payload-too-large')
+        for (const [i, frame] of frames.entries()) {
+          check(frame.id === request.frameIds[i] && frame.png === null, 'invalid-draft-frames')
+          frame.png = images[i]
+        }
+      }
       const discovery = !write && plan.action === 'explore' && request.discover === true
       if (discovery && data.result?.missing !== undefined) {
         check(equal(data.result, { missing: true }), 'invalid-creation')
@@ -295,8 +342,14 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
           copies.every(c => /^\d+:\d+$/.test(c.copy)) && new Set(copies.map(c => c.copy)).size === copies.length,
         'promotion-unconfirmed')
       }
-      checkState(ctx, data.state, source || discovery ? data.result.pageId : request.pageId,
+      if (link && !write && request?.observe) {
+        check(data.state === null && plan.action === 'explore', 'invalid-task')
+      } else checkState(ctx, data.state, source || discovery ? data.result.pageId : request.pageId,
         promotion ? data.result.destination : undefined)
+      if (revision || promotion) {
+        const view = write ? data.view : promotion ? data.result.source.view : data.result.view
+        check(data.state.index.pages.some(page => page.id === view?.page), 'invalid-view')
+      }
       if (link) link.check(ctx)
       else if (!detached) await desktop.checkContext()
       active('confirming')
@@ -307,6 +360,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         return reply({ retained: true })
       }
       if (privateProof) check(proofHash === digest(JSON.stringify(data)), 'draft-checkpoint-invalid')
+      if (write && (revision || promotion)) recordWriterView(ctx, data.result, data.view)
       if (write) once(dir, promotion ? 'promoted.json' : revision ? 'changed.json' : 'created.json', data.result)
       if (link) link.complete()
       phase = 'complete'
@@ -319,7 +373,8 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
   }
   const server = link ? link.listen(receive, fail) : await listen(receive, number)
   function task() {
-    return { title: plan.title, page: plan.page, referenceId: plan.referenceId,
+    const ids = request?.observe ? [] : roundBases(ctx)
+    return { basePageId: ctx.index.pageId ?? null, ...(ids.length && { roundBaseIds: ids }), title: plan.title, page: plan.page, referenceId: plan.referenceId,
       ...(plan.derive && { derive: true }),
       ...(plan.sources && { sourceIds: plan.sources.map(pin => pin.target) }),
       operation: plan.operation, url: server.url, ticket, proof,
@@ -336,8 +391,9 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
       link.check(ctx)
       phase = 'bound'
       step(write ? 'wait-for-task' : 'observe')
-      deadline(90000)
+      deadline(split ? 180000 : 90000)
       await link.submit(task())
+      if (split) link.progress(0, request.frameIds.length)
       return await outcome.promise
     }
     step('launch')

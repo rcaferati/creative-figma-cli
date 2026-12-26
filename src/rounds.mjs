@@ -1,3 +1,4 @@
+import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { check } from './commands.mjs'
@@ -24,7 +25,42 @@ function verified(ctx, operation, action, active = false) {
   return row
 }
 
-function confirmed(ctx, page, stamp, prefix, active) {
+// A later round may have started on another page. Stage only the additional
+// page IDs pinned by verified receipts with this draft in their exact prefix.
+// A page name, live stamp or current selection cannot authorize another read.
+export function roundBases(ctx) {
+  const { plan, index, dir, paths: { base } } = ctx
+  let pageId = plan.pageId
+  if (plan.action === 'explore') {
+    const file = ['created.json', 'recovered.json'].map(name => join(dir, name)).find(existsSync)
+    if (!file) return []
+    pageId = read(file).pageId
+  }
+  const prefix = [...index.pages, { id: pageId, name: plan.page }]
+  const folder = privateDir(join(base, 'operations'))
+  const ids = new Set()
+  for (const operation of readdirSync(folder).filter(uuid)) {
+    if (operation === (plan.parentOperation ?? plan.operation)) continue
+    try {
+      const entry = privateDir(join(folder, operation))
+      const { plan: later, digest: sum } = read(join(entry, 'plan.json'))
+      if (later.operation !== operation || later.title !== plan.title || !equal(later.binding, plan.binding) ||
+          later.action !== 'explore' || sum !== hash(later) || !existsSync(join(entry, 'issued.json'))) continue
+      const { data, record } = verifiedRead(base, later.index, ['index'])
+      if (data.pageId === index.pageId || !equal(record.browser, plan.binding) ||
+          record.titleHash !== digest(plan.title) || later.indexHash !== hash(data) ||
+          !equal(data.pages.slice(0, prefix.length), prefix)) continue
+      verified(ctx, operation, 'explore')
+      ids.add(data.pageId)
+    } catch {
+      // A damaged record cannot add scope. Matching live pages will still
+      // require an independent, intact receipt below or fail closed.
+    }
+  }
+  return [...ids].sort()
+}
+
+function confirmed(ctx, page, stamp, prefix, active, bases) {
   valid(stamp && stamp.promotion === undefined && uuid(stamp.checkpoint))
   const { operation } = stamp
   const { base } = ctx.paths
@@ -35,18 +71,21 @@ function confirmed(ctx, page, stamp, prefix, active) {
   const permit = read(join(dir, 'issued.json'))
   const review = read(join(privateDir(join(dir, row.verification.receipt)), 'verified.json'))
   valid(equal(plan.binding, ctx.plan.binding) && equal(review.binding, plan.binding) &&
-    plan.title === ctx.plan.title && plan.page === page.name && plan.indexHash === hash(prefix) &&
+    plan.title === ctx.plan.title && plan.page === page.name &&
     permit.checkpoint === stamp.checkpoint && review.pageId === page.id &&
     equal(review.frames.map(frame => frame.id), stamp.frameIds) &&
     equal(review.derivations?.map(({ layers, ...claim }) => claim), stamp.derivations))
   if (active) {
     const parent = ctx.plan.action !== 'explore'
-    valid(operation === (parent ? ctx.plan.parentOperation : ctx.plan.operation) &&
+    valid(plan.indexHash === hash(prefix) && operation === (parent ? ctx.plan.parentOperation : ctx.plan.operation) &&
       proposal.digest === (parent ? ctx.plan.parentDigest : ctx.digest))
     if (parent) valid(ctx.plan.pageId === page.id && equal(ctx.request.frameIds, stamp.frameIds))
   } else {
     const { record, data } = verifiedRead(base, plan.index, ['index'])
-    valid(equal(record.browser, plan.binding) && record.titleHash === digest(ctx.plan.title) && equal(data, prefix))
+    const pageId = data.pageId
+    const children = pageId === prefix.pageId ? prefix.children : bases.get(pageId)
+    valid(equal(record.browser, plan.binding) && record.titleHash === digest(ctx.plan.title) &&
+      plan.indexHash === hash(data) && equal(data, { ...prefix, pageId, children }))
     return { stamp, page, digest: proposal.digest, index: data, registered: [] }
   }
 }
@@ -85,7 +124,7 @@ export function checkDerivedParent(ctx, state) {
 
 // Keep the original index and active draft in place. A verified round may
 // precede or follow a registered promotion. Its own signed-off starting
-// index must be the exact prefix, including current page and children.
+// index must match the exact prefix and the children on its own base page.
 export function extendRounds(ctx, state, expected, newPage) {
   try {
     const { pages } = state.index
@@ -96,8 +135,15 @@ export function extendRounds(ctx, state, expected, newPage) {
       equal(state.index, { ...expected, pages }) && required[start].id === newPage &&
       equal(pages.slice(0, start + 1), required.slice(0, start + 1)))
     const pageIds = new Set(pages.map(page => page.id))
-    const stamps = new Map(), operations = new Set()
+    const stamps = new Map(), operations = new Set(), bases = new Map()
     for (const stamp of state.rounds) {
+      if (stamp.kind === 'children') {
+        const { target } = stamp
+        valid(pageIds.has(target) && target !== ctx.index.pageId && !bases.has(target))
+        verify({ kind: 'children', target }, stamp)
+        bases.set(target, stamp.children)
+        continue
+      }
       valid(pageIds.has(stamp.pageId) && !stamps.has(stamp.pageId) && !operations.has(stamp.operation))
       stamps.set(stamp.pageId, stamp)
       operations.add(stamp.operation)
@@ -117,7 +163,7 @@ export function extendRounds(ctx, state, expected, newPage) {
       valid(!ids.has(page.id) && !names.has(page.name))
       const stamp = stamps.get(page.id)
       if (stamp?.promotion) confirmedPromotion(ctx, page, stamp, owner)
-      else owner = confirmed(ctx, page, stamp, { ...ctx.index, pages: expanded }, false)
+      else owner = confirmed(ctx, page, stamp, { ...ctx.index, pages: expanded }, false, bases)
       names.add(page.name)
       expanded.push({ id: page.id, name: page.name })
     }

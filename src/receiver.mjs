@@ -143,7 +143,7 @@ export async function receiver({ paths, job, number, onFailure, maxReads = 4 }) 
   return {
     arm(signal) {
       check(phase === 'idle' && signals.includes(signal) && signal !== 'mismatch', 'unsafe-desktop-signal')
-      check(job.target.fileKey ? signal !== 'unverified' : signal !== 'matching', 'invalid-desktop-signal')
+      check(job.target.fileKey && !pair ? signal !== 'unverified' : signal !== 'matching', 'invalid-desktop-signal')
       desktopKey = signal
       reset = stage(paths, { url: server.url, proof, ticket, target: job.target, desktopKey,
         command: pair ? 'pair' : 'read', probe: job.action === 'probe',

@@ -8,7 +8,7 @@ Use `revise` for a precise change or a [coordinated correction](#coordinate-a-la
 
 Use `creative-figma context --operation "$EXPLORE_ID"` for the baseline and eligible IDs. The `characters` property replaces an entire line. Give the text layer an explicit name when creating it. Older reviews lack automatic naming metadata, so refresh those before relying on the edit list. The writer always checks the live layer.
 
-Start with a verified exploration or `review` receipt. Leave the original reference page selected and keep working in another app. Inspect the review PNGs alongside `layers.json` and set the shell variables below from that review.
+Start with a verified exploration or `review` receipt. Inspect the review PNGs alongside `layers.json` and set the shell variables below from that review. Keep the draft you are editing off the active page.
 
 | Variable | Source |
 | --- | --- |
@@ -72,11 +72,11 @@ Inspect the plan and its digest. Use the **new revision operation ID** from `pla
 creative-figma apply --operation "$REVISION_ID"
 ```
 
-First pair the writer. The CLI checks the live draft before authorization. A single text or opacity edit can preserve unrelated sibling changes already present in the live capture. A coordinated correction requires every reviewed frame's layers and PNG to match the review.
+The resident checks the live draft before authorization. A single text or opacity edit can preserve unrelated sibling changes already present in the live capture. A coordinated correction requires every reviewed frame’s layers and PNG to match the review.
 
 Check every assignment in order. The writer loads required fonts and rechecks the live state before a permit can be issued. It checks targets again before assignment, applies changes in order and reads back each value. Figma can leave a partial edit if a setter fails. The writer stops at the first failure and never retries or rolls back.
 
-After the write, a fresh observer checks the result. In [Chrome](browser.md), the CLI handles pairing automatically. On Desktop, pair the observer or append [`--background-key "$KEY"`](local.md#background-pairing) to `apply` or `approve` to pair both plugins automatically. For an [existing author session](local.md#author-sessions), use `--session "$SESSION"` alone. A [trusted host](explore.md#trusted-hosts) follows the same verification order.
+After the write, a fresh observer checks the result independently on the same resident. Add [`--background-key "$KEY"`](local.md#background-pairing) to live Desktop commands for automatic pairing. For an [explicit author session](local.md#author-sessions), use `--session "$SESSION"` alone. [Chrome](browser.md) handles pairing automatically.
 
 ## Check the comparison
 
@@ -102,7 +102,7 @@ The private home stores `revisions/<uuid>/` with `plan.json`, `started.json`, th
 | `revised-unverified` | The writer acknowledged. Inspect the mismatch or missing evidence, then retry only the observer. |
 | `write-unresolved` | The permit was issued and confirmation is missing. The change may already exist. Inspect the current state without repeating the write. |
 
-After a permit was issued, including a lost reply, pair a fresh observer with this command.
+After a permit was issued, including a lost reply, check the result with this read-only command.
 
 ```sh
 creative-figma revise --verify "$REVISION_ID"

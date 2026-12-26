@@ -28,7 +28,7 @@ function request([action, ...args]) {
 
 // Only start can fork. Keep the target and the optional one-time challenge
 // off the owner's command line. The CLI owns stdin until the handoff.
-function start(job) {
+export function start(job) {
   const child = fork(new URL('./resident-worker.mjs', import.meta.url), [], {
     // Windows retains a directory handle for a detached process's cwd.
     // Keep the caller's workspace removable while a refused worker exits.

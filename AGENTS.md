@@ -6,6 +6,8 @@ Use [the operating skill](skills/creative-figma/SKILL.md) for design work. From 
 
 ## Working on the CLI
 
+- Reuse the matching resident before checking the Desktop UI. Verify by stable document and page identity. Never ask the operator to restore a former page, close a menu or keep switching apps to finish a read.
+
 - Preserve trusted custom drawing recipes and native editable layers. Treat sample artwork as an example. Keep the explicit receipt-based workflow available when simplifying common actions.
 - Keep reusable readers read-only. Check `creative-figma auth status` in the original private home. In Autonomous (default) and Scoped, use `apply` within the brief and active scope. Respect expiry and revocation. Never widen a scope or change modes to complete a task. In Manual, the operator uses `approve` once per write. Never approve your own proposal.
 - Verify the proposal against the bound editor and release any Desktop helper before authorization. Recheck before issuing a single-use permit. All modes verify through a fresh read-only observer and preserve uncertain outcomes for [read-only recovery](docs/recovery.md).

@@ -10,7 +10,7 @@ function fixture() {
     basePageId: '0:1', pageId: '0:2', parentOperation: 'original', frameIds: ['1:1'], referenceId: null }
   const { pageId, frameIds, title, page, referenceId, parentOperation } = config
   const calls = [], fonts = [], writes = [], nodes = new Map()
-  const active = { id: config.basePageId, selection: [], children: [] }
+  const active = { id: config.basePageId, type: 'PAGE', name: 'Original', selection: [], children: [] }
   const draft = { id: pageId, name: page, type: 'PAGE', children: [], loadAsync: async () => {},
     getPluginData: key => key === 'creative-figma-operation' ? parentOperation : '' }
   const figma = {
@@ -43,7 +43,8 @@ function fixture() {
       before: n[property], value, path, dependencies: 'a'.repeat(64) }
   }
   const job = { url: 'test:/task', ticket: 'c', proof: 'd', title, page, referenceId, operation: 'adjust', parentOperation,
-    request: { pageId, frameIds }, edit: [edit(rect, 'width', 40), edit(rect, 'x', 50), edit(label, 'x', 55)] }
+    basePageId: config.basePageId, request: { pageId, frameIds },
+    edit: [edit(rect, 'width', 40), edit(rect, 'x', 50), edit(label, 'x', 55)] }
   const permit = { operation: job.operation, deadline: Date.now() + 5000 }
   async function run(onAuthorize = () => {}) {
     await runInNewContext(authorBundle(config), { figma, async fetch(url, options) {

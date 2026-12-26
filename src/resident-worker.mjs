@@ -1,3 +1,4 @@
+import { retryingObserver } from './session.mjs'
 import { once } from 'node:events'
 import * as desktop from '../desktop/mac.mjs'
 import { startAuthor } from './author.mjs'
@@ -30,7 +31,7 @@ async function next(message) {
 async function run() {
   const job = await next()
   check(job?.action === 'start' && uuid(job.from) &&
-    Object.keys(job).every(k => ['action', 'from', 'backgroundKey'].includes(k)), 'invalid-resident-command')
+    Object.keys(job).every(k => ['action', 'from', 'backgroundKey', 'managed', 'capture', 'recipePath'].includes(k)), 'invalid-resident-command')
   const binding = backgroundBinding(job.backgroundKey)
   let prompted = false
   async function codeFromEditor() {
@@ -41,7 +42,8 @@ async function run() {
     return answer.code
   }
   const info = await startAuthor(home(), job.from, {
-    driver: desktop, signal, codeFromEditor, ...binding, resident: true
+    driver: retryingObserver(desktop), signal, codeFromEditor, ...binding, resident: true,
+    managed: job.managed === true, capture:job.capture, recipePath:job.recipePath
   })
   // A successful pairing still belongs to the launching CLI until it has
   // acknowledged the exact resident. Loss of IPC before then retires it.

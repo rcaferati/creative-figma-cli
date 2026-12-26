@@ -1,15 +1,45 @@
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { backgroundBinding, check, validate, sessionControl } from './commands.mjs'
 import { persistent, sessionInfo } from './continuity.mjs'
 import { ready, record, digest } from './local.mjs'
 import { receiver } from './receiver.mjs'
-import { openSocket } from './socket.mjs'
+import { openSocket, reason } from './socket.mjs'
 import { readiness } from './browser-home.mjs'
 import { verify } from './verify.mjs'
 
 const limit = 4
 const idleMs = 15000
 const pairMs = 60000
+const transient = new Set(['editor-not-ready', 'menu-busy', 'figma-foreground'])
+const wrapped = new WeakSet()
+
+// Keep one listener and one task. Until onReady, the native helper has not
+// armed the plugin. After that boundary even a lost launch reply is final.
+export function retryingObserver(driver) {
+  if (!driver || driver.instance || wrapped.has(driver)) return driver
+  const observer = { ...driver, async launch(options) {
+    const { backgroundKey, write, command, signal, onReady } = options
+    if (!backgroundKey || write !== false || command !== 'Pair') return driver.launch(options)
+    const waits = [400, 1200]
+    let armed = false
+    const request = { ...options, onReady(info) {
+      armed = true
+      return onReady(info)
+    } }
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted()
+      try { return await driver.launch(request) }
+      catch (error) {
+        if (armed || attempt === waits.length || !transient.has(reason(error))) throw error
+        await delay(waits[attempt], undefined, { signal })
+        if (armed) throw error
+      }
+    }
+  } }
+  wrapped.add(observer)
+  return observer
+}
 
 // This session is the only owner of an individual plugin instance. Dispatch is
 // single-shot. The socket accepts typed reads and explicit termination only.
@@ -24,19 +54,27 @@ export function captureBaseline(title, node, options, sources) {
   check(node === undefined || sources === undefined, 'conflicting-reference')
   const request = sources ?? (node === undefined ? undefined : { kind: 'layers', target: node })
   if (request) validate({ action: 'read', target, request, once: true })
-  return session({ action: 'pair', target }, options, { node, request })
+  // Pass the native key privately. A capture has no persistent reader and
+  // must never publish a socket, even when pairing needs no terminal input.
+  return session({ action: 'pair', target }, options, { node, request, ...backgroundBinding(options.backgroundKey) })
 }
 
 async function session(job, {
   root, driver, signal, number, idle = job.persistent ? persistent.idle : idleMs,
-  pairing = pairMs, claimTimeout, onError = () => {}, codeFromEditor
+  pairing = pairMs, claimTimeout, onError = () => {}, codeFromEditor, autoReader = false
 }, capture) {
   validate(job)
   check(['pair', 'read', 'probe'].includes(job.action), 'unsupported-command')
   if (job.action === 'read') check(job.target.fileKey && !job.code, 'pairing-required')
   const paths = ready(root)
+  // Worker-only option. Keep a direct file-key read bound to the same
+  // verified plugin, without ever accepting a title-only follow-up.
+  check(!autoReader || (job.action === 'read' && !paths.binding), 'unexpected-options')
+  const keyedResident = autoReader && !job.once
+  const backgroundKey = autoReader ? job.target.fileKey : capture?.backgroundKey ?? job.backgroundKey
+  check(!paths.binding || !backgroundKey, 'unexpected-options')
   const session = randomUUID()
-  const maxReads = job.persistent ? persistent.reads : limit
+  const maxReads = job.persistent || keyedResident ? persistent.reads : limit
   let releasing = false
   let detached = false
   let until = Infinity
@@ -99,7 +137,7 @@ async function session(job, {
     }
     if (!detached) await desktop.checkContext()
     active()
-    if (job.persistent && !detached) {
+    if ((job.persistent || keyedResident) && !detached) {
       check(!count && binding === 'paired-instance', 'pairing-required')
       // EOF asks the helper to recheck the target and restore reporting.
       // The plugin and its private channel stay alive. A rejected cleanup
@@ -120,7 +158,7 @@ async function session(job, {
       ...(paths.binding && { backend: 'browser', browser: paths.binding, instance: driver.instance }),
       titleHash: digest(job.target.title),
       documentWrites: 0, reader: last ? 'closed' : capture ? 'private' : detached ? 'persistent' : 'reusable',
-      ...(job.backgroundKey && count === 1 ? { backgroundPaired: true } : {}),
+      ...(backgroundKey && count === 1 ? { backgroundPaired: true } : {}),
       ...(detached ? { ...(paths.binding ? { browserVerified: true } : readiness()), expiresAt: new Date(until).toISOString(),
         idleTimeoutMs: idle, remainingReads: last ? 0 : maxReads - count } : {}),
       elapsedMs: Math.round(performance.now() - startTime),
@@ -131,6 +169,14 @@ async function session(job, {
   }
   async function handle(command) {
     validate(command)
+    if (keyedResident && command.action === 'health') {
+      active()
+      check(command.target?.title === job.target.title &&
+        (command.backgroundKey ?? command.target.fileKey) === job.target.fileKey, 'reader-target-mismatch')
+      const ready = !!detached && !busy && Date.now() < expires && channel.status().state === 'connected'
+      return { local:'initialized', manifest:paths.manifest, ready, identityVerified:false,
+        desktop:{ready,transport:'reader',desktopReleased:detached} }
+    }
     check(command.action === 'end-reads' || command.action === 'read' || sessionControl(command.action), 'read-only-session')
     active()
     check(!busy, 'reader-busy')
@@ -177,18 +223,24 @@ async function session(job, {
   try {
     signal?.throwIfAborted()
     signal?.addEventListener('abort', abort, { once: true })
-    channel = await receiver({ paths, job, number, onFailure: interrupt, maxReads })
+    // Use the same private editor challenge as a cold author. Desktop
+    // checks the URL, the plugin must also match any key it can report.
+    const wire = autoReader ? { action:'pair', target:job.target, persistent:keyedResident } : job
+    channel = await receiver({ paths, job:wire,
+      number, onFailure: interrupt, maxReads })
     active()
-    desktop = await driver.launch({
-      ...job.target, ...(paths.binding && { reader: true }), ...backgroundBinding(job.backgroundKey),
-      command: job.action === 'pair' ? 'Pair' : 'Read only', signal: controller.signal,
+    const launcher = backgroundKey ? retryingObserver(driver) : driver
+    desktop = await launcher.launch({
+      ...(autoReader ? {title:job.target.title} : job.target), ...(paths.binding && { reader: true }),
+      ...(backgroundKey && { backgroundKey, write: false }),
+      command: wire.action === 'pair' ? 'Pair' : 'Read only', signal: controller.signal,
       onReady: ({ documentKey }) => { active(); channel.arm(documentKey) }
     })
     desktop.closed.then(() => {
       if (!closing && !releasing) interrupt(new Error('desktop-context-lost'))
     }, interrupt)
     const report = await channel.claim(claimTimeout).catch(error => {
-      if (job.backgroundKey && error.message === 'bridge-timeout') throw new Error('background-plugin-unconfirmed')
+      if (backgroundKey && error.message === 'bridge-timeout') throw new Error('background-plugin-unconfirmed')
       throw error
     })
     await desktop.checkContext()
@@ -199,21 +251,20 @@ async function session(job, {
         verified: true, contentRead: false, documentWrites: 0 }
       return { ...report, verified: report.binding !== 'unverified', contentRead: false }
     }
-    if (job.backgroundKey || (paths.binding && !capture && job.action === 'pair')) {
-      // Obtain the notification independently from the pinned editor. The
-      // existing read path checks the code against the receiver's challenge
-      // and withholds the first receipt and socket until desktop release.
-      check(typeof desktop.readPairingCode === 'function', 'background-pairing-unavailable')
-      const code = await desktop.readPairingCode()
-      active()
-      check(typeof code === 'string' && /^\d{8}$/.test(code), 'pairing-failed')
-      return await read({ request: { kind: 'index' }, code, once: false })
-    }
-    if (capture) {
-      timer = setTimeout(() => interrupt(new Error('pairing-expired')), pairing)
-      const code = paths.binding ? await desktop.readPairingCode() : await codeFromEditor('reader', prompt.signal)
+    if (wire.action === 'pair' && (capture || backgroundKey || paths.binding)) {
+      // Verify the private challenge through the ordinary read path. Never
+      // fall back to prompting if a keyed connection fails.
+      if (capture) timer = setTimeout(() => interrupt(new Error('pairing-expired')), pairing)
+      let code
+      if (backgroundKey || paths.binding) {
+        check(typeof desktop.readPairingCode === 'function', 'background-pairing-unavailable')
+        code = await desktop.readPairingCode()
+      } else code = await codeFromEditor('reader', prompt.signal)
       clearTimeout(timer)
       active()
+      check(typeof code === 'string' && /^\d{8}$/.test(code), 'pairing-failed')
+      if (autoReader) return await read({ ...job, code })
+      if (!capture) return await read({ request: { kind: 'index' }, code, once: false })
       const index = await read({ request: { kind: 'index' }, code, once: !capture.request })
       if (!capture.request) return { index: index.id, blank: true }
       const reference = await read({ request: capture.request, once: true })

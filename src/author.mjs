@@ -4,31 +4,38 @@ import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { backgroundBinding, check, sessionControl, validate as validateControl } from './commands.mjs'
 import { idleChannel, persistent, sessionInfo } from './continuity.mjs'
-import { ready, paths, stageAuthor } from './local.mjs'
+import { ready, paths, stageAuthor, digest, record } from './local.mjs'
 import { checkBinding, readiness } from './browser-home.mjs'
 import { listen } from './receiver.mjs'
 import { openSocket, reuse } from './socket.mjs'
-import { loadPlan, read, uuid } from './plan.mjs'
+import { loadPlan, read, uuid, recipe, preview, validateExplore } from './plan.mjs'
 import { inspect, unresolvedWrites } from './journal.mjs'
 import { creation } from './drafts.mjs'
 import { reconcileOperation, recheck } from './recovery.mjs'
-import { previewRevision, preflightRevision, applyRevision } from './revise.mjs'
+import { previewRevision, preflightRevision, applyRevision, preflightPrepared } from './revise.mjs'
 import { previewPromotion, preflightPromotion, applyPromotion } from './promote.mjs'
+import { dispatch } from './one-shot.mjs'
+import { verify } from './verify.mjs'
+import { apply } from './explore.mjs'
 import { authorBundle } from '../bridge/author.mjs'
 
 const secret = () => randomBytes(32).toString('hex')
 const socket = p => p.socket + '.a'
 const sameFields = (value, list) => value && Object.getPrototypeOf(value) === Object.prototype &&
   Object.keys(value).length === list.length && list.every(k => Object.hasOwn(value, k))
-const allowed = ['revise', 'promote', 'preflight', 'review', 'reconcile', 'end', 'preview-revision', 'preview-promotion']
-const write = action => action === 'revise' || action === 'promote'
+const allowed = ['observe', 'verify', 'explore', 'revise', 'promote', 'preflight', 'review', 'reconcile', 'end', 'preview-revision', 'preview-promotion']
+const write = action => action === 'explore' || action === 'revise' || action === 'promote'
 
 function validate(command) {
   const action = command?.action
   if (sessionControl(action)) return validateControl(command)
   check(uuid(command?.session) && allowed.includes(action), 'invalid-author-command')
   const keys = ['action', 'session']
-  if (action.startsWith('preview-')) {
+  if (action === 'observe') {
+    keys.push('target', 'request')
+    validateControl({ action: 'read', target: command.target, request: command.request, once: true })
+    check(command.target.fileKey, 'pairing-required')
+  } else if (action.startsWith('preview-')) {
     keys.push('input')
     const { input } = command
     const extra = action === 'preview-revision'
@@ -56,8 +63,8 @@ function validate(command) {
 export async function sendAuthor(root, command) {
   validate(command)
   const { action, operation } = command
-  // An apply can take three 90-second tasks (observe, write, verify).
-  const limits = { timeout: write(action) ? 305000 : 205000, bytes: 1024 * 1024 }
+  // Allow two 90-second checks and a bounded multi-frame verification.
+  const limits = { timeout: write(action) ? 395000 : 205000, bytes: 1024 * 1024 }
   let reply
   try {
     reply = await reuse(socket(paths(root)), command, limits)
@@ -94,7 +101,7 @@ function belong(root, from, operation, action) {
     check(plan.parentOperation === from, 'author-target-mismatch')
     return { ...status, digest }
   }
-  return status
+  return { ...status, digest: loadPlan(root, from).digest }
 }
 
 // No client-supplied source, document reference, callback, raw edit, or
@@ -109,6 +116,11 @@ async function execute(root, from, command, runtime, previous) {
     belong(root, from, input.from)
     return previewPromotion(root, input, runtime)
   }
+  if (action === 'observe') return runtime.read(command)
+  if (action === 'verify') {
+    belong(root, from, operation, 'revise')
+    return recheck(root, operation, runtime, 'revise')
+  }
   if (action === 'review') {
     check(operation === from, 'author-target-mismatch')
     return recheck(root, from, runtime, 'explore')
@@ -118,7 +130,7 @@ async function execute(root, from, command, runtime, previous) {
     return reconcileOperation(root, operation, runtime)
   }
   const row = belong(root, from, operation, action === 'preflight' ? undefined : action)
-  check(write(row.action), 'wrong-operation-kind')
+  check(write(row.action) && (row.action !== 'explore' || runtime.recipePath), 'wrong-operation-kind')
   check(row.status === 'prepared', 'operation-already-used')
   if (write(action)) {
     check(previous && previous.preflight === command.preflight && previous.session === command.session &&
@@ -128,25 +140,56 @@ async function execute(root, from, command, runtime, previous) {
   }
   // The observer gets neither the grant nor edit instructions. An
   // intervening change must fail before apply* consumes the proposal.
+  if (row.action === 'explore') {
+    check(runtime.recipePath && recipe(runtime.recipePath).sha256 === runtime.link.recipeHash, 'recipe-changed')
+    const ctx = loadPlan(root, operation)
+    const report = await preflightPrepared({ ...ctx, request: { baseline: true } }, runtime, () => {})
+    check(report.digest === row.digest, 'plan-changed')
+    if (action === 'preflight') return { ...report, preflight: randomUUID() }
+    return apply(root, operation, runtime.recipePath, grant, { ...runtime, verifiedAt: previous.verifiedAt })
+  }
   const observe = row.action === 'revise' ? preflightRevision : preflightPromotion
   const report = await observe(root, operation, runtime)
   check(report.digest === row.digest, 'plan-changed')
   if (action === 'preflight') return { ...report, preflight: randomUUID() }
-  const apply = action === 'revise' ? applyRevision : applyPromotion
-  return apply(root, operation, grant, { ...runtime, verifiedAt: previous.verifiedAt })
+  const commit = action === 'revise' ? applyRevision : applyPromotion
+  return commit(root, operation, grant, { ...runtime, verifiedAt: previous.verifiedAt })
 }
 
 // One listener owns the registration. Each task still has its own ticket,
 // proof, validated message sequence, timeout, precondition and evidence.
 export async function startAuthor(root, from, {
   driver, number, codeFromEditor, signal, idle = persistent.idle, claimTimeout = 75000, backgroundKey,
-  resident = false
+  resident = false, managed = false, recipePath, capture
 }) {
   signal?.throwIfAborted()
   const binding = backgroundBinding(backgroundKey)
-  const ctx = loadPlan(root, from)
-  check(inspect(root, from).status === 'verified', 'invalid-review')
-  const {pageId, frameIds} = creation(ctx)
+  // The launch IPC may pin a local recipe path. Once paired the control
+  // socket accepts neither paths nor code. All writes still require a plan.
+  check(!managed || (resident && uuid(from)), 'invalid-resident-command')
+  check(!capture || (managed && recipePath && !paths(root).binding), 'invalid-resident-command')
+  const prepared = recipePath && recipe(recipePath)
+  let ctx, proposal, pageId, frameIds, discovery = false
+  if (capture) {
+    const { input, request } = capture
+    validateExplore(input)
+    if (request) validateControl({ action:'read', target:{ title:input.title }, request, once:true })
+    check(prepared.sha256 === input.expectedRecipeHash && input.recipe === recipePath, 'recipe-changed')
+    const sources = request?.targets?.map(target => ({ target }))
+    ctx = { paths:ready(root), index:{}, plan:{ ...input, operation:from, action:'explore',
+      referenceId: sources?.[0].target ?? request?.target ?? null, sources } }
+  } else {
+    ctx = loadPlan(root, from)
+    const row = inspect(root, from)
+    if (prepared) {
+      check(managed && !ctx.paths.binding && row.status === 'prepared', 'operation-not-prepared')
+      check(prepared.sha256 === ctx.plan.recipeHash, 'recipe-changed')
+    } else {
+      check(row.status === 'verified' || (managed && row.issued && ['created-unverified','write-unresolved'].includes(row.status)), 'invalid-review')
+      discovery = row.status === 'write-unresolved'
+      if (!discovery) ({pageId, frameIds} = creation(ctx))
+    }
+  }
   const {title, page, referenceId} = ctx.plan
   const owner = resident ? randomUUID() : undefined
   let session = resident ? undefined : randomUUID()
@@ -158,7 +201,8 @@ export async function startAuthor(root, from, {
   failed.promise.catch(() => {})
   const bound = Promise.withResolvers()
   let stage, server, desktop, task, channel, closeSocket, timer, closing, failure
-  let closeControl, lastProofAt, preflight, attachments = 0
+  let closeControl, lastProofAt, preflight, borrower, attachments = 0
+  let reads = 0
   let phase = 'opening', releasing = false, busy = true, expires, pending
   let until = Infinity
   function fail(error) {
@@ -221,16 +265,27 @@ export async function startAuthor(root, from, {
     preflight = undefined
     if (resident && session && Date.now() < until && !failure && !closing) {
       session = undefined
+      borrower = undefined
       available(false)
     } else close().catch(() => {})
   }
   // After suspension, a request can arrive before the scheduled timer runs.
   // Enforce the original wall-clock deadline without disturbing admitted work.
   function checkResidentExpiry() {
-    if (resident && !busy && !closing && Date.now() >= expires) expire()
+    if (!resident || busy || closing) return
+    if (Date.now() >= expires) return expire()
+    // Automatic attachments last for one CLI invocation. Signal zero only
+    // checks existence. Unknown liveness and explicit sessions retain their
+    // full leases. Never interrupt a task or discard pending verification.
+    if (borrower && session) {
+      try { process.kill(borrower, 0) }
+      catch (error) { if (error.code === 'ESRCH') expire() }
+    }
   }
   function residentInfo() {
-    return { resident: owner, from, pageId, ...channel.status(), attached: Boolean(session),
+    return { resident: owner, from, pageId, ...channel.status(),
+      ...(managed && { managed: true }),
+      ...(task?.progress && { reviewProgress: task.progress }), attached: Boolean(session),
       attachments, ...readiness(ctx.paths.binding), writeAuthority: false,
       expiresAt: new Date(until).toISOString(),
       ...(lastProofAt ? { lastProofAt } : {}),
@@ -239,16 +294,24 @@ export async function startAuthor(root, from, {
   // A control request is never a task. Only attach issues a handle.
   async function control(command) {
     const action = command?.action
-    check(['status','attach','stop'].includes(action) && sameFields(command,
-      action === 'status' ? ['action'] : action === 'stop' ? ['action','resident'] :
-        ['action','resident','from']), 'invalid-resident-command')
+    const borrow = action === 'borrow'
+    check(['status','attach','borrow','stop','match'].includes(action) && sameFields(command,
+      action === 'status' ? ['action'] : action === 'match' ? ['action','resident','title','fileHash'] : action === 'stop' ? ['action','resident'] :
+        borrow ? ['action','resident','from','pid'] : ['action','resident','from']), 'invalid-resident-command')
+    if (borrow) check(Number.isInteger(command.pid) && command.pid > 0 && command.pid <= 2147483647,
+      'invalid-resident-command')
     checkResidentExpiry()
     active()
     if (action === 'status') return residentInfo()
     check(command.resident === owner, 'resident-mismatch')
+    if (action === 'match') {
+      check(command.title === title && (command.fileHash === null ||
+        (backgroundKey && digest(backgroundKey) === command.fileHash)), 'document-mismatch')
+      return { resident: owner, matched: true }
+    }
     check(!busy, 'author-busy')
     check(!session, 'resident-attached')
-    check(action !== 'attach' || command.from === from, 'author-target-mismatch')
+    check(action === 'stop' || command.from === from, 'author-target-mismatch')
     busy = true
     clearTimeout(timer)
     if (action === 'stop') {
@@ -269,6 +332,7 @@ export async function startAuthor(root, from, {
       lastProofAt = new Date().toISOString()
       attachments++
       session = randomUUID()
+      borrower = borrow ? command.pid : undefined
       available()
       return { ...residentInfo(), session, idleTimeoutMs: idle, verificationRequired: pending.size > 0 }
     } catch (error) {
@@ -278,6 +342,8 @@ export async function startAuthor(root, from, {
   }
   const link = {
     instance: driver.instance,
+    resident:resident && !ctx.paths.binding,
+    recipeHash: prepared?.sha256, stagedSource: prepared?.source,
     check(current) {
       active()
       ready(root)
@@ -290,11 +356,15 @@ export async function startAuthor(root, from, {
       task = {handler, fail:reject}
       return {url:server.url+'/task', close:async () => { task = undefined }}
     },
+    progress(completed, total) {
+      check(task && phase === 'running', 'unexpected-bridge-message')
+      task.progress = { completed, total }
+    },
     async submit(job) {
       active()
       await channel.ready()
       active()
-      check(task && phase === 'bound' && job.request, 'bridge-disconnected')
+      check(task && phase === 'bound' && (job.request || (prepared && job.operation === from && job.options)), 'bridge-disconnected')
       channel.send({ job })
       phase = 'running'
     },
@@ -310,6 +380,15 @@ export async function startAuthor(root, from, {
       active()
       check(Date.now() < expires, 'author-session-expired')
     }
+  }
+  async function readEvidence({ target, request }) {
+    check(resident && target.title === title && target.fileKey === backgroundKey, 'document-mismatch')
+    const result = await dispatch(ctx, { link, signal:controller.signal, request:{ observe:request } })
+    const verified = verify(request, result)
+    if (capture && !ctx.index.pageId) ctx.index.pageId = verified.data.pageId
+    return record(ctx.paths, { id:randomUUID(), session:owner, read:++reads, reused:reads > 1,
+      request, titleHash:digest(title), binding:'paired-instance', documentWrites:0, reader:'resident',
+      observedAt:new Date().toISOString(), desktopReleased:true }, verified)
   }
   async function handle(command) {
     validate(command)
@@ -347,16 +426,24 @@ export async function startAuthor(root, from, {
       if (command.action === 'end') {
         if (resident) {
           session = undefined
+          borrower = undefined
           return { ended:true, resident:owner, detached:true }
         }
         await close()
         return {ended:true}
       }
-      if (pending.size) check(command.action === 'reconcile' && pending.has(command.operation), 'write-unresolved')
+      if (pending.size) {
+        check(pending.has(command.operation) && (command.action === 'reconcile' ||
+          (['review','verify'].includes(command.action) && inspect(root, command.operation).acknowledged)),
+        'write-unresolved')
+      }
       const report = await stage.run(() => execute(root, from, command,
-        { link, signal: controller.signal, session, backgroundKey }, previous))
+        { link, signal: controller.signal, session, backgroundKey, recipePath, read:readEvidence }, previous))
+      if (command.operation === from && report.status === 'verified' && !pageId) {
+        ;({ pageId, frameIds } = creation(ctx))
+      }
       if (command.action === 'preflight') preflight = { ...report, session, reconnects: channel.status().reconnects }
-      if (command.action === 'reconcile' && report.status === 'verified') pending.delete(command.operation)
+      if (['reconcile','review','verify'].includes(command.action) && report.status === 'verified') pending.delete(command.operation)
       renew = report.status === 'verified' || !!report.plan
       return report
     } catch (error) {
@@ -447,14 +534,16 @@ export async function startAuthor(root, from, {
   try {
     server = await listen(receive, number)
     pending = unresolvedWrites(root, from)
+    if (managed && !prepared && inspect(root, from).status !== 'verified') pending.add(from)
     signal?.addEventListener('abort',cancel,{once:true})
     signal?.throwIfAborted()
-    desktop = await driver.launch({title,...binding,command:'Pair',signal:launch.signal,onReady({documentKey}){
+    desktop = await driver.launch({title,...binding,write:false,command:'Pair',signal:launch.signal,onReady({documentKey}){
       active()
       check(['unavailable','unverified'].includes(documentKey),'document-mismatch')
       stage=stageAuthor(ctx.paths,authorBundle({url:server.url,ticket,proof,title,page,referenceId,
         sourceIds:ctx.plan.sources?.map(pin => pin.target), derive:ctx.plan.derive,
-        parentOperation:from,pageId,frameIds,basePageId:ctx.index.pageId}, !!ctx.paths.binding))
+        parentOperation:from,pageId,frameIds,basePageId:ctx.index.pageId, resident:resident && !ctx.paths.binding,
+        bootstrap:!!capture,discovery,options:prepared && ctx.plan.options}, !!ctx.paths.binding, prepared?.source))
       phase='armed'
     }})
     launched.resolve()
@@ -477,6 +566,18 @@ export async function startAuthor(root, from, {
       active()
       lastProofAt = new Date().toISOString()
     }
+    // Figma can retire a running development plugin when its entry
+    // changes on disk. Only close() resets the pinned build.
+    if (capture) {
+      await stage.run(async () => {
+        const target = { title, fileKey:backgroundKey }
+        const index = await readEvidence({ target, request:{kind:'index'} })
+        const reference = capture.request && await readEvidence({ target, request:capture.request })
+        proposal = preview(root, { ...capture.input, index:index.id,
+          ...(reference ? { reference:reference.id } : { blank:true }) }, from)
+        ctx = loadPlan(root, from)
+      })
+    }
     closeSocket=await openSocket(socket(ctx.paths),handle,65536)
     active()
     if (resident) {
@@ -484,7 +585,7 @@ export async function startAuthor(root, from, {
       active()
     }
     available()
-    if (resident) return { ...residentInfo(), ...(backgroundKey ? {backgroundPaired:true} : {}) }
+    if (resident) return { ...residentInfo(), ...(proposal && { proposal }), ...(backgroundKey ? {backgroundPaired:true} : {}) }
     return {session,from,title,pageId,...readiness(ctx.paths.binding),expiresAt:new Date(until).toISOString(),
       idleTimeoutMs:idle,writeAuthority:false,...(backgroundKey ? {backgroundPaired:true} : {})}
   } catch(error) {

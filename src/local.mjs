@@ -99,7 +99,9 @@ export function stageAuthor(p, entry) {
   return { reset, run: fn => authorOwner.run(pin, fn) }
 }
 
-export function ready(root) {
+// Local proposals consume immutable read receipts only. A live operation
+// still requires the exact idle file or the current owner's pinned build.
+export function receiptPaths(root) {
   if (browserHome(root)) {
     const p = paths(root)
     check(p.binding, 'browser-target-required')
@@ -108,6 +110,12 @@ export function ready(root) {
   check(existsSync(join(root, 'bridge', 'manifest.json')), 'init-required')
   const p = paths(root)
   check(readManaged(p.manifest) === manifest, 'different-manifest')
+  return p
+}
+
+export function ready(root) {
+  const p = receiptPaths(root)
+  if (p.binding) return p
   const pin = authorOwner.getStore()
   check(readManaged(p.code) === (pin?.path === p.code ? pin.bytes : idle), 'bridge-not-idle')
   return p

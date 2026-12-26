@@ -67,6 +67,16 @@ export async function run(job, {
     } finally { if (held) await lock.close() }
   }
   if (job.action === 'health') {
+    const key = job.backgroundKey ?? job.target?.fileKey
+    if (key) {
+      const { residentHealth } = await import('./document.mjs')
+      const result = await residentHealth(root, job.target.title, key)
+      if (result) return { platform:platform(), ...result }
+      let localPaths
+      try { localPaths = paths(root) } catch (error) { if (error.code !== 'ENOENT') throw error }
+      const active = localPaths && await reuse(localPaths.socket, job)
+      if (active) return { platform:platform(), ...active }
+    }
     let local, manifest
     try {
       manifest = ready(root).manifest
@@ -75,6 +85,13 @@ export async function run(job, {
     const result = await driver.health(job.backgroundKey ? { ...job.target, backgroundKey: job.backgroundKey } : job.target)
     return { platform: platform(), local, manifest, desktop: result,
       ready: !!job.target && result.ready === true && !!manifest, identityVerified: false }
+  }
+  if (job.action === 'probe' && !browser && job.target.fileKey) {
+    const { withDocument } = await import('./document.mjs')
+    const warm = await withDocument(root, { title:job.target.title, backgroundKey:job.target.fileKey,
+      optional:true }, {}, async () => ({ binding:'paired-instance', verified:true,
+      contentRead:false, documentWrites:0, desktopReleased:true }))
+    if (warm) return warm
   }
   if (sessionControl(job.action) || ['read', 'end-reads'].includes(job.action)) {
     let socket
@@ -95,6 +112,12 @@ export async function run(job, {
     if (response) return response
     check(job.session === undefined, 'reader-session-unavailable')
     if (job.action === 'end-reads') return { ended: false }
+    if (!browser && job.target.fileKey && !job.code) {
+      const { observeDocument } = await import('./document.mjs')
+      const result = await observeDocument(root, { title:job.target.title, optional:true },
+        { backgroundKey:job.target.fileKey }, { action:'observe', target:job.target, request:job.request })
+      if (result) return result
+    }
     check(job.target.fileKey && !job.code, 'pairing-required')
   }
   ready(root)

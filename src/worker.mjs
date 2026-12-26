@@ -21,7 +21,8 @@ process.once('message', async job => {
         writeFileSync(join(root, 'reader-' + Date.now() + '.json'), JSON.stringify(info), { mode: 0o600, flag: 'wx' })
       } catch { /* the worker has no remaining client */ }
     }
-    reply = { result: await start(job, { root, driver: desktop, signal: controller.signal, onError }) }
+    reply = { result: await start(job, { root, driver: desktop, signal: controller.signal, onError,
+      autoReader:job.action === 'read' && !!job.target?.fileKey }) }
   } catch (error) {
     reply = { error: reason(error) }
   }

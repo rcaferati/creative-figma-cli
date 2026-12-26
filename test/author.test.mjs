@@ -482,7 +482,7 @@ test('resident retains a verification hold through detach, then reconciles read-
     // This is a pending-work refusal, not a second interrupted assignment.
     await assert.rejects(d.write(next.session,d.revision), error =>
       error.message === 'write-unresolved' && !error.operationFailure)
-    const result = await d.send(next.session,{action:'reconcile',operation:d.revision.operation})
+    const result = await d.send(next.session,{action:'verify',operation:d.revision.operation})
     assert.equal(result.status,'verified')
     assert.deepEqual(d.writes,[0.5])
     assert.equal(d.count('/authorize'),1)
@@ -522,13 +522,15 @@ for (const damaged of [false, true]) {
     }))
 }
 
-test('resident will not let a changed view authenticate another client', t =>
+test('resident authenticates the same document after idle zoom changes', t =>
   residentFixture(t, async d => {
     d.figma.viewport.zoom += 0.5
-    await assert.rejects(d.attach())
+    const {session} = await d.attach()
     assert.equal(d.count('/authorize'),0)
-    assert.equal(d.count('/pulse'),1)
+    assert.equal(d.count('/pulse'),2)
     assert.deepEqual(d.writes,[])
+    await d.send(session, {action:'end'})
+    await d.control({action:'stop', resident:d.info.resident})
   }))
 
 test('resident idles out an author without extending the document binding', t =>

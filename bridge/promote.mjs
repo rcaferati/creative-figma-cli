@@ -7,7 +7,8 @@ export async function inspectPromotion(figma, job, check, capture, observe, insp
     const matches = figma.root.children.filter(p => spec.create ? p.name === spec.name : p.id === spec.id)
     if (spec.create && !matches.length) return null
     if (matches.length !== 1 || matches[0].name !== spec.name || matches[0].removed ||
-        matches[0].id === figma.currentPage.id || matches[0].id === job.request.pageId) {
+        matches[0].id === job.basePageId || matches[0].id === job.request.pageId ||
+        (job.picks && matches[0].id === figma.currentPage.id)) {
       throw Error('invalid-destination')
     }
     return matches[0]
@@ -18,7 +19,7 @@ export async function inspectPromotion(figma, job, check, capture, observe, insp
     guard(() => { if (destination()) throw Error('destination-exists') })
     return { source, destination: null }
   }
-  await page.loadAsync()
+  if (page.id !== figma.currentPage.id) await page.loadAsync()
   function metadata() {
     const current = destination()
     if (!current || current.id !== page.id || current.children.length > 8) throw Error('invalid-destination')
@@ -32,7 +33,8 @@ export async function inspectPromotion(figma, job, check, capture, observe, insp
   const result = metadata()
   const baseline = JSON.stringify(result)
   const frameIds = result.tags.map(t => t.id)
-  result.draft = frameIds.length ? await inspectDrafts(figma, { pageId: page.id, frameIds }, guard) : null
+  result.draft = frameIds.length
+    ? await inspectDrafts(figma, { pageId: page.id, frameIds, basePageId: job.basePageId }, guard) : null
   guard(() => { if (JSON.stringify(metadata()) !== baseline) throw Error('destination-changed') })
   return { source, destination: result }
 }
@@ -41,7 +43,8 @@ export async function inspectPromotion(figma, job, check, capture, observe, insp
 export async function readPromotion(figma, job, check, inspectPromotion, capture, observe, inspectDrafts) {
   const guards = []
   const result = await inspectPromotion(figma, job, check, capture, observe, inspectDrafts, fn => guards.push(fn))
-  for (const verify of guards) verify()
+  check.afterRead = () => { for (const verify of guards) verify() }
+  check.afterRead()
   check()
   return result
 }
@@ -51,10 +54,12 @@ export async function readPromotion(figma, job, check, inspectPromotion, capture
 export async function promote(figma, job, snapshot, post, check, step, inspectPromotion, capture, observe, inspectDrafts) {
   step('capture-baseline')
   const spec = job.destination
+  // Appending to a later round's pinned index would invalidate its proof.
+  if (!spec.create && job.roundBaseIds?.includes(spec.id)) throw Error('invalid-destination')
   const owner = figma.root.children.find(n => n.id === job.request.pageId)
   function sources() {
     check()
-    if (!owner || owner.removed || owner.name !== job.page || owner.id === figma.currentPage.id ||
+    if (!owner || owner.removed || owner.name !== job.page || owner.id === job.basePageId || owner.id === figma.currentPage.id ||
         (check?.tags ? check.tags.read(owner, 'creative-figma-operation') : owner.getPluginData('creative-figma-operation')) !== job.parentOperation) throw Error('wrong-draft')
     return job.picks.map(pick => {
       const frame = owner.children.find(n => n.id === pick.source)

@@ -1,9 +1,35 @@
-// Serialized into the bridge. Only correlate page IDs with operations.
-// Never load another page, walk its artwork or relay arbitrary
-// plugin data. A duplicate tag remains detectable even on a broken marker.
-export function roundStamps(figma, check) {
+// Serialized into the bridge. Never use plugin data to choose pages to load.
+// A duplicate tag remains detectable even on a broken marker.
+export function roundStamps(figma, check, roundBaseIds) {
   const stamps = []
   const id = value => typeof value === 'string' && value.length <= 512 && /^\d+:\d+$/.test(value)
+  if (roundBaseIds !== undefined) {
+    if (!Array.isArray(roundBaseIds) || roundBaseIds.length > 10000 ||
+        !roundBaseIds.every(id) || new Set(roundBaseIds).size !== roundBaseIds.length) throw Error('invalid-task')
+    return withBases()
+  }
+  // Only the host's independently verified round receipts supply these IDs.
+  // Load without selecting, then capture all roots and stamps in one pass.
+  async function withBases() {
+    const pages = new Map(figma.root.children.map(p => [p.id, p]))
+    for (const target of roundBaseIds) {
+      const page = pages.get(target)
+      if (!page || page.removed || page.type !== 'PAGE') throw Error('index-changed')
+      if (page.id !== figma.currentPage.id) await page.loadAsync()
+      check()
+    }
+    let remaining = 10000
+    const live = new Map(figma.root.children.map(p => [p.id, p]))
+    const bases = roundBaseIds.map(target => {
+      const page = live.get(target)
+      if (!page || page.removed || page.type !== 'PAGE') throw Error('index-changed')
+      const nodes = page.children
+      if ((remaining -= nodes.length) < 0) throw Error('payload-too-large')
+      const children = nodes.map(n => ({ id: n.id, name: n.name, type: n.type }))
+      return { kind: 'children', target, children }
+    })
+    return bases.concat(roundStamps(figma, check))
+  }
   for (const page of figma.root.children) {
     if (!check?.tags && typeof page.getPluginData !== 'function') continue
     const promotion = (check?.tags ? check.tags.read(page, 'creative-figma-promotion') : page.getPluginData('creative-figma-promotion'))

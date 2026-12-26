@@ -4,7 +4,7 @@ import { readPrivate, writePrivate } from './private-platform.mjs'
 import { randomUUID } from 'node:crypto'
 import { Script } from 'node:vm'
 import { isDeepStrictEqual as equal } from 'node:util'
-import { digest, privateDir, read, ready, stamp, uuid } from './local.mjs'
+import { digest, privateDir, read, ready, receiptPaths, stamp, uuid } from './local.mjs'
 import { proof as browserProof } from './browser-proof.mjs'
 import { check, validate } from './commands.mjs'
 import { checkBinding, validKey } from './browser-home.mjs'
@@ -140,19 +140,20 @@ function baselines({ base, binding }, { index, reference, blank, page, title, de
     ...(binding && { readEvidenceHash: hash([a.record, b?.record ?? null]) }) }
 }
 
-export function preview(root, input) {
+export function preview(root, input, operation = randomUUID()) {
+  check(uuid(operation), 'invalid-operation')
   const { title, page, index, reference, options = {}, blank = false } = input
   validateExplore(input)
   check(typeof blank === 'boolean' && (!blank || (reference === undefined && input['from-node'] === undefined &&
     input.referenceId === undefined && input.referenceHash === undefined && input.sources === undefined)), 'conflicting-reference')
-  const paths = ready(root)
+  const paths = receiptPaths(root)
   const { base, binding } = paths
   if (input.binding !== undefined) checkBinding(input.binding, binding)
   const data = baselines(paths, input)
   const recipeHash = recipe(input.recipe).sha256
   if (input.expectedRecipeHash !== undefined) check(input.expectedRecipeHash === recipeHash, 'recipe-changed')
   const plan = {
-    version: 1, action: 'explore', operation: randomUUID(), title, page, index,
+    version: 1, action: 'explore', operation, title, page, index,
     ...(binding && { binding, readEvidenceHash: data.readEvidenceHash }),
     ...(blank ? { blank: true, reference: null } : { reference }),
     ...(input.derive && { derive: true }),

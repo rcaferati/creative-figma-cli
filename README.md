@@ -65,7 +65,7 @@ creative-figma explore --title "My design" --page "Drafts" \
 
 [Desktop requirements](docs/local.md) · [Chrome setup](docs/browser.md) · [What the agent reads](skills/creative-figma/SKILL.md)
 
-`setup` checks the connection and may bring Figma forward once to import Creative Figma Bridge. Go straight to `explore`. It prompts for the pairing code in your terminal and saves a local plan. Leave the [standalone `pair` command](docs/local.md#establish-identity) for separate reads. Your canvas is still empty.
+`setup` checks the connection and may bring Figma forward once to import Creative Figma Bridge. Run `explore` directly. It starts a document-bound [resident bridge](docs/local.md#resident-bridge), pairs once and saves a local plan. Your canvas is still empty. For hands-off pairing, append `--background-key "$KEY"` to both `explore` and `apply`.
 
 ### Apply the plan and check the result
 
@@ -76,7 +76,7 @@ creative-figma apply --operation "$ID" --recipe last-light
 creative-figma inspect --operation "$ID"
 ```
 
-A fresh reader checks the new page and saves the layer data and PNGs. `inspect` shows the outcome offline. Desktop may prompt for pairing codes. For [background pairing](docs/local.md#background-pairing), add `--background-key "$KEY"` to `apply`. Chrome handles pairing automatically.
+A fresh read-only task checks the new page and saves layer data and PNGs. `inspect` shows the outcome offline. The same resident handles follow-up work across CLI restarts. After pairing, you can work in Figma and change pages between tasks. The CLI checks pages by ID and leaves your view alone. Keep the target file open. A new recipe needs a new pairing. [Desktop pairing details](docs/local.md#background-pairing) · [Chrome setup](docs/browser.md)
 
 ## Choose how the agent can write
 

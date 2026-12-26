@@ -34,7 +34,7 @@ async function setup() {
     expiresAt: stamp(), page: draft.name, pageId: draft.id, order: request.frameIds,
     referenceId: a.id, sources: sourcePins(reference) }
   const ctx = { index, request, reference, plan }
-  const result = await capture(figma, { ...plan, request, sourceIds }, () => {}, observe, inspectDrafts)
+  const result = await capture(figma, { ...plan, request, sourceIds, basePageId: index.pageId }, () => {}, observe, inspectDrafts)
   return { ctx, result, before: evidence(ctx, result) }
 }
 

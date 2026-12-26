@@ -10,7 +10,7 @@ import { uuid, promotionReceipt, read, sourcePins, sourceSummary, verifiedRead }
 import { derivationReview } from './derivation-history.mjs'
 import { checkClaims, derivationSummary } from './derive-proof.mjs'
 import { comparisonHTML, expectedRevision } from './layout-report.mjs'
-import { compare, compareObservation, loadSample, restore, referenceFile } from './revision-evidence.mjs'
+import { compare, compareObservation, loadSample, restore, referenceFile, validView, verifiedWriterView } from './revision-evidence.mjs'
 import { diagnosticFields } from './one-shot.mjs'
 import { proof as browserProof } from './browser-proof.mjs'
 import { kinds } from './outcomes.mjs'
@@ -35,7 +35,10 @@ const reasons = new Set(`
   browser-api-unavailable browser-editor-active browser-file-missing browser-sign-in-required
   browser-command-refused browser-markers-unavailable browser-capability-missing browser-timeout
   browser-font-unavailable backend-target-mismatch browser-busy browser-owner-stopped
-  inactive-window-required accessibility-required expected-one-figma swift-helper-unavailable
+  inactive-window-required inactive-target-required figma-foreground figma-hidden window-minimized
+  ambiguous-window target-ambiguous-or-unselected tab-unavailable editor-key-unavailable
+  pairing-notification-unavailable background-pairing-unavailable background-plugin-unconfirmed
+  accessibility-required expected-one-figma swift-helper-unavailable
   swift-toolchain-unavailable swift-build-failed swift-build-timeout swift-cache-unsafe
   helper-unavailable helper-interrupted helper-disconnected unexpected-bridge-message
   stale-baseline reference-changed reference-render-changed index-changed scope-changed
@@ -66,6 +69,7 @@ function outcome(record, plan, allowed) {
   if (record.status === 'verified' && record.viewportChangedSinceWrite === true) {
     event.viewportChangedSinceWrite = true
   }
+  if (record.status === 'verified' && record.pageChangedSinceWrite === true) event.pageChangedSinceWrite = true
   if (record.status !== 'verified') {
     event.reason = reasons.has(record.reason) ? record.reason : 'unknown-failure'
     event.stage = null
@@ -97,19 +101,20 @@ function capture(dir, expected, plan) {
   const files = read(join(dir, 'files.json'))
   valid(hash(files) === expected)
   const names = ['layers.json', ...plan.order.map((_, i) => 'frame-' + (i + 1) + '.png')]
-  const scope = checkFile(dir, 'scope.json', files['scope.json'])
+  const scope = JSON.parse(checkFile(dir, 'scope.json', files['scope.json']))
   if (plan.sources !== undefined) {
-    const { reference, parentOperation } = JSON.parse(scope)
+    const { reference, parentOperation } = scope
     valid(parentOperation === plan.parentOperation && reference?.kind === 'sources' &&
       equal(sourcePins(reference), plan.sources))
     plan.sources.forEach((_, i) => names.push(referenceFile(i)))
   } else if (plan.referenceId !== null) names.push('reference.png')
   for (const name of names) checkFile(dir, name, files[name])
   if (plan.referenceId === null) {
-    const { index, reference } = JSON.parse(scope)
+    const { index, reference } = scope
     valid(reference === null && index.pages.length === 1 && index.pageId === index.pages[0].id &&
       index.children.length === 0 && !Object.hasOwn(files, 'reference.png') && !stat(join(dir, 'reference.png')))
   }
+  return scope
 }
 
 function checkDraft(plan, creation) {
@@ -145,6 +150,24 @@ function checkReview(dir, report, plan, creation) {
   }
 }
 
+// Reconstruct the view claim from both pinned captures. A change of page
+// before the first observation requires independent evidence from the writer.
+// Later rechecks may refer directly to that first receipt, never to each other.
+function checkView(ctx, report, before, after) {
+  const changed = !equal(before, after)
+  if (changed) valid(validView(before) && validView(after) && (!before.bounds || after.bounds))
+  const switched = changed && before.page !== after.page
+  valid(report.pageChangedSinceWrite === (switched ? true : undefined))
+  if (report.viewportChangedSinceWrite !== undefined || report.viewportBaseline !== undefined) {
+    valid(changed && (switched || equal(before.selection, after.selection)) &&
+      report.viewUnchanged === false && report.viewportChangedSinceWrite === true &&
+      typeof report.viewportBaseline === 'string' && report.writerViewHash === undefined)
+  } else if (changed) {
+    valid(switched && report.acknowledged && report.viewUnchanged === false &&
+      report.writerViewHash === verifiedWriterView(ctx, before))
+  } else valid(report.writerViewHash === undefined && report.viewUnchanged !== false)
+}
+
 function verification(dir, entries, proposal, issued, ack, recovered) {
   const { plan } = proposal
   const drawing = plan.action === 'explore'
@@ -152,7 +175,7 @@ function verification(dir, entries, proposal, issued, ack, recovered) {
   const prefix = drawing ? 'review-' : 'after-'
   const reports = []
   const strictViews = new Set(), baselines = new Set()
-  if (issued && !drawing) capture(privateDir(join(dir, 'before')), issued.before, plan)
+  const beforeScope = issued && !drawing && capture(privateDir(join(dir, 'before')), issued.before, plan)
   // A promotion has one durable outcome, even if it was reconciled again.
   if (promotion && !entries.has('verified.json')) return
   const durable = promotion ? promotionReceipt(dir, plan, proposal.digest) : null
@@ -172,12 +195,10 @@ function verification(dir, entries, proposal, issued, ack, recovered) {
       checkReview(folder, report, plan, ack ?? recovered)
     } else {
       valid(report.parentOperation === plan.parentOperation && report.acknowledged === Boolean(ack))
-      capture(folder, report.afterHash, plan)
-      if (report.viewportChangedSinceWrite !== undefined || report.viewportBaseline !== undefined) {
-        valid(report.viewUnchanged === false && report.viewportChangedSinceWrite === true &&
-          typeof report.viewportBaseline === 'string')
-        baselines.add(report.viewportBaseline)
-      } else if (report.viewUnchanged === true) strictViews.add(name)
+      const afterScope = capture(folder, report.afterHash, plan)
+      checkView({ dir, plan }, report, beforeScope.view, afterScope.view)
+      if (report.viewportBaseline !== undefined) baselines.add(report.viewportBaseline)
+      else if (report.viewUnchanged === true || report.writerViewHash) strictViews.add(name)
       if (promotion) {
         valid(report.digest === proposal.digest && equal(report.copies.map(c => c.source), plan.picks.map(p => p.source)))
         if (ack) valid(equal(ack, { destination: report.destination,
@@ -190,7 +211,7 @@ function verification(dir, entries, proposal, issued, ack, recovered) {
         valid(report.pageId === plan.pageId && report.digest === proposal.digest && report.matchedOriginalReview)
         checkFile(folder, 'comparison.html', report.comparisonHash)
         // Reproduce the full proof offline from the two hash-checked captures.
-        const { index, reference } = read(join(dir, 'before', 'scope.json'))
+        const { index, reference } = beforeScope
         const frameIds = read(join(dir, 'before', 'layers.json')).frames.map(f => f.id)
         const ctx = { dir, plan, index, reference, request: { frameIds } }
         const before = restore(ctx)
@@ -206,6 +227,7 @@ function verification(dir, entries, proposal, issued, ack, recovered) {
       }
     }
     reports.push({ at: report.at, receipt: name,
+      ...(!drawing && report.pageChangedSinceWrite && { pageChangedSinceWrite: true }),
       ...(!drawing && report.viewportBaseline && { viewportBaseline: report.viewportBaseline }) })
   }
   for (const name of baselines) valid(strictViews.has(name))
@@ -362,12 +384,19 @@ function describe(entry, entries, rechecking = false) {
 
 // Both captures have already passed inspectEntry's integrity checks. Compare
 // every layer, native render and protected scope, including any prior copies.
-// Only the camera can differ between independently verified operations.
+// The active page and camera can differ between independently verified
+// operations. On the same page keep requiring the same selection.
 function snapshot(entry, folder) {
   const dir = privateDir(join(entry.dir, folder))
   const { ['scope.json']: scopeHash, ...files } = read(join(dir, 'files.json'))
-  const { view: { center, zoom, bounds, ...view }, ...scope } = JSON.parse(checkFile(dir, 'scope.json', scopeHash))
+  const { view, ...scope } = JSON.parse(checkFile(dir, 'scope.json', scopeHash))
+  valid(validView(view))
   return { files, view, scope }
+}
+
+function sameSnapshot(a, b) {
+  return equal(a.files, b.files) && equal(a.scope, b.scope) &&
+    (a.view.page !== b.view.page || equal(a.view.selection, b.view.selection))
 }
 
 // A later receipt alone says nothing about an older one. Follow every
@@ -400,7 +429,7 @@ function linkSuccessor(entries, entry, row) {
   for (const { candidate, at } of later.sort((a, b) => a.at.localeCompare(b.at))) {
     const next = inspectEntry(candidate)
     valid(current.verifiedAt < at && next.status === 'verified' && next.verifiedAt >= at &&
-      equal(snapshot(entry, current.verification.receipt), snapshot(candidate, 'before')))
+      sameSnapshot(snapshot(entry, current.verification.receipt), snapshot(candidate, 'before')))
     // Older clients recorded a mismatch even for a proven successor.
     // Require a later explicit read AND its verified capture. A subsequent
     // approved edit can extend the chain without reopening that old hold.

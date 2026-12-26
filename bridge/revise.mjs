@@ -2,21 +2,26 @@
 // never the proposed value, writer, permission request or recipe.
 export async function capture(figma, job, check, observe, inspectDrafts, onGuard) {
   const page = figma.root.children.find(p => p.id === job.request.pageId)
+  const { basePageId } = job
   const v = figma.viewport
   const view = JSON.parse(JSON.stringify({ page: figma.currentPage.id,
     selection: figma.currentPage.selection.map(n => n.id), center: v.center, zoom: v.zoom, bounds: v.bounds }))
   function scope() {
     check()
-    if (!page || page.removed || page.name !== job.page || page.id === figma.currentPage.id ||
+    if (!page || page.removed || page.name !== job.page || page.id === basePageId ||
         (check?.tags ? check.tags.read(page, 'creative-figma-operation') : page.getPluginData('creative-figma-operation')) !== job.parentOperation) throw Error('wrong-draft')
     return page.children.map(n => n.id)
   }
-  if (!page) throw Error('wrong-draft')
-  await page.loadAsync()
+  if (!page || page.id === basePageId) throw Error('wrong-draft')
+  if (page.id !== figma.currentPage.id) await page.loadAsync()
   const roots = scope()
   const additional = []
+  const guards = []
   for (const id of roots) {
-    if (!job.request.frameIds.includes(id)) additional.push(await observe(figma, { kind: 'layers', target: id }))
+    if (!job.request.frameIds.includes(id)) {
+      additional.push(await observe(figma, { kind: 'layers', target: id }, undefined, fn => guards.push(fn)))
+      check()
+    }
   }
   // The normal snapshot checks the pinned paths and layer trees. Capture a
   // separate native export for every source, in plan order, as pixel evidence.
@@ -38,8 +43,15 @@ export async function capture(figma, job, check, observe, inspectDrafts, onGuard
     }
   } else if (job.referenceId !== null) {
     reference = await observe(figma, { kind: 'render', target: job.referenceId })
+    check()
   }
-  const draft = await inspectDrafts(figma, job.request, onGuard)
+  const draft = await inspectDrafts(figma, { ...job.request, basePageId }, fn => guards.push(fn))
+  function unchanged() {
+    if (JSON.stringify(scope()) !== JSON.stringify(roots)) throw Error('draft-changed')
+    for (const guard of guards) guard()
+  }
+  if (onGuard) onGuard(unchanged)
+  else check.afterRead = unchanged
   if (JSON.stringify(scope()) !== JSON.stringify(roots)) throw Error('draft-changed')
   return { draft, view, roots, additional, reference }
 }
@@ -63,8 +75,9 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
     if (edit.path.slice(1).some(id => targets.has(id))) throw Error('unsafe-target')
   }
   const page = figma.root.children.find(p => p.id === job.request.pageId)
-  if (!page || page.id === figma.currentPage.id) throw Error('wrong-draft')
+  if (!page || page.id === job.basePageId || page.id === figma.currentPage.id) throw Error('wrong-draft')
   await page.loadAsync()
+  check()
 
   function mixed(value) {
     return value === 'MIXED' || typeof value === 'symbol' || (value !== undefined && value === figma.mixed)
@@ -130,11 +143,14 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
   }
 
   async function resolve() {
-    for (const [id, target] of targets) target.node = await figma.getNodeByIdAsync(id)
+    for (const [id, target] of targets) {
+      target.node = await figma.getNodeByIdAsync(id)
+      check()
+    }
   }
   function validateAll() {
     check()
-    if (page.removed || page.name !== job.page || page.id === figma.currentPage.id ||
+    if (page.removed || page.name !== job.page || page.id === job.basePageId || page.id === figma.currentPage.id ||
         (check?.tags ? check.tags.read(page, 'creative-figma-operation') : page.getPluginData('creative-figma-operation')) !== job.parentOperation) throw Error('wrong-draft')
     for (const edit of edits) validate(edit, targets.get(edit.node))
   }
@@ -167,6 +183,7 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
       try { await figma.loadFontAsync(font) } catch (error) {
         throw check.fontFailure ? check.fontFailure(font) : error
       }
+      check()
     }
     step('validate-target')
     await resolve()

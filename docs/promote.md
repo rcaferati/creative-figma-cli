@@ -17,7 +17,7 @@ Inspect the verified receipt, layers and PNGs together. Use the operation ID and
 
 For the revised cover, set `REVISION_ID` to the revision receipt's `operation`, `AFTER` to the last part of its `directory` and `COVER_ID` to the top-level frame ID in that directory's `layers.json`. The time label is a child of that frame. Using the earlier review would request the cover at 19:30.
 
-Keep the original reference page selected and the intended document open in inactive Figma Desktop. End any reusable reader with `creative-figma end-reads` before dispatch.
+Keep the intended document open. The CLI checks its reference page by ID. It refuses changes to the active draft or destination. End a separate reader you own with `creative-figma end-reads` before starting an author.
 
 ## Choose one destination
 
@@ -28,7 +28,7 @@ creative-figma promote --from "$REVISION_ID" --baseline "$AFTER" \
   --frame "$COVER_ID" --new-page "Last Light · Approved"
 ```
 
-**Append to an existing page.** Use this alternative when an approved page already exists. Set `PAGE_ID` from the page index. Pair the fresh observer so the proposal can capture the current destination before authorization. A page scope must match that destination ID.
+**Append to an existing page.** Set `PAGE_ID` from the page index. A fresh read checks the current destination before authorization. A page scope must match that destination ID.
 
 ```sh
 creative-figma promote --from "$REVISION_ID" --baseline "$AFTER" \
@@ -49,7 +49,7 @@ creative-figma apply --operation "$PROMOTION_ID"
 
 Pair the writer first. It checks the selected designs and destination against the proposal before authorization. Review the file, source, selected frames, destination, placement and digest. After authorization the writer checks again before requesting a permit. Changes to the approved source or destination require another review. Desktop tags new copies and any newly created page with the operation ID. Chrome retains their exact IDs in the [private browser proof](recovery.md#browser-proof).
 
-After the write, a fresh observer checks the result. In [Chrome](browser.md), the CLI handles pairing automatically. On Desktop, pair the observer or append [`--background-key "$KEY"`](local.md#background-pairing) to `apply` or `approve` to pair both plugins automatically. For an [existing author session](local.md#author-sessions), use `--session "$SESSION"` alone. The [trusted host protocol](explore.md#trusted-hosts) also requires a fresh live check before any decision.
+After the write, a fresh observer checks the result independently on the same resident. Add [`--background-key "$KEY"`](local.md#background-pairing) to live Desktop commands for automatic pairing. For an [explicit author session](local.md#author-sessions), use `--session "$SESSION"` alone. [Chrome](browser.md) handles pairing automatically.
 
 ## Inspect the result
 
@@ -76,7 +76,7 @@ Read `attention` and `next` alongside `status`. A `verified` status preserves th
 | `promoted-unverified` | The writer reported placement. Retry only the independent observation. |
 | `verified` | Check for a later warning before relying on the receipt. Keep the original operation record. |
 
-For an issued promotion, pair a fresh observer with this read-only command.
+Observe an issued promotion with this read-only command.
 
 ```sh
 creative-figma reconcile --operation "$PROMOTION_ID"

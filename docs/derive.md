@@ -4,7 +4,7 @@ Take a heading from one direction and a grid from another. Keep the two original
 
 ## Prepare one proposal
 
-[Find the two source IDs](sources.md) in the same Figma Design file. Start from the original base page. With no active session, use [Desktop pairing](local.md#establish-identity) or the [bound Chrome owner](browser.md#read-and-prepare) for this read.
+[Find the two source IDs](sources.md) in the same Figma Design file. Use [Desktop pairing](local.md#establish-identity) or the [bound Chrome owner](browser.md#read-and-prepare) for this read.
 
 ```sh
 creative-figma explore --title "$TITLE" --page "Third direction" \

@@ -3,12 +3,15 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync,
   readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { extraReader, temporaryHome } from './support/home.mjs'
 import { history, inspect, status } from '../src/journal.mjs'
 import { digest } from '../src/local.mjs'
 import { once } from '../src/plan.mjs'
+import { reconcileOperation } from '../src/recovery.mjs'
+import { applyRevision, previewRevision } from '../src/revise.mjs'
 import { setup } from './support/drawing.mjs'
+import { editableFrames } from './support/editable.mjs'
 
 function temporary(t) {
   const { root, cleanup } = temporaryHome('cf-history-')
@@ -146,4 +149,67 @@ test('a fresh observer proves a draft independently, a later failed recheck reta
   if (process.platform === 'win32') linkSync(png + '.old', png)
   else symlinkSync(png + '.old', png)
   assert.equal(inspect(root, operation).status, 'damaged')
+})
+
+async function switchedRevision(t) {
+  const d = await setup(t)
+  const { figma, driver, runtime, root } = d
+  editableFrames(figma, {})
+  const draft = await d.execute()
+  const frame = figma.root.children.at(-1).children[0]
+  async function revise(review, value) {
+    const { plan: { operation }, digest } = previewRevision(root, {
+      from: draft.operation, baseline: basename(review.directory),
+      frame: frame.id, node: frame.children[0].id, property: 'opacity', value
+    })
+    return applyRevision(root, operation, () => ({ operation, approve: digest }), runtime)
+  }
+  // The operator changes page after the writer finishes, before a fresh
+  // observer starts. No plugin ever changes the selected page itself.
+  const launch = driver.launch
+  driver.launch = options => {
+    if (options.write === false) figma.currentPage = figma.root.children[1]
+    return launch(options)
+  }
+  const first = await revise(draft, 0.5)
+  driver.launch = launch
+  assert.equal(first.pageChangedSinceWrite, true)
+  const dir = join(root, 'revisions', first.operation)
+  return { ...d, first, dir, revise, row: () => inspect(root, first.operation) }
+}
+
+test('a page change before the first verification needs a matching writer view even on later offline checks', async t => {
+  const { root, first, dir, runtime, row } = await switchedRevision(t)
+  assert.equal(row().verification.pageChangedSinceWrite, true)
+  const next = await reconcileOperation(root, first.operation, runtime)
+  assert.equal(next.viewportBaseline, basename(first.directory))
+  assert.equal(next.pageChangedSinceWrite, true)
+  assert.equal(row().latestAttempt.pageChangedSinceWrite, true)
+  const path = join(first.directory, 'verified.json')
+  for (const changes of [
+    { pageChangedSinceWrite: undefined }, { viewUnchanged: true }, { writerViewHash: undefined },
+    { writerViewHash: digest('other') }, { acknowledged: false }
+  ]) {
+    writeFileSync(path, JSON.stringify({ ...first, ...changes }))
+    assert.equal(row().status, 'damaged')
+  }
+  writeFileSync(path, JSON.stringify(first))
+  assert.equal(row().status, 'verified')
+  const writer = join(dir, 'writer-view.json')
+  const forged = { ...JSON.parse(readFileSync(writer)), resultHash: digest('other acknowledgement') }
+  writeFileSync(writer, JSON.stringify(forged))
+  writeFileSync(path, JSON.stringify({ ...first, writerViewHash: digest(JSON.stringify(forged)) }))
+  assert.equal(row().status, 'damaged')
+})
+
+test('a verified successor can connect identical evidence from different active pages', async t => {
+  const d = await switchedRevision(t)
+  const review = await d.inspect()
+  d.figma.currentPage = d.figma.root.children[0]
+  const second = await d.revise(review, 0.25)
+  const { launches } = d.driver
+  const prior = await reconcileOperation(d.root, d.first.operation, d.runtime)
+  assert.equal(prior.status, 'superseded')
+  assert.equal(prior.supersededBy, second.operation)
+  assert.equal(d.driver.launches, launches)
 })

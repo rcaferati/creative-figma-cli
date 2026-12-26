@@ -61,7 +61,7 @@ export function editor(figma) {
     stats.pages++
     const data = new Map()
     return Object.assign(create('PAGE', figma.root), {
-      async loadAsync() {}, setPluginData: (k, v) => data.set(k, v), getPluginData: k => data.get(k)
+      selection: [], async loadAsync() {}, setPluginData: (k, v) => data.set(k, v), getPluginData: k => data.get(k)
     })
   }
   const shape = type => Object.assign(create(type, figma.currentPage), { x: 0, y: 0, width: 12, height: 8 })

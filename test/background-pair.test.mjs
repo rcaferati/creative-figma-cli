@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { startAuthor, sendAuthor } from '../src/author.mjs'
 import { parse, validate } from '../src/commands.mjs'
 import { exploreCommand } from '../src/explore.mjs'
 import { paths } from '../src/local.mjs'
 import { run } from '../src/main.mjs'
-import { start } from '../src/session.mjs'
+import { captureBaseline, start } from '../src/session.mjs'
 import { setup } from './support/drawing.mjs'
+import { temporaryHome } from './support/home.mjs'
 
 const key = 'PinnedEditor92'
 const pin = ['--background-key', key]
@@ -37,7 +40,28 @@ test('background pairing requires an explicit unique target and never changes fi
   }
   await assert.rejects(exploreCommand(['author', '--from', randomUUID(), '--background-key', 'X/Y']),
     /invalid-background-key/)
-  await assert.rejects(exploreCommand(['review', '--operation', randomUUID(), ...pin]), /Unknown option/)
+})
+
+test('a keyed review, verification or reconciliation must first resolve an operation in the original home', t => {
+  const { root, cleanup } = temporaryHome('cf-review-')
+  t.after(cleanup)
+  const cli = fileURLToPath(new URL('../bin/creative-figma', import.meta.url))
+  function refusal(args) {
+    const result = spawnSync(process.execPath, [cli, ...args], {
+      env: { ...process.env, CREATIVE_FIGMA_HOME: root }, timeout: 10000, encoding: 'utf8'
+    })
+    assert.equal(result.status, 1)
+    assert.equal(result.stdout, '')
+    assert.ok(!result.stderr.includes(key))
+    return JSON.parse(result.stderr).error
+  }
+  const id = randomUUID()
+  for (const args of [['review', '--operation', id], ['reconcile', '--operation', id], ['revise', '--verify', id]]) {
+    assert.equal(refusal([...args, ...pin]), 'operation-not-found')
+    assert.equal(refusal([...args, '--background-key', 'bad-key']), 'invalid-background-key')
+    assert.equal(refusal([...args, ...pin, '--session', randomUUID()]), 'unexpected-options')
+  }
+  assert.deepEqual(readdirSync(root), [])
 })
 
 test('health passes the native pin only to the diagnostic', async t => {
@@ -82,6 +106,64 @@ function privateReceipt(receipt, driver) {
   assert.ok(!JSON.stringify(receipt).includes(key))
   assert.ok(!JSON.stringify(receipt).includes(JSON.stringify(driver.code)))
 }
+
+for (const kind of ['blank', 'layers', 'sources']) {
+  test('private background capture reads ' + kind + ' in one pairing and releases the bridge', async t => {
+    const d = await setup(t, { blank: kind === 'blank' })
+    const { root, driver, figma } = d
+    const local = paths(root)
+    const idle = readFileSync(local.code)
+    const launches = driver.launches
+    const start = pinned(d)
+    const { launch } = driver
+    let attempts = 0
+    driver.launch = async options => {
+      assert.equal(options.write, false)
+      attempts++
+      if (kind === 'layers' && attempts === 1) throw Error('editor-not-ready')
+      return launch(options)
+    }
+    const runtime = { root, driver, number: 0, backgroundKey: key,
+      codeFromEditor() { assert.fail('unexpected terminal prompt') } }
+    const node = kind === 'layers' ? '1:2' : undefined
+    const sources = kind === 'sources' ? { kind, targets: ['1:3', '2:3'] } : undefined
+    const result = await captureBaseline(figma.root.name, node, runtime, sources)
+    const receipt = id => JSON.parse(readFileSync(join(root, 'reads', id, 'receipt.json')))
+    const index = receipt(result.index)
+    assert.equal(index.backgroundPaired, true)
+    assert.equal(index.reader, kind === 'blank' ? 'closed' : 'private')
+    assert.equal(index.request.kind, 'index')
+    assert.equal(index.binding, 'paired-instance')
+    const last = result.reference ? receipt(result.reference) : index
+    assert.equal(last.request.kind, kind === 'blank' ? 'index' : kind)
+    assert.equal(last.session, index.session)
+    assert.equal(last.reader, 'closed')
+    assert.equal(last.documentWrites, 0)
+    assert.ok(!JSON.stringify([index, last, result]).includes(key))
+    assert.equal(driver.launches, launches + 1)
+    assert.equal(driver.checks, start + (kind === 'blank' ? 3 : 5))
+    assert.equal(driver.endpoints.includes('/authorize'), false)
+    assert.equal(existsSync(local.socket), false)
+    assert.deepEqual(readFileSync(local.code), idle)
+  })
+}
+
+test('a keyed proposal cannot fall back to interactive pairing or reuse an invalid challenge', async t => {
+  const d = await setup(t)
+  const { root, driver } = d
+  const readDir = join(root, 'reads')
+  const before = readdirSync(readDir)
+  const launches = driver.launches
+  const runtime = { root, driver, number: 0, backgroundKey: key,
+    codeFromEditor() { assert.fail('unexpected terminal prompt') } }
+  assert.throws(() => captureBaseline(d.input.title, '1:2', { ...runtime, backgroundKey: 'bad-key' }),
+    /invalid-background-key/)
+  pinned(d, desktop => ({ ...desktop, readPairingCode: () => wrong(driver.code) }))
+  await assert.rejects(captureBaseline(d.input.title, '1:2', runtime), /pairing-failed/)
+  assert.equal(driver.launches, launches + 1)
+  assert.deepEqual(readdirSync(readDir), before)
+  assert.equal(existsSync(paths(root).socket), false)
+})
 
 test('reader verifies the index privately and publishes only after desktop release', async t => {
   const d = await setup(t)

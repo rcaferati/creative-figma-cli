@@ -116,8 +116,14 @@ let apps = ws.runningApplications.filter { $0.bundleIdentifier == "com.figma.Des
 guard apps.count == 1, let app = apps.first else { fail("expected-one-figma") }
 let root = AXUIElementCreateApplication(app.processIdentifier)
 AXUIElementSetMessagingTimeout(root, 2)
-guard let caller = ws.frontmostApplication,
-  let originalMain = child(root, "AXMainWindow") else { fail("inactive-window-required") }
+guard let caller = ws.frontmostApplication else { fail("inactive-window-required") }
+guard let originalMain = child(root, "AXMainWindow") else {
+  if app.isHidden { fail("figma-hidden") }
+  if app.isActive || caller.processIdentifier == app.processIdentifier { fail("figma-foreground") }
+  if let windows = attribute(root, "AXWindows") as? [AXUIElement], !windows.isEmpty,
+    windows.allSatisfy({ attribute($0, "AXMinimized") as? Bool == true }) { fail("window-minimized") }
+  fail("inactive-window-required")
+}
 let initial = caller.processIdentifier
 // A selected tab can belong to a second, already visible editor window.
 // Pin it separately. Neither the main nor focused window may be moved.
@@ -176,18 +182,27 @@ let watcher = ws.notificationCenter.addObserver(
   focus.observe(activated?.processIdentifier)
 }
 
-func background() -> Bool {
+func windowIssue() -> String? {
   CFRunLoopRunInMode(.defaultMode, 0, false)
-  guard focus.permits(ws.frontmostApplication?.processIdentifier, editorActive: app.isActive),
-    !app.isHidden, !app.isTerminated,
+  let current = ws.frontmostApplication?.processIdentifier
+  if app.isHidden { return "figma-hidden" }
+  if focus.phase == .background && (app.isActive || current == app.processIdentifier) {
+    return "figma-foreground"
+  }
+  guard focus.permits(current, editorActive: app.isActive), !app.isTerminated else {
+    return "desktop-context-lost"
+  }
+  let minimized = attribute(window, "AXMinimized") as? Bool
+  if minimized == true { return "window-minimized" }
+  guard minimized == false,
     let main = child(root, "AXMainWindow"), let focused = child(root, "AXFocusedWindow"),
-    CFEqual(main, originalMain), title(main) == originalTitle,
-    attribute(window, "AXMinimized") as? Bool == false else { return false }
-  if CFEqual(focused, originalMain) { return true }
-  guard focus.phase == .active, command == "Import", CFEqual(window, originalMain) else { return false }
+    CFEqual(main, originalMain), title(main) == originalTitle else { return "inactive-window-required" }
+  if CFEqual(focused, originalMain) { return nil }
   let attached = pickerSheets()
-  return attached.count == 1 && CFEqual(focused, attached[0])
+  guard attached.count == 1 && CFEqual(focused, attached[0]) else { return "inactive-window-required" }
+  return focus.phase == .active && command == "Import" && CFEqual(window, originalMain) ? nil : "menu-busy"
 }
+func background() -> Bool { windowIssue() == nil }
 func registrationState() -> String {
   // Ordinary dispatch uses the editor. Only keyed pairing uses the native Pair item.
   guard let bar = child(root, "AXMenuBar"), let plugins = submenu(bar, "Plugins"),
@@ -200,6 +215,7 @@ func registrationState() -> String {
 }
 func registered() -> Bool { registrationState() == "ready" }
 enum TabState { case missing, selected, conflict }
+var pinnedTab: AXUIElement?
 func selectedWindow(_ windows: [AXUIElement], _ main: AXUIElement, _ expected: String) -> AXUIElement {
   guard !expected.isEmpty, title(main) != expected,
     let candidate = unique(windows, { title($0) == expected }) else { return main }
@@ -221,6 +237,8 @@ func tabState() -> TabState {
   guard let tab = unique(all, { matches($0, target.title) }), let group = tabGroup(tab),
     let selected = unique(tabs(group), { attribute($0, "AXSelected") as? Bool == true }),
     CFEqual(selected, tab) else { return .conflict }
+  if let prior = pinnedTab, !CFEqual(prior, tab) { return .conflict }
+  pinnedTab = tab
   return .selected
 }
 
@@ -238,31 +256,34 @@ func identity() -> String {
 }
 
 func health() {
-  var inactive = background()
+  let initialIssue = windowIssue()
   let bound = !target.title.isEmpty
-  let state = inactive && bound ? tabState() : .conflict
+  let state = initialIssue == nil && bound ? tabState() : .conflict
   let registration = registrationState()
   let registered = registration == "ready"
-  let items = state == .conflict ? [] : controls(window)
   let key = state == .selected ? identity() : "unavailable"
+  let settle = state == .selected && key != "mismatch" && registered
+  let observed = state == .conflict ? [] : initialControls(settle: settle)
+  let items = observed ?? []
+  let blocked = observed == nil || !idleEditor(items)
   let initial = attribute(root, reporting) as? Bool
   var reason: String?
-  inactive = inactive && background()
-  if !inactive { reason = "inactive-window-required" }
+  let issue = initialIssue ?? windowIssue()
+  if let issue { reason = issue }
   else if bound && state == .conflict { reason = "target-ambiguous-or-unselected" }
   else if key == "mismatch" { reason = "document-mismatch" }
+  else if blocked { reason = "menu-busy" }
   else if !registered { reason = "bridge-registration-required" }
-  else if busy(items) || items.count > 1 { reason = "menu-busy" }
   else if initial == nil { reason = "reporting-unknown" }
   else if !bound { reason = "target-required" }
   else if state == .missing { reason = "tab-unavailable" }
   else if items.count != 1 || !canPress(items[0]) ||
     attribute(items[0], "AXExpanded") as? Bool != false { reason = "menu-unavailable" }
-  var result: [String: Any] = ["ready": reason == nil, "inactive": inactive,
+  var result: [String: Any] = ["ready": reason == nil, "inactive": issue == nil,
     "accessibility": true, "reportingAvailable": initial != nil,
     "registered": registered, "registrationState": registration,
     "selected": state == .selected, "menuAvailable": items.count == 1,
-    "menuBusy": busy(items), "documentKey": key,
+    "menuBusy": blocked || reason == "menu-busy", "documentKey": key,
     "reportingRequired": initial == false && (reason == "tab-unavailable" || reason == "menu-unavailable")]
   if let reason { result["reason"] = reason }
   guard let data = try? JSONSerialization.data(withJSONObject: result) else { fail("probe-failed") }
@@ -330,19 +351,57 @@ func prepare(_ initial: TabState, expectedRegistration: String = "ready") -> Boo
   }
 }
 
-func arm() -> Bool {
+func arm() -> Bool { arm(validTarget) }
+func arm(_ current: () -> Bool) -> Bool {
   let key = identity()
   guard key != "mismatch", pipeStatus() == 0 else { return false }
   emit("READY " + key)
   let deadline = uptime() + 15
-  while uptime() < deadline && validTarget() {
+  while uptime() < deadline && current() {
     let state = pipeStatus(100)
     if state == 0 { continue }
     return state == Int16(POLLIN) && readLine() == "ARMED" && uptime() < deadline
   }
   return false
 }
-func press(_ label: String) -> Bool {
+// Ownership lasts only for this process, from a successful press of the
+// uniquely collapsed popup through the first attempt to send the command.
+// Never reacquire a menu after a close, replacement or ambiguous observation.
+struct EditorMenu {
+  var popup: AXUIElement?
+  private(set) var expanded = false
+  private var plugins: AXUIElement?
+
+  mutating func refuse() -> Readiness {
+    popup = nil
+    return .refused
+  }
+  mutating func observe(_ items: [AXUIElement]) -> Readiness {
+    guard let popup, let live = unique(items, { role($0) == "AXPopUpButton" }),
+      CFEqual(live, popup), matches(live, "Main menu"), pickerSheets().isEmpty,
+      let open = attribute(live, "AXExpanded") as? Bool, !incompleteAX else { return refuse() }
+    guard open else { return expanded ? refuse() : .pending }
+    expanded = true
+    let roots = items.filter { role($0) == "AXMenuItem" && matches($0, "Plugins") }
+    guard roots.count <= 1, !incompleteAX else { return refuse() }
+    if let plugins {
+      guard let current = roots.first, CFEqual(plugins, current) else { return refuse() }
+    } else { plugins = roots.first }
+    return .ready
+  }
+}
+
+// EOF can interrupt arming. Cleanup requires fresh evidence even then.
+func closeIfOwned(_ menu: inout EditorMenu) {
+  guard let popup = menu.popup, menu.expanded, !incompleteAX, validTarget(), registered(),
+    menu.observe(controls(window)) == .ready, canPress(popup), validTarget(),
+    pickerSheets().isEmpty, background(), attribute(popup, "AXExpanded") as? Bool == true,
+    !incompleteAX else { return }
+  menu.popup = nil
+  _ = performPress(popup)
+}
+
+func press(_ label: String, _ menu: inout EditorMenu) -> Bool {
   let first = label == "Main menu"
   let kind = first ? "AXPopUpButton" : "AXMenuItem"
   func candidates(_ items: [AXUIElement]) -> [AXUIElement] {
@@ -350,26 +409,50 @@ func press(_ label: String) -> Bool {
   }
   var chosen: AXUIElement?
   let ready = waitFor(14) {
-    guard validTarget() else { return .refused }
+    guard validTarget(), !incompleteAX else { return menu.refuse() }
     let items = controls(window)
-    if first && busy(items) { return .refused }
+    if first {
+      guard idleEditor(items) else { return .refused }
+    } else {
+      let state = menu.observe(items)
+      guard state == .ready else { return state }
+    }
     let found = candidates(items)
-    if found.count > 1 { return .refused }
+    if found.count > 1 { return menu.refuse() }
     guard let item = found.first, canPress(item) else { return .pending }
     chosen = item
     return .ready
   }
   guard ready, let item = chosen, registered(), validTarget() else { return false }
-  if label == command && !arm() { return false }
+  if label == command {
+    // A user can dismiss the menu while the host is staging. Observing
+    // even one close or loss of context forfeits ownership permanently.
+    guard arm({
+      guard validTarget(), let popup = menu.popup,
+        attribute(popup, "AXExpanded") as? Bool == true, !incompleteAX else {
+        menu.popup = nil
+        return false
+      }
+      return true
+    }) else { return false }
+  }
   if label == command, request.backgroundKey != nil {
     guard let pin = coldPin, notifications(pin.editor)?.isEmpty == true else { return false }
   }
   // Revalidate after the asynchronous arming barrier. Never retry an action.
   let items = controls(window)
   let current = candidates(items)
-  guard !(first && busy(items)), current.count == 1, CFEqual(current[0], item), canPress(item),
-    !first || attribute(item, "AXExpanded") as? Bool == false,
-    registered(), validTarget(), pipeStatus() == 0 else { return false }
+  guard first ? idleEditor(items) : menu.observe(items) == .ready,
+    current.count == 1, CFEqual(current[0], item), canPress(item),
+    registered(), validTarget(), !incompleteAX, pipeStatus() == 0 else { return false }
+  if first {
+    guard attribute(item, "AXExpanded") as? Bool == false, !incompleteAX,
+      performPress(item) else { return false }
+    menu.popup = item
+    return true
+  }
+  // Even an AX transport error can mean the command reached the plugin.
+  if label == command { menu.popup = nil }
   return performPress(item)
 }
 func performPress(_ item: AXUIElement) -> Bool {
@@ -378,8 +461,10 @@ func performPress(_ item: AXUIElement) -> Bool {
 
 func run(_ initial: TabState) -> String? {
   guard prepare(initial) else { return "editor-not-ready" }
+  var menu = EditorMenu()
+  defer { closeIfOwned(&menu) }
   for label in ["Main menu", "Plugins", "Development", bridge, command] {
-    guard press(label) else { return "dispatch-interrupted" }
+    guard press(label, &menu) else { return "dispatch-interrupted" }
   }
   emit("SENT")
   return watchSession()
@@ -420,7 +505,8 @@ func editorKey(_ editor: AXUIElement) -> String? {
   return documentKey((value as? URL)?.absoluteString ?? value as? String ?? "")
 }
 func coldContext() -> String? {
-  guard let expected = request.backgroundKey, background(), CFEqual(window, originalMain),
+  if let issue = windowIssue() { return issue }
+  guard let expected = request.backgroundKey, CFEqual(window, originalMain),
     title(window) == target.title else { return "inactive-target-required" }
   guard let off = offSpaceState() else { return "ambiguous-window" }
   let all = tabs(window)
@@ -483,14 +569,29 @@ func pairingNotification() -> String? {
   }
   return ready ? value : nil
 }
-func idleEditor() -> Bool {
-  let items = controls(window)
-  return items.count <= 1 && !busy(items) &&
-    !children(window).contains(where: { role($0) == "AXSheet" })
+func idleEditor(_ items: [AXUIElement]) -> Bool {
+  items.count <= 1 && !busy(items) && pickerSheets().isEmpty
 }
 
-func clearForPairing() -> String? {
-  guard idleEditor() else { return "menu-busy" }
+// A previous launch can still be dismissing its popover. Only observe it
+// before staging. A pre-existing menu never belongs to this process.
+func initialControls(settle: Bool) -> [AXUIElement]? {
+  let first = controls(window)
+  guard settle, busy(first), pickerSheets().isEmpty else { return first }
+  var current = first
+  let settled = waitFor(2) {
+    guard validTarget(), registered(), !incompleteAX, pickerSheets().isEmpty else { return .refused }
+    current = controls(window)
+    guard !incompleteAX else { return .refused }
+    return busy(current) ? .pending : .ready
+  }
+  // AX objects are live handles. A late close cannot turn an expired
+  // observation into a successful one when the caller checks the handles.
+  return settled ? current : nil
+}
+
+func clearForPairing(settle: Bool = false) -> String? {
+  guard let items = initialControls(settle: settle), idleEditor(items) else { return "menu-busy" }
   guard let pin = coldPin, notifications(pin.editor)?.isEmpty == true else { return "editor-not-ready" }
   return coldContext()
 }
@@ -503,7 +604,7 @@ func coldHealth() {
   if reason == nil {
     if registration != "ready" { reason = "bridge-registration-required" }
     else if !available { reason = "menu-unavailable" }
-    else if let blocked = clearForPairing() { reason = blocked }
+    else if let blocked = clearForPairing(settle: true) { reason = blocked }
     // On the current Space, sendColdPair uses the editor's Main menu.
     else if coldPin?.offSpace == false {
       let popup = popupReadiness()
@@ -533,7 +634,8 @@ func coldDispatch() -> String? {
   if context != nil || needsPopup {
     let reason = context ?? "editor-not-ready"
     if needsPopup {
-      guard nativePairItem() != nil, clearForPairing() == nil else { return reason }
+      guard nativePairItem() != nil else { return reason }
+      if let blocked = clearForPairing(settle: true) { return blocked }
     }
     guard reason == "tab-unavailable" || needsPopup, !incompleteAX, background(), registered(),
       offSpaceState() != nil, attribute(root, reporting) as? Bool == false,
@@ -558,7 +660,7 @@ func coldDispatch() -> String? {
 }
 func sendColdPair() -> String? {
   guard let item = nativePairItem() else { return "background-bridge-unavailable" }
-  if let reason = clearForPairing() { return reason }
+  if let reason = clearForPairing(settle: true) { return reason }
   // When the editor is visible use the established document menu, with
   // the same key and editor pin throughout. Never fall back after dispatch.
   if coldPin?.offSpace == false { return run(.selected) }
@@ -607,18 +709,20 @@ func dispatch() -> String? {
   if request.backgroundKey != nil { return coldDispatch() }
   let importing = command == "Import"
   let required = importing ? "missing" : "ready"
-  guard background(), registrationState() == required else { return "background-bridge-unavailable" }
+  if let issue = windowIssue() { return issue }
+  guard registrationState() == required else { return "background-bridge-unavailable" }
   let state = tabState()
-  guard state != .conflict, identity() != "mismatch" else { return "document-mismatch" }
-  let items = controls(window)
-  guard !busy(items), items.count <= 1,
-    !children(window).contains(where: { role($0) == "AXSheet" }) else { return "menu-busy" }
+  guard state != .conflict else { return "target-ambiguous-or-unselected" }
+  guard identity() != "mismatch" else { return "document-mismatch" }
+  guard let items = initialControls(settle: !importing && state == .selected), idleEditor(items)
+    else { return "menu-busy" }
   func perform() -> String? {
     if !importing { return run(state) }
     return foregroundImport()
   }
   guard let existing = attribute(root, reporting) as? Bool else { return "reporting-unknown" }
-  if existing || (state == .selected && items.count == 1 && canPress(items[0])) {
+  if existing || (state == .selected && items.count == 1 && canPress(items[0]) &&
+      attribute(items[0], "AXExpanded") as? Bool == false) {
     return perform()
   }
   guard registrationState() == required, tabState() == state, identity() != "mismatch", background(), pipeStatus() == 0,
@@ -980,7 +1084,7 @@ func chooseManifest(_ sheet: AXUIElement, _ path: String, _ manifest: Data) -> S
 if command == "Health" {
   if request.backgroundKey != nil { coldHealth() } else { health() }
 } else if command == "SetupTitle" {
-  guard background() else { fail("inactive-window-required") }
+  if let issue = windowIssue() { fail(issue) }
   guard !originalTitle.isEmpty, validTarget(), pipeStatus() == 0,
     let name = try? JSONEncoder().encode(originalTitle) else { fail("target-required") }
   emit("SETUP_TARGET " + String(decoding: name, as: UTF8.self))
