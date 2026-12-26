@@ -29,13 +29,13 @@ The output includes a fresh operation ID, target title, proposed page, hashes of
 
 ## Authorize and draw
 
-The operator runs `creative-figma approve --operation "$OPERATION_ID" --recipe last-light` for the bundled example. Use the same trusted file for a custom recipe. Drawing always needs a standalone writer. The CLI checks the recipe without running it, pairs the writer and verifies the live file, reference and destination before asking for [one decision in a private terminal](first-session.md#authorize-one-change).
+Use `creative-figma apply --operation "$OPERATION_ID" --recipe last-light` for the bundled example. For a custom recipe supply the same trusted file. Autonomous is the default. A file scope also permits new drawings in that file. Page and session scopes exclude new pages drawn by a recipe. In Manual, the operator uses [`approve` in a private terminal](first-session.md#authorize-one-change).
 
-The writer checks the document and view while polling for a decision. After approval it captures the live state again. Only a match can receive a short-lived permit. A separate read-only observer verifies the result. Chrome handles pairing in the owner. On Desktop the helper exits before the approval prompt. Enter one fresh code per Desktop pairing prompt, first for the writer and later for the observer. Each code expires after 60 seconds. [Desktop background pairing](local.md#background-pairing) can handle both codes when you add `--background-key "$KEY"` to `approve`.
+Drawing always needs a standalone writer. The CLI checks the recipe without running it, pairs the writer and verifies the live file, reference and destination. Once authorized, the writer captures the live state again. Only a match can receive a short-lived permit. A separate read-only observer verifies the result. Chrome handles pairing in the owner. On Desktop enter one fresh code per pairing prompt, first for the writer and later for the observer. Each code expires after 60 seconds. [Desktop background pairing](local.md#background-pairing) handles both codes when you add `--background-key "$KEY"` to `apply` or `approve`.
 
 ### Trusted hosts
 
-A trusted Node.js host can call [`runReadyWrite(root, job, runtime, ask)`](../src/ready-write.mjs).
+For an independent decision on each write, a trusted Node.js host can call [`runReadyWrite(root, job, runtime, ask)`](../src/ready-write.mjs).
 
 - `root` is the private home containing the prepared proposal.
 - `job` contains `operation` and, only for a drawing, the resolved `recipe` path. Add `backgroundKey` for standalone background pairing or `session` for an existing author or attached resident running a revision or promotion. Omit both for manual pairing.
@@ -113,6 +113,6 @@ creative-figma review --operation "$OPERATION_ID"
 
 Each successful review has its own private directory with `layers.json`, one PNG per frame and `verified.json`. Verification checks the measured reference, the index including the new page, draft membership, order, layer structure, text and instance evidence, PNG checksums and file readback. It does not prove aesthetic quality, absence of every possible intermediate edit, or cloud synchronization. Changes to the protected reference or page list can prevent a later review.
 
-To [revise a single layer](revise.md), keep the exploration operation ID and the name of that specific `review-<uuid>` directory. Use the frame and layer IDs from its `layers.json`. A review identifies the proposed starting point. A separate approval is required to change it.
+To [revise a single layer](revise.md), keep the exploration operation ID and the name of that specific `review-<uuid>` directory. Use the frame and layer IDs from its `layers.json`. A review identifies the proposed starting point. Each change uses a new proposal and permit.
 
 If the reviewer wants a draft as it stands, use that same operation ID and review directory to [promote the chosen frames](promote.md). Each original stays on the draft page.

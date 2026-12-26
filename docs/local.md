@@ -91,13 +91,13 @@ The helper checks the selected tab, the top-level editor URL and the native **Pl
 
 On success the second command starts a read-only plugin, privately checks the new eight-digit notification in the pinned editor and returns the initial index. Keep the receipt with `backgroundPaired: true` and `desktopReleased: true`. Continue with the session UUID below. No manual code entry is needed. A reader has no write operations.
 
-For a standalone write, end the reader first. The operator can request background pairing for both the writer and its separate observer. Use the new proposal's operation ID and supply the same recipe only for an exploration.
+For a standalone write, end the reader first. The agent can request background pairing for both the writer and its separate observer. Use the new proposal's operation ID and supply the same recipe only for an exploration.
 
 ```sh
-creative-figma approve --operation "$ID" --recipe last-light --background-key "$KEY"
+creative-figma apply --operation "$ID" --recipe last-light --background-key "$KEY"
 ```
 
-The writer checks the live target and releases the desktop before the terminal asks for the digest suffix. While the plugin polls for the decision, leave the original file, page, selection and view unchanged. After approval the writer repeats the live capture before it can obtain a permit. The observer requires its own plugin launch after the write. A successful writer launch cannot guarantee observer startup. If verification fails, inspect the operation and follow [read-only recovery](recovery.md).
+The writer checks the live target and releases the desktop before authorization. You can apply the drawing automatically in [Autonomous or a matching file scope](first-session.md#choose-an-authorization-mode). A page scope excludes new pages. In Manual, the operator runs `approve` in place of `apply` and checks the proposal in their terminal. Leave the original file, page, selection and view unchanged. The writer repeats the live capture before it can obtain a permit. The observer requires its own plugin launch after the write. If verification fails, inspect the operation and follow [read-only recovery](recovery.md).
 
 For an existing verified exploration, end the reader first. With the original base page selected, run the same health check and start the author in a separate terminal.
 
@@ -105,7 +105,7 @@ For an existing verified exploration, end the reader first. With the original ba
 creative-figma author --from "$EXPLORATION" --background-key "$KEY"
 ```
 
-Keep that process running after it reports `desktopReleased: true` and `writeAuthority: false`. The [author workflow](#author-sessions) still requires a separate grant per write and a fresh verification task. The key and the notification establish a session only. Neither can approve anything.
+Keep that process running after it reports `desktopReleased: true` and `writeAuthority: false`. The [author workflow](#author-sessions) still requires a single-use permit per write and a fresh verification task. The key and the notification establish a session only. Neither can approve anything.
 
 **If startup stops** after an application restart, macOS can expose the title and menu before the selected tab or editor URL. A `tab-unavailable` or `editor-key-unavailable` result leaves the bridge idle. A missing or ambiguous notification also prevents pairing. Check the document and rerun health before starting another session. There is no automatic fallback to title-only pairing or to moving a window.
 
@@ -128,11 +128,11 @@ creative-figma end-reads --session "$SESSION"
 
 Each request goes to the original paired instance over the private local reader. A stale session fails without a desktop launch. The plugin checks the document title, available file key, page, selection and view. Changing those, unloading the plugin or losing the connection can end the session. Re-pair explicitly after checking the target. The UUID selects a session within the local account. It grants no write authority.
 
-The session accepts up to 4,096 reads including the initial read. A successful read renews the 30-minute idle limit within an eight-hour admission window from handoff. An already admitted read may finish later. The session occupies the bridge exclusively. End it before starting a different reader or an author, preparing a new live proposal or making a separately approved write. If you lose the UUID, bare `end-reads` stops the current idle reader for this installation. Use the scoped command during normal work. See [connection recovery](#connection-recovery) if the worker becomes unreachable.
+The session accepts up to 4,096 reads including the initial read. A successful read renews the 30-minute idle limit within an eight-hour admission window from handoff. An already admitted read may finish later. The session occupies the bridge exclusively. End it before starting a different reader or an author, preparing a new live proposal or making a standalone write. If you lose the UUID, bare `end-reads` stops the current idle reader for this installation. Use the scoped command during normal work. See [connection recovery](#connection-recovery) if the worker becomes unreachable.
 
 ## Author sessions
 
-Use `author` for a short, supervised round of review, revision and promotion. The session belongs to one verified exploration in the current private home. Every write requires an independent, one-use operator grant for the exact operation and proposal digest. The session UUID only selects the running worker. An author session cannot run a drawing recipe.
+Use `author` for a round of review, revision and promotion. The session belongs to one verified exploration in the current private home. Each write needs its own proposal, live checks and permit. An author session cannot run a drawing recipe.
 
 ### Pair once
 
@@ -160,17 +160,17 @@ creative-figma revise --from "$EXPLORATION" --baseline "$BASELINE" --frame "$FRA
   --node "$NODE" --property opacity --value 0.8 --session "$SESSION"
 ```
 
-Give the proposal's `plan.operation` to the operator as `REVISION`. The operator reviews the document, session, before and after values, digest and expiry in their own terminal and decides whether to authorize this one write.
+Set `REVISION` to the new proposal's `plan.operation`. For automatic writes use Autonomous or an operator-configured scope for this exact session. A Desktop file or page scope uses a standalone writer with `--background-key`. In Manual the operator reviews the proposal and uses `approve` in place of `apply`.
 
 ```sh
-creative-figma approve --operation "$REVISION" --session "$SESSION"
+creative-figma apply --operation "$REVISION" --session "$SESSION"
 ```
 
-The worker runs a fresh read-only check against the proposal before the approval prompt. It checks again after the decision and before issuing a permit. Leave the session idle while deciding. A different task or a reconnect invalidates the first check. These checks and the final read-only verification use the **same plugin instance**. This also applies to an attached resident. The observer receives no write grant. The standalone workflow launches a separate observer. Neither workflow proves cloud synchronization.
+The worker runs a fresh read-only check against the proposal before authorization. It checks again after the decision and before issuing a permit. Leave the session idle while authorization is pending. A different task or a reconnect invalidates the first check. These checks and the final read-only verification use the **same plugin instance**. This also applies to an attached resident. The observer receives no write grant. The standalone workflow launches a separate observer. Neither workflow proves cloud synchronization.
 
-Use `--session` alone for the existing connection. It cannot be combined with `--background-key` or a drawing recipe. Pairing the author with a background key at startup leaves the same per-write approval requirements in force.
+Use `--session` alone for the existing connection. It cannot be combined with `--background-key` or a drawing recipe. Pairing the author with a background key at startup leaves the same authorization settings in force.
 
-For another edit, refresh the exploration review and context again. To [promote](promote.md) a verified revision, use the revision ID and its `after-…` baseline from `context`. Add `--session "$SESSION"` to the promotion proposal and to the operator's approval of the new promotion ID. Each promotion needs a new grant.
+For another edit, refresh the exploration review and context again. To [promote](promote.md) a verified revision, use the revision ID and its `after-…` baseline from `context`. Add `--session "$SESSION"` to the promotion proposal and to `apply` or `approve` with the new promotion ID.
 
 ### Recover and close
 
@@ -210,7 +210,7 @@ Use this opt-in mode to return to **one verified exploration** from new terminal
    creative-figma end-author --session "$SESSION"
    ```
 
-   Detach invalidates that session immediately. Repeat step 2 for another session. Each revision or promotion needs the operator's independent one-use approval and a fresh read-only verification task. A missing write reply requires [recovery](recovery.md). Never replay a write. No drawing recipe or arbitrary script runs through this connection.
+   Detach invalidates that session immediately. Repeat step 2 for another session. An authorization scoped to the previous UUID cannot transfer to the new one. Each revision or promotion needs its own permit and a fresh read-only verification task. A missing write reply requires [recovery](recovery.md). Never replay a write. No drawing recipe or arbitrary script runs through this connection.
 
 4. Stop the detached worker and plugin when finished. This also works from another desktop.
 
@@ -226,7 +226,7 @@ The owner-only control socket is separate from the author socket. All clients un
 
 Run `creative-figma resident status` once. Check the resident ID, exploration, page and original deadline. The first client command or returning plugin poll checks elapsed time even if macOS delayed the timer callback.
 
-- If your session is still attached, check it with `session-status` using its original UUID. A reconnect leaves the existing deadlines and approval requirements in force.
+- If your session is still attached, check it with `session-status` using its original UUID. A reconnect leaves the existing deadlines and authorization limits in force.
 - If the same resident is detached, attach once using the original resident and exploration IDs. This challenges the plugin before issuing a fresh session. Discard the old session UUID. Check `verificationRequired` before doing anything else.
 - If the resident has reached eight hours or the plugin is gone, inspect the journal. Follow [recovery after losing a resident](recovery.md#after-losing-a-resident) before starting a new pairing.
 
@@ -292,7 +292,7 @@ Use `creative-figma end-reads` to close an idle reader early. For an isolated ob
 ## Storage and trust
 
 - A private loopback listener binds IPv4 port 47859 during setup or a session. The development plugin contacts only `http://localhost:47859`. Each launch has fresh credentials. The idle plugin entry point closes immediately. The macOS driver allows 1.8 seconds for Desktop to notice the staged file before dispatch. The host keeps the file stable until orderly shutdown, then restores the inert entry point. The listener accepts a single claim. The pairing code never appears in the staged file.
-- The reader uses an owner-only Unix socket for scoped reads and shutdown. Long home paths use a short private socket directory under the OS temporary directory. A separate owner-only author socket accepts structured commands, including the operator's one-use grant for an approved revision or promotion. The reader socket never receives grants.
+- The reader uses an owner-only Unix socket for scoped reads and shutdown. Long home paths use a short private socket directory under the OS temporary directory. A separate owner-only author socket accepts structured commands, including a single-use grant for an authorized revision or promotion. The reader socket never receives grants.
 - The helper cache under the OS temporary directory is keyed by source and toolchain. The launcher checks the binary digest before dispatch. The bridge checks document identity separately on every launch.
 - A read may inspect up to 10,000 nodes. The PNG limit is 12 MiB and the full wire receipt limit is 32 MiB. The reader stores `reads/<id>/data.json`, optional `render.png` and `receipt.json` under the private home. They can contain sensitive design data and persist until you remove them. An unattended shutdown error can also leave a dated diagnostic in that home.
 - Trust the current OS account, the local installation and the imported development plugin. A process running as the same user can read local files, connect to a private socket or change code. This is a single-user development boundary. Do not run competing editor automations. A menu or manifest picker can remain open after interruption because the helper avoids further actions after takeover.

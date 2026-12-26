@@ -8,6 +8,7 @@ import { digest, privateDir, read, ready, stamp, uuid } from './local.mjs'
 import { proof as browserProof } from './browser-proof.mjs'
 import { check, validate } from './commands.mjs'
 import { checkBinding, validKey } from './browser-home.mjs'
+import { automaticAuthorization } from './authorization.mjs'
 import { verify } from './verify.mjs'
 import { derivationPins } from './derive-proof.mjs'
 
@@ -247,8 +248,16 @@ export function promotionHistory(paths, parentOperation) {
   return { registered, unresolved }
 }
 
-export function checkGrant(ctx, grant) {
-  check(grant && grant.operation === ctx.plan.operation && grant.approve === ctx.digest &&
-    Object.keys(grant).length === 2, 'independent-approval-required')
-  check(Date.now() < Date.parse(ctx.plan.expiresAt), 'approval-expired')
+export function checkGrant(ctx, grant, transport) {
+  const automatic = grant && Object.hasOwn(grant, 'authorization')
+  check(grant && Object.getPrototypeOf(grant) === Object.prototype &&
+    grant.operation === ctx.plan.operation && grant.approve === ctx.digest &&
+    Object.keys(grant).length === (automatic ? 3 : 2) &&
+    (!automatic || typeof grant.authorization === 'string'), 'independent-approval-required')
+  const policy = automatic
+    ? automaticAuthorization(ctx.paths.base, ctx.plan, transport, grant.authorization)
+    : { mode: 'manual' }
+  const until = Math.min(Date.parse(ctx.plan.expiresAt), policy.until ?? Infinity)
+  check(Date.now() < until, 'approval-expired')
+  return { mode: policy.mode, until }
 }

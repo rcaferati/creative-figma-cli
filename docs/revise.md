@@ -64,19 +64,19 @@ Use `--edits '…'` for an inline JSON array. For one coordinate, the single-pro
 - Resize an unbound fixed-width rectangle or empty static frame. Height stays fixed. Populated frames and shared component definitions need a separate account of how changes would propagate. Coordinates are nonnegative and widths start at 0.01 px. The maximum value is 1,000,000 px, subject to containment.
 - Include eligible `characters` and `opacity` changes using the same array syntax. Font loading and validation happen before assignment. Check the resulting fit of replacement text against the native export.
 
-## Approve one change
+## Apply one revision
 
-Inspect the plan and its digest. Use the **new revision operation ID** from `plan.operation` as `REVISION_ID`. The plan expires in 15 minutes. An exploration approval or a pairing code grants no revision authority. The operator runs the following command in a private terminal.
+Inspect the plan and its digest. Use the **new revision operation ID** from `plan.operation` as `REVISION_ID`. The plan expires in 15 minutes. The agent can apply the revision under [Autonomous or a matching scope](first-session.md#choose-an-authorization-mode). In Manual the operator uses `approve` in a private terminal.
 
 ```sh
-creative-figma approve --operation "$REVISION_ID"
+creative-figma apply --operation "$REVISION_ID"
 ```
 
-First pair the writer. The CLI checks the live draft before asking for a decision. A single text or opacity edit can preserve unrelated sibling changes already present in the live capture. A coordinated correction requires every reviewed frame's layers and PNG to match the review.
+First pair the writer. The CLI checks the live draft before authorization. A single text or opacity edit can preserve unrelated sibling changes already present in the live capture. A coordinated correction requires every reviewed frame's layers and PNG to match the review.
 
-At the approval prompt, review every ordered change and confirm only this revision. The writer loads required fonts and rechecks the live state before a permit can be issued. It checks targets again before assignment, applies changes in order and reads back each value. Figma can leave a partial edit if a setter fails. The writer stops at the first failure and never retries or rolls back.
+Check every assignment in order. The writer loads required fonts and rechecks the live state before a permit can be issued. It checks targets again before assignment, applies changes in order and reads back each value. Figma can leave a partial edit if a setter fails. The writer stops at the first failure and never retries or rolls back.
 
-After the write, a fresh observer checks the result. In [Chrome](browser.md), the CLI handles pairing automatically. On Desktop, pair the observer or append [`--background-key "$KEY"`](local.md#background-pairing) to `approve` to pair both plugins automatically. For an [existing author session](local.md#author-sessions), use `--session "$SESSION"` alone. A [trusted host](explore.md#trusted-hosts) follows the same approval order.
+After the write, a fresh observer checks the result. In [Chrome](browser.md), the CLI handles pairing automatically. On Desktop, pair the observer or append [`--background-key "$KEY"`](local.md#background-pairing) to `apply` or `approve` to pair both plugins automatically. For an [existing author session](local.md#author-sessions), use `--session "$SESSION"` alone. A [trusted host](explore.md#trusted-hosts) follows the same verification order.
 
 ## Check the comparison
 
@@ -108,7 +108,7 @@ After a permit was issued, including a lost reply, pair a fresh observer with th
 creative-figma revise --verify "$REVISION_ID"
 ```
 
-For a coordinated correction, run `creative-figma reconcile --operation "$REVISION_ID"` to inspect an interrupted result. If the observed document fails comparison, `assignments` lists which values match the proposal (`applied`), match the original (`untouched`) or cannot be attributed to either (`ambiguous`). These labels describe observed values only. A failed capture cannot establish any of them. A partial result remains unverified. Keep the evidence, inspect the design and obtain a new approval before any corrective write.
+For a coordinated correction, run `creative-figma reconcile --operation "$REVISION_ID"` to inspect an interrupted result. If the observed document fails comparison, `assignments` lists which values match the proposal (`applied`), match the original (`untouched`) or cannot be attributed to either (`ambiguous`). These labels describe observed values only. A failed capture cannot establish any of them. A partial result remains unverified. Keep the evidence, inspect the design and prepare a new proposal before any corrective write.
 
 Verification needs no new write grant. A verified receipt with `acknowledged: false` means the observed state matches the requested change even though the writer's reply is missing. If the result remains uncertain, keep the records and stop dependent writes. For a later edit, obtain a fresh review of the original exploration and authorize a new proposal.
 

@@ -1,6 +1,6 @@
 ---
 name: creative-figma
-description: Use Creative Figma CLI with Figma Desktop on macOS or a dedicated Chrome profile to inspect a Design file, prepare editable alternatives, propose revisions, promote a reviewed draft or investigate an interrupted operation.
+description: Use Creative Figma CLI with Figma Desktop on macOS or a dedicated Chrome profile to inspect a Design file, draw editable alternatives, revise or promote a draft, verify a change or investigate an interrupted operation.
 ---
 
 # Creative Figma CLI
@@ -11,7 +11,7 @@ Design freely within the brief. Keep the file, reference, intended changes and e
 
 ## Establish scope
 
-1. Run `creative-figma guide` for the installed workflow and `creative-figma status` for local operations needing attention. Both work offline. For an offline request stay with local evidence.
+1. Run `creative-figma guide` for the installed workflow, `creative-figma auth status` for the current authorization mode and `creative-figma status` for operations needing attention. These work offline. For an offline request stay with local evidence.
 2. Check the original private home, backend and exact target. Keep Figma inactive for pairing, reads, edits and verification. Never change the active tab, page, selection or viewport, use the pointer or send keystrokes.
 3. A title locates a tab. Verify identity with a file key or fresh pairing in the intended document. Keep pairing codes in the operator's private terminal, out of chat, shell arguments and logs. Stop if identity is uncertain.
 
@@ -21,7 +21,7 @@ Use disposable Design files on both macOS and Windows. Preserve the original pri
 
 Use a separate absolute `CREATIVE_FIGMA_HOME` for the profile and evidence. On Windows use `creative-figma.cmd` and a new local directory. Only explicit `creative-figma setup --browser` may launch Chrome. The operator signs in personally in the dedicated profile. Use `creative-figma setup --browser --file-key "$KEY" --title "$TITLE"` to bind the exact file. During setup only, `--open` may open the missing file by key. Never use an everyday profile, expose debugging access or copy credentials.
 
-Check `creative-figma browser status` and `creative-figma health --title "$TITLE" --file-key "$KEY"`. Require one matching background tab, a verified editor and the expected workspace and file. A title alone is insufficient. Require confirmed sign-in and write capability before considering approval. Stop on takeover, ambiguity, changed context or navigation. Rebind explicitly in setup. Never switch backend to complete an operation.
+Check `creative-figma browser status` and `creative-figma health --title "$TITLE" --file-key "$KEY"`. Require one matching background tab, a verified editor and the expected workspace and file. A title alone is insufficient. Require confirmed sign-in and write capability before applying a proposal. Stop on takeover, ambiguity, changed context or navigation. Rebind explicitly in setup. Never switch backend to complete an operation.
 
 For one index use `creative-figma read --title "$TITLE" --file-key "$KEY" --once`. In Chrome, `creative-figma pair --persistent --title "$TITLE"` returns the first index and session directly. Require `browserVerified: true` on persistent receipts and author readiness. Omit Desktop pairing codes and `--background-key`. The owner remains running after the CLI exits. After ending your reader, author and resident, use `creative-figma browser stop` only when the operator is ready to close the dedicated profile.
 
@@ -47,7 +47,7 @@ Use `creative-figma read "$PAGE_ID" --scope children --title "$TITLE"` to list a
 
 ## Prepare a proposal
 
-Use one of these starting points. Each gathers its own read evidence and records a local proposal without changing the design. Use a private terminal where the operator can respond to the reader prompt. Promotion to an existing page also needs a paired observation.
+Use one of these starting points. Each gathers its own read evidence and records a local proposal without changing the design. Chrome handles pairing automatically. Use a private terminal for Desktop pairing prompts. Promotion to an existing page also needs a paired observation.
 
 ```sh
 creative-figma explore --title "$TITLE" --page "$NEW_PAGE" --from-node "$REFERENCE_ID" --recipe "$RECIPE"
@@ -63,15 +63,17 @@ The built-in Last Light example illustrates the workflow. For a new brief, write
 
 Give editable text an explicit layer name. Automatically named text is ineligible for copy replacement. For older receipts, refresh the review before relying on its edit list.
 
-## Separate approval from verification
+## Apply within the current authorization
 
-Show the operator the new `plan.operation`, digest, backend, exact target, intended effects, protected state, recipe and options when applicable, and expiry. Explain that a draft in a shared file may be visible to collaborators.
+Check the proposal against the user's brief. Confirm the backend, exact target, digest, effects, protected state, recipe and options, and expiry. Set `ID` to this proposal's `plan.operation`. Writes can be visible to collaborators. Read the mode in the original private home. Never switch modes, broaden a scope, change homes or rebind a target to bypass a refusal.
 
-**Never approve your own proposal.** The operator independently reviews and runs `creative-figma approve --operation "$ID"` in their terminal, adding `--recipe "$RECIPE"` for an exploration. Never supply approval input, synthesize a grant, automate the terminal or pipe a proposal into a write. Each write needs a new authorization. Pairing alone grants none.
+- **Autonomous (default).** Carry out the requested work directly with `creative-figma apply --operation "$ID"`. For an exploration add `--recipe "$RECIPE"` using the same source. Do not ask for per-write confirmation.
+- **Scoped.** Use the same `apply` command inside the unexpired file, page or author session scope. A page scope covers revisions on that page and promotions into it. It excludes creating pages. Stop if the operation falls outside scope or the scope expires. Report the boundary.
+- **Manual.** Show the operator the proposal details above and the operation ID. The operator runs `creative-figma approve --operation "$ID"` in a private terminal, adding `--recipe "$RECIPE"` for an exploration. **Never approve your own proposal.** Never synthesize a grant, automate consent or supply terminal input for the operator.
 
-For a standalone write, end any reader first. Require a live check before the operator sees an approval prompt. Desktop releases its helper. Chrome verifies the file and workspace in the proposal. After confirmation a fresh live capture must match before the writer can obtain a permit. A separate read-only observer verifies the write. Only on Desktop may the operator add `--background-key "$KEY"` to handle pairing. The independent terminal decision still applies.
+End a standalone reader first. On Desktop, add `--background-key "$KEY"` to pair the writer and observer automatically for a trusted file key. Use this for a Desktop file or page scope. Chrome uses the configured file and workspace. All modes check the live target before authorization, recheck before issuing a single-use permit and automatically verify the outcome with a fresh read-only observation. A writer reply alone is insufficient.
 
-For a revision or promotion in an existing author or attached resident session, the operator adds `--session "$SESSION"` alone. The same session checks the live target before the decision and again before a permit. Keep the session idle while the operator decides. A different task or a reconnect invalidates the check. Drawing recipes always use the standalone workflow.
+For a revision or promotion in an author or attached resident session, add `--session "$SESSION"` alone. Keep the session idle during preflight and authorization. A different task or a reconnect invalidates the check. Drawing recipes always use the standalone workflow.
 
 If preflight fails or the operator declines, stop. Inspect the operation before considering further work. A proposal may still show `prepared` during review. Once it reaches `started`, it is spent even if the permit was refused.
 
@@ -84,8 +86,10 @@ When rechecking a verified revision or promotion, `viewportChangedSinceWrite: tr
 Run `creative-figma context --operation "$ID"` on a verified exploration or revision. Use its `operation` and `baseline` together and take IDs from the same result. Never guess a layer ID from a label.
 
 - For a verified exploration, propose one eligible property using `creative-figma revise --from "$ID" --baseline "$BASELINE" --frame "$FRAME" --node "$NODE" --property characters --value '"Saturday, 19 September · 20:00"'`. This replaces the entire text layer. Read the original first and preserve the rest of the copy. Check the frame's `editable` entries. Opacity takes a JSON number.
-- For coordinated changes, inspect each target with `focus --operation "$ID" --node "$NODE"`. Check `target.layout` for geometry. Prepare an ordered JSON array of 1–64 exact `{frame,node,property,value}` assignments. Propose it with `creative-figma revise --from "$ID" --baseline "$BASELINE" --edits-file corrections.json`. Show every assignment to the operator with its old and new values. A single grant covers that exact list once. A partial failure requires read-only reconciliation. Never replay or automatically undo the list. Compare the verified `comparison.html` and `focus --operation "$REVISION" --changed` with the brief.
-- For a chosen exploration or verified revision, propose an editable copy with `creative-figma promote --from "$ID" --baseline "$BASELINE" --frame "$FRAME" --new-page "$DESTINATION"`. For an existing page use `--destination "$PAGE_ID"` instead. Preserve all drafts. Return to independent approval for either proposal.
+- For coordinated changes, inspect each target with `focus --operation "$ID" --node "$NODE"`. Check `target.layout` for geometry. Prepare an ordered JSON array of 1–64 exact `{frame,node,property,value}` assignments. Propose it with `creative-figma revise --from "$ID" --baseline "$BASELINE" --edits-file corrections.json`. Check each old and new value. A single permit covers that exact list once. A partial failure requires read-only reconciliation. Never replay or automatically undo the list. Compare the verified `comparison.html` and `focus --operation "$REVISION" --changed` with the brief.
+- For a chosen exploration or verified revision, propose an editable copy with `creative-figma promote --from "$ID" --baseline "$BASELINE" --frame "$FRAME" --new-page "$DESTINATION"`. For an existing page use `--destination "$PAGE_ID"` instead. Preserve all drafts.
+
+Apply each new proposal under the active mode with its own operation ID. Omit the recipe for revisions and promotions.
 
 If an attempt was interrupted, inspect that operation and follow its `next` guidance. Never replay a spent write. When eligible and no writer is active, use `creative-figma reconcile --operation "$ID"` for a fresh read-only observation. Stop dependent changes if the evidence is unresolved or damaged.
 
@@ -103,7 +107,7 @@ To start one explicitly on the original base page, run `creative-figma resident 
 
 For several follow-up tasks on one verified exploration, end any reader first. The operator starts `creative-figma author --from "$EXPLORATION"` in a private terminal. The original base page must be active and the draft must remain separate. Use the exploration ID from the same local home. Confirm the document title, exploration ID, draft page ID and `writeAuthority: false`. Desktop requires a visible inactive window at startup, `desktopReleased: true` and the foreground process and plugin kept open. Chrome requires the background editor and `browserVerified: true`. Leave the target view unchanged.
 
-Use the returned session UUID in a second terminal. Run `creative-figma review --operation "$EXPLORATION" --session "$SESSION"` and refresh local context before revising again. Append `--session "$SESSION"` to revision or promotion proposals. The operator independently runs `creative-figma approve --operation "$ID" --session "$SESSION"` for each new proposal. Pairing grants no standing permission. Drawing recipes still use the separate exploration workflow.
+Use the returned session UUID in a second terminal. Run `creative-figma review --operation "$EXPLORATION" --session "$SESSION"` and refresh local context before revising again. Append `--session "$SESSION"` to revision or promotion proposals and to `apply` or the operator's manual `approve` command. Pairing grants no standing permission. Drawing recipes still use the separate exploration workflow.
 
 Verification runs as a fresh read-only task in the same author session. The default workflow launches a separate observer. For an unresolved write, inspect it and use `creative-figma reconcile --operation "$ID" --session "$SESSION"` when eligible. Never retry the write. Close the session with `creative-figma end-author --session "$SESSION"`.
 

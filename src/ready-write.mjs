@@ -11,8 +11,8 @@ import { browserHome, checkBinding, readiness } from './browser-home.mjs'
 import { browserRequest } from './browser-client.mjs'
 import { sendAuthor } from './author.mjs'
 
-// Single entry for the operator terminal and independent hosts. Only this
-// process handles the grant. Never expose a plugin ticket to the approver.
+// Single entry for policy decisions, the operator terminal and trusted hosts.
+// Never expose a plugin ticket to a decision maker.
 export async function runReadyWrite(root, { operation, recipe, session, backgroundKey }, runtime, ask) {
   check(uuid(operation) && typeof ask === 'function', 'independent-approval-required')
   const { action, status } = inspect(root, operation)
@@ -68,7 +68,7 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
           visibility: 'Visible to file collaborators.' }) }), signal)])
       signal.throwIfAborted()
       current()
-      checkGrant(ctx, grant)
+      checkGrant({ ...ctx, paths: { base: root } }, grant, { session, backgroundKey })
       return grant
     } finally {
       clearTimeout(timer)

@@ -27,6 +27,7 @@ const valid = condition => check(condition, 'invalid-journal')
 const reasons = new Set(`
   plugin-task-failed verification-failed local-operation-failed local-permission-denied
   operation-cancelled approval-expired pairing-cancelled pairing-failed payload-too-large
+  authorization-expired authorization-changed authorization-busy invalid-authorization outside-authorization-scope manual-approval-required
   bridge-timeout bridge-disconnected bridge-busy bridge-changed bridge-not-idle
   desktop-context-lost desktop-timeout desktop-check-timeout desktop-closed
   document-mismatch context-changed dispatch-interrupted editor-not-ready menu-busy
@@ -234,7 +235,7 @@ function guidance(row) {
   if (row.issued) return 'creative-figma reconcile --operation ' + row.operation
   if (row.status === 'started') return 'Check the active worker before continuing. Do not replay this operation.'
   if (row.status === 'refused') return 'Review the refusal before preparing a new proposal.'
-  return 'Review the proposal and its expiry. Each write requires separate approval.'
+  return 'Check creative-figma auth status and the proposal expiry before applying. Manual mode needs operator approval.'
 }
 
 function inspectEntry({ dir, operation, action }) {
@@ -272,6 +273,7 @@ function inspectEntry({ dir, operation, action }) {
     return record
   }
   const started = get('started')
+  if (started?.authorizationMode !== undefined) valid(['manual', 'scoped', 'autonomous'].includes(started.authorizationMode))
   if (started) valid(equal(started.binding, plan.binding) && started.operation === operation && started.digest === proposal.digest && stamp(started.at))
   const issued = get('issued')
   if (issued) valid(equal(issued.binding, plan.binding) && started && issued.operation === operation && stamp(issued.at) &&
@@ -318,6 +320,7 @@ function inspectEntry({ dir, operation, action }) {
   const at = [...milestones, ...attempts].filter(e => e.at).sort(later).at(-1)?.at ??
     stat(join(dir, 'plan.json')).mtime.toISOString()
   const summary = { operation, action, status: state, at, issued: !!issued, acknowledged: !!ack,
+    ...(started?.authorizationMode && { authorizationMode: started.authorizationMode }),
     ...(proof && { verifiedAt: proof.at }),
     ...(interruption && { reason: interruption.reason, stage: interruption.stage, role: interruption.role }),
     ...(latestAttempt && { latestAttempt }) }

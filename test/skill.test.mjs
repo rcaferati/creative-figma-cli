@@ -24,7 +24,8 @@ test('the bundled skill is self-contained and keeps creative work and approval s
   assert.match(source, /^---\r?\nname: creative-figma\r?\ndescription: .+\r?\n---\r?\n/)
   for (const phrase of ['Maximize expressive freedom. Minimize uncertainty about the consequences of actions.',
     'creative-figma guide', '--from-node', '--blank', 'draw(api, page, options, check)',
-    'Never approve your own proposal', 'creative-figma context', 'creative-figma reconcile']) {
+    'Never approve your own proposal', 'creative-figma context', 'creative-figma reconcile',
+    'creative-figma apply', 'creative-figma auth status', 'Autonomous', 'Scoped', 'Manual']) {
     assert.ok(source.includes(phrase), phrase)
   }
   assert.doesNotMatch(source, /--auto-import|--apply/)

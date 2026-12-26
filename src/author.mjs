@@ -42,7 +42,9 @@ function validate(command) {
     check(uuid(command.operation), 'invalid-operation')
     if (write(action)) {
       keys.push('grant', 'preflight')
-      check(sameFields(command.grant, ['operation','approve']) &&
+      check((sameFields(command.grant, ['operation','approve']) ||
+        (sameFields(command.grant, ['operation','approve','authorization']) &&
+          typeof command.grant.authorization === 'string' && /^[0-9a-f]{64}$/.test(command.grant.authorization))) &&
         command.grant.operation === command.operation && typeof command.grant.approve === 'string',
       'independent-approval-required')
       check(uuid(command.preflight), 'preflight-required')
@@ -351,7 +353,8 @@ export async function startAuthor(root, from, {
         return {ended:true}
       }
       if (pending.size) check(command.action === 'reconcile' && pending.has(command.operation), 'write-unresolved')
-      const report = await stage.run(() => execute(root, from, command, {link,signal:controller.signal}, previous))
+      const report = await stage.run(() => execute(root, from, command,
+        { link, signal: controller.signal, session, backgroundKey }, previous))
       if (command.action === 'preflight') preflight = { ...report, session, reconnects: channel.status().reconnects }
       if (command.action === 'reconcile' && report.status === 'verified') pending.delete(command.operation)
       renew = report.status === 'verified' || !!report.plan

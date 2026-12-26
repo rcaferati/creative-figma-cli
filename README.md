@@ -2,7 +2,7 @@
   <img src="docs/readme/quickstart.png" width="864" alt="Creative Figma CLI — A command-line tool for AI agents. Creative freedom. Predictable execution.">
 </p>
 
-**Creative Figma CLI** lets AI agents draw and revise editable Figma layers from a terminal. You approve each change. A separate reader checks the result.
+**Creative Figma CLI** lets AI agents draw and revise editable Figma layers from a terminal. Agents can work autonomously by default. A fresh read-only check verifies every write.
 
 [**The CAPE Principle · Creative Agency, Predictable Execution**](#why-separate-the-commands)
 
@@ -35,16 +35,28 @@ creative-figma explore --title "My design" --page "Drafts" \
 
 `setup` checks the connection and may bring Figma forward once to import Creative Figma Bridge. Go straight to `explore`. It prompts for the pairing code in your terminal and saves a local plan. Leave the [standalone `pair` command](docs/local.md#establish-identity) for separate reads. Your canvas is still empty.
 
-### Review the plan in your own terminal
+### Apply the plan and check the result
 
-Check the file, the **Drafts** page, the [recipe source](examples/last-light/posters.mjs) and the digest. Set `ID="<UUID>"` in your shell, replacing `<UUID>` with the value of `plan.operation`. Run `approve` yourself and confirm only if the [live check](docs/first-session.md#authorize-one-change) matches. Anyone with file access may see the new page.
+Check the target file, the **Drafts** page and the [recipe source](examples/last-light/posters.mjs). Set `ID` to the value of `plan.operation`. The agent can apply the proposal directly. Anyone with file access may see the new page.
 
 ```sh
-creative-figma approve --operation "$ID" --recipe last-light
+creative-figma apply --operation "$ID" --recipe last-light
 creative-figma inspect --operation "$ID"
 ```
 
-A fresh reader checks the new page and saves the layer data and PNGs. `inspect` shows the outcome of that operation without contacting Figma.
+A fresh reader checks the new page and saves the layer data and PNGs. `inspect` shows the outcome offline. Desktop may prompt for pairing codes. For [background pairing](docs/local.md#background-pairing), add `--background-key "$KEY"` to `apply`. Chrome handles pairing automatically.
+
+## Choose how the agent can write
+
+Run `creative-figma auth status` to check the mode for the current private CLI home. All three modes check the live target, issue a single-use permit for the exact proposal and verify the result independently.
+
+| Mode | How it works |
+| --- | --- |
+| **Autonomous** · default | The agent uses `apply` in the paired Desktop file or configured Chrome target without pausing for approval. |
+| **Scoped** | Limit automatic writes to a specific file, existing page or author session. For example, `creative-figma auth scoped --file-key "$KEY" --minutes 30` allows work in one file for 30 minutes. |
+| **Manual** | Run `creative-figma auth manual` to require a separate operator decision for each proposal with `approve`. |
+
+See [authorization settings](docs/first-session.md#choose-an-authorization-mode) for page and session limits, expiry and revocation. Use trusted recipes only. They run with native editor access.
 
 <p>
   <img src="docs/readme/last-light.png" width="864" alt="Last Light — The cover and the star chart, two editable 720 × 960 posters that share one observatory mark.">
@@ -57,7 +69,8 @@ CAPE gives the agent room to choose the composition while keeping [each decision
 | Command | What it does | Why it matters |
 | --- | --- | --- |
 | [`explore`](docs/explore.md) | Saves a proposal with a specific recipe and target. | You can review an idea before it changes a shared file. |
-| [`approve`](docs/first-session.md#authorize-one-change) | Checks the live file, asks you and checks again. | Your decision covers one proposal. A changed target stops the write. |
+| [`apply`](docs/first-session.md#authorize-one-change) | Checks the live file and authorization, writes once and verifies. | A changed target stops the write. A missing result stays unresolved. |
+| [`approve`](docs/first-session.md#authorize-one-change) | Requests one decision in the operator’s terminal. | You can authorize one change without changing the mode. |
 | [`revise`](docs/revise.md) | Proposes edits to selected layers in a verified draft. | A small change has a small, reviewable scope. |
 | [`promote`](docs/promote.md) | Proposes an editable copy of the chosen design. | You can keep the alternatives and check the copy. |
 
@@ -69,7 +82,7 @@ For **Moon Pool**, the agent combined the lettering from *High Tide* with the je
   <img src="docs/readme/moon-pool.png" width="864" alt="Three Moon Pool posters, from left to right. High Tide supplies the blue lettering, Medusa Nocturna the luminous jellyfish, and Lunar Transit combines both.">
 </p>
 
-To work with your own layers, set `TITLE` to the file name and `HEADING` and `ILLUSTRATION` to two layer IDs from a [verified read](docs/sources.md) of that file. End the read session first. The [built-in recipe](examples/derive/stack.mjs) stacks [native copies](docs/derive.md) on a new **Composition** page after approval.
+To work with your own layers, set `TITLE` to the file name and `HEADING` and `ILLUSTRATION` to two layer IDs from a [verified read](docs/sources.md) of that file. End the read session first. Apply the new proposal to stack [native copies](docs/derive.md) on a new **Composition** page using the [built-in recipe](examples/derive/stack.mjs).
 
 ```sh
 creative-figma explore --title "$TITLE" --page "Composition" \

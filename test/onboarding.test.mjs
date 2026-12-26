@@ -32,16 +32,23 @@ test('approval hints use only bundled aliases or a safe placeholder for custom r
   const operation = randomUUID()
   const proposal = { plan: { action: 'explore', operation }, digest: 'test' }
   for (const [platform, cli] of [['darwin', 'creative-figma'], ['win32', 'creative-figma.cmd']]) {
-    const command = 'Review this proposal and run ' + cli + ' approve --operation ' + operation
+    const command = cli + ' apply --operation ' + operation
     for (const [value, hint] of [['last-light', 'last-light'], ['stack-sources', 'stack-sources'],
       ['./stack-sources', 'RECIPE'], ['./custom $(example).mjs', 'RECIPE']]) {
       for (const args of [['--recipe', value], ['--recipe=' + value]]) {
         const result = guidedResult(proposal, ['explore', '--title', 'stack-sources', ...args], platform)
         assert.equal(result.next, command + ' --recipe ' + hint)
+        assert.equal(result.nextActor, 'agent')
+        const manual = guidedResult(proposal, args, platform, { mode: 'manual' })
+        assert.equal(manual.nextActor, 'operator')
+        assert.equal(manual.next, 'Review this proposal and run ' + cli + ' approve --operation ' +
+          operation + ' --recipe ' + hint)
       }
     }
     const revision = { ...proposal, plan: { action: 'revise', operation } }
     assert.equal(guidedResult(revision, ['revise'], platform).next, command)
+    assert.equal(guidedResult(revision, ['revise'], platform, { mode: 'scoped', scope: 'document' }).next,
+      command + ' --background-key KEY')
   }
 })
 

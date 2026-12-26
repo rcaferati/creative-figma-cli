@@ -2,6 +2,7 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { check } from './commands.mjs'
 import { recipe } from './plan.mjs'
+import { defaultMode } from './authorization.mjs'
 
 const bundledRecipes = new Map([
   ['last-light', '../examples/last-light/posters.mjs'],
@@ -25,9 +26,13 @@ export function onboarding(platform = process.platform) {
     version: 1,
     principle: 'Maximize expressive freedom. Minimize uncertainty about the consequences of actions.',
     skill: cli + ' skill',
+    authorization: { default: defaultMode, status: cli + ' auth status', verification: 'automatic',
+      autonomous: 'Apply verified proposals in this configured workspace without per-write prompts.',
+      scoped: 'Apply only within the configured file, existing page or author session until expiry.',
+      manual: 'Ask the operator to run ' + cli + ' approve --operation ID for each write. Include --recipe for exploration.' },
     browser: { setup: cli + ' setup --browser', bind: cli + ' setup --browser --file-key KEY',
       status: cli + ' browser status', stop: cli + ' browser stop',
-      scope: 'Use a separate absolute CREATIVE_FIGMA_HOME. Sign in personally and open the exact Design file. Each write still requires approval.' },
+      scope: 'Use a separate absolute CREATIVE_FIGMA_HOME. Sign in personally and open the exact Design file.' },
     example: { recipe: 'last-light', path, sha256: recipe(path).sha256,
       custom: 'Use --recipe ./your-design.mjs and optional --options JSON. Review trusted source before authorizing.' },
     steps: [
@@ -41,13 +46,13 @@ export function onboarding(platform = process.platform) {
         derive: cli + ' explore --title "My design" --page "Drafts" --derive --sources ID,ID --recipe stack-sources',
         sources: cli + ' explore --title "My design" --page "Drafts" --sources ID,ID --recipe FILE',
         effect: 'Capture read-only evidence for a blank file, one top-level reference or an ordered set of up to 16 sources. Save a local proposal.' },
-      { actor: 'operator', command: cli + ' approve --operation ID --recipe last-light',
-        effect: 'Pair and verify the live target before the prompt. Review plan.operation, digest, source, target and scope. Confirm a single write in a terminal. Omit --recipe for revision and promotion.' },
+      { actor: 'agent', command: cli + ' apply --operation ID --recipe last-light',
+        effect: 'Follow the proposal’s next step. Check the live target, authorize one exact operation under the current policy and independently verify it. Omit --recipe for revision and promotion.' },
       { actor: 'agent', command: cli + ' context --operation ID',
-        effect: 'Use verified local frame and layer IDs for a new proposal. Each write needs its own approval.' }
+        effect: 'Use verified local frame and layer IDs for a new proposal.' }
     ],
     pairing: windows
-      ? 'Check browser status in the same private home. Review the exact proposal before entering the fresh challenge and digest suffix in the operator terminal.'
+      ? 'Check browser status in the same private home. Manual approvals require a fresh challenge and digest suffix in the operator terminal.'
       : 'Enter the current editor code only at a pairing prompt. Pairing alone never authorizes a write.',
     focus: cli + ' focus --operation ID --name EXACT',
     layout: cli + ' revise --from ID --baseline review-UUID --edits-file corrections.json',
@@ -58,6 +63,15 @@ export function onboarding(platform = process.platform) {
 
 export function hint(code) {
   switch (code) {
+    case 'manual-approval-required': return 'Manual mode is active. The operator can review this one proposal with creative-figma approve --operation ID.'
+    case 'authorization-terminal-required': return 'Only the operator can enable automatic writes in a terminal.'
+    case 'authorization-busy': return 'Automatic writes are blocked. Check for a pending policy change. See the authorization recovery guide if it was interrupted.'
+    case 'invalid-authorization-duration': return 'Choose a whole number of minutes from 1 through 1440.'
+    case 'invalid-authorization-scope': return 'Choose --file-key KEY with optional --page-id ID, or --session UUID.'
+    case 'invalid-authorization': return 'Automatic writes are blocked. The operator can reset this home to Manual with creative-figma auth revoke.'
+    case 'outside-authorization-scope':
+    case 'authorization-expired':
+    case 'authorization-changed': return 'Stop and check creative-figma auth status. Stay within the configured scope. Inspect the operation before continuing.'
     case 'init-required': return 'creative-figma setup'
     case 'invalid-background-key': return 'Use the exact alphanumeric key from the intended Figma file URL.'
     case 'background-plugin-unconfirmed': return 'The Pair command was sent but the plugin did not complete its handshake. No session was established. Check the selected editor before a fresh start.'
@@ -129,15 +143,20 @@ export function hint(code) {
 
 // Keep navigation outside the immutable plan and its digest. Only include
 // generated IDs and known recipe aliases, never a recipe path or document name.
-export function guidedResult(result, args, platform = process.platform) {
+export function guidedResult(result, args, platform = process.platform, policy = { mode: defaultMode }) {
   const cli = commandName(platform)
   if (result.plan && result.digest) {
+    if (policy.blocked) return { ...result, authorization: policy, nextActor: 'operator', next: hint(policy.blocked) }
     const alias = [...bundledRecipes.keys()].find(name => args.some((arg, i) =>
       arg === '--recipe=' + name || (arg === '--recipe' && args[i + 1] === name)))
     const recipeFlag = ' --recipe ' + (alias ?? 'RECIPE')
-    return { ...result, nextActor: 'operator',
-      next: 'Review this proposal and run ' + cli + ' approve --operation ' + result.plan.operation +
-        (result.plan.action === 'explore' ? recipeFlag : '') }
+    const manual = policy.mode === 'manual'
+    const key = !result.plan.binding && ['document', 'page'].includes(policy.scope)
+    return { ...result, authorization: policy, nextActor: manual ? 'operator' : 'agent',
+      next: (manual ? 'Review this proposal and run ' + cli + ' approve' : cli + ' apply') +
+        ' --operation ' + result.plan.operation + (result.plan.action === 'explore' ? recipeFlag : '') +
+        (key && !result.session ? ' --background-key KEY' : '') +
+        (result.session ? ' --session ' + result.session : policy.scope === 'session' ? ' --session UUID' : '') }
   }
   if (result.status === 'verified' && result.operation && result.referenceUnchanged === true &&
       !result.copies && !result.next) {

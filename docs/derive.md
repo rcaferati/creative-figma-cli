@@ -22,7 +22,7 @@ creative-figma explore --title "$TITLE" --page "Third direction" \
   --derive --index "$INDEX_RECEIPT" --reference "$NATIVE_RECEIPT" --recipe stack-sources
 ```
 
-The proposal binds the ordered source IDs, page paths, layer evidence, native mode, recipe bytes, options and destination. Inspect each path and the actual recipe. The operator can authorize the single proposal in a trusted terminal with `creative-figma approve --operation "$OPERATION" --recipe stack-sources`. Custom recipes use their own file path in both commands. A new page can be visible to collaborators. The [approval rules](explore.md#authorize-and-draw) apply to every write.
+The proposal binds the ordered source IDs, page paths, layer evidence, native mode, recipe bytes, options and destination. Inspect each path and the actual recipe. Use `creative-figma apply --operation "$OPERATION" --recipe stack-sources`. Custom recipes use their own file path in both commands. A new page can be visible to collaborators. The [authorization rules](explore.md#authorize-and-draw) apply to every write.
 
 ## Choose the composition
 
@@ -63,7 +63,7 @@ creative-figma focus --operation "$OPERATION"
 creative-figma focus --operation "$OPERATION" --node "$COPIED_CHILD"
 ```
 
-The summary lists each copied root and its layer count. For a copied descendant, `target.origin` identifies the original layer, source root and copy root. The private review holds `derivation.json` with the complete ordered mappings. Its hash is recorded in `verified.json`. An eligible [revision](revise.md) gets a new approval. When it changes a copied layer, a later exact review reports `derivedAfter` and checks the recorded revision chain back to the original copy.
+The summary lists each copied root and its layer count. For a copied descendant, `target.origin` identifies the original layer, source root and copy root. The private review holds `derivation.json` with the complete ordered mappings. Its hash is recorded in `verified.json`. An eligible [revision](revise.md) requires a new proposal and permit. When it changes a copied layer, a later exact review reports `derivedAfter` and checks the recorded revision chain back to the original copy.
 
 Earlier explorations remain independently reviewable when later pages match their local verified operations, checkpoints and exact preceding indices. Unrecognized pages, invalid receipts or a changed pinned path block confirmation. This check identifies later pages without traversing all their unrelated artwork. Only the declared source trees and captured fields are protected as references.
 

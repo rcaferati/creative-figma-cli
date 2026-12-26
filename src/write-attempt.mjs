@@ -14,12 +14,12 @@ export function checkPrepared(ctx) {
 
 // A cold writer owns no approval until it has delivered a verified live
 // baseline. A linked author already performed that handshake in its owner.
-export async function writeAttempt(ctx, grant, reload, execute, verifiedAt) {
+export async function writeAttempt(ctx, grant, reload, execute, runtime) {
   const { operation, action } = ctx.plan
   let started = false
   function begin(answer, verifiedAt) {
-    checkGrant(ctx, answer)
-    once(ctx.dir, 'started.json', { operation, digest: ctx.digest, at: stamp(),
+    const { mode } = checkGrant(ctx, answer, runtime)
+    once(ctx.dir, 'started.json', { operation, digest: ctx.digest, at: stamp(), authorizationMode: mode,
       ...(ctx.plan.binding && { binding: ctx.plan.binding }), ...(verifiedAt && { verifiedAt }) })
     started = true
   }
@@ -47,8 +47,8 @@ export async function writeAttempt(ctx, grant, reload, execute, verifiedAt) {
   } else {
     // Only the linked author can supply a completed verification. Cold
     // requests must provide a callback, never a prefetched grant.
-    check(Number.isFinite(Date.parse(verifiedAt)), 'independent-approval-required')
-    begin(grant, verifiedAt)
+    check(runtime?.link && Number.isFinite(Date.parse(runtime.verifiedAt)), 'independent-approval-required')
+    begin(grant, runtime.verifiedAt)
   }
   try {
     return await execute(permit)

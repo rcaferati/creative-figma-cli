@@ -8,6 +8,7 @@ import { setup, multiDraft } from './support/drawing.mjs'
 import { startAuthor, sendAuthor } from '../src/author.mjs'
 import { apply, prepareExplore } from '../src/explore.mjs'
 import { runReadyWrite } from '../src/ready-write.mjs'
+import { authCommand, automaticAuthorization } from '../src/authorization.mjs'
 import { inspect } from '../src/journal.mjs'
 import { context } from '../src/context.mjs'
 import { focus } from '../src/focus.mjs'
@@ -221,10 +222,32 @@ test('resident detach and reattachment cannot transfer a preflight to the new au
     assert.equal(result.status, 'verified')
     const started = JSON.parse(readFileSync(join(d.root, 'promotions', operation, 'started.json'), 'utf8'))
     assert.equal(started.verifiedAt, fresh.verifiedAt)
-    assert.deepEqual(Object.keys(started).sort(), ['at', 'digest', 'operation', 'verifiedAt'])
+    assert.deepEqual(Object.keys(started).sort(), ['at', 'authorizationMode', 'digest', 'operation', 'verifiedAt'])
+    assert.equal(started.authorizationMode, 'manual')
     assert.equal(d.count('/authorize'), 1)
     assert.equal(d.clones.length, 1)
     assert.deepEqual([...d.tasks.values()], [['complete'], ...writeTasks])
+    await d.send(next.session, { action: 'end' })
+    await d.control({ action: 'stop', resident: d.info.resident })
+  }))
+
+test('a scoped resident author can write and verify, but a new attachment cannot reuse the session policy', t =>
+  residentFixture(t, async d => {
+    const { session } = await d.attach()
+    await authCommand(d.root, ['scoped', '--session', session], async () => {})
+    const { authorization } = automaticAuthorization(d.root, { action: 'promote' }, { session })
+    const scoped = job => ({ ...job, grant: { ...job.grant, authorization } })
+    const report = await d.write(session, scoped(d.promotion))
+    assert.equal(report.status, 'verified')
+    assert.equal(inspect(d.root, d.promotion.operation).authorizationMode, 'scoped')
+    assert.deepEqual([...d.tasks.values()], writeTasks)
+    await d.send(session, { action: 'end' })
+    const next = await d.attach()
+    assert.notEqual(next.session, session)
+    await assert.rejects(d.write(next.session, scoped(d.revision)), /outside-authorization-scope/)
+    assert.equal(inspect(d.root, d.revision.operation).status, 'prepared')
+    assert.equal(d.count('/authorize'), 1)
+    assert.deepEqual(d.writes, [])
     await d.send(next.session, { action: 'end' })
     await d.control({ action: 'stop', resident: d.info.resident })
   }))

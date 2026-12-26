@@ -30,7 +30,7 @@ The journal checks local records and evidence. It cannot tell you whether the do
 | `verified` | A successful observation is on record. Check `verifiedAt` and any later failed attempt before relying on it. |
 | `damaged`, `ambiguous` | Evidence is inconsistent or the ID occurs in multiple journals. Preserve the files and investigate locally. Reconciliation refuses these records. |
 
-A failed preflight or a declined prompt does not spend a proposal. If the journal still shows `prepared` and the original operator process has stopped, resolve the cause before considering a fresh live check and decision. Once `started` appears, the operation is spent even if the second check prevented a permit.
+A failed preflight or a declined prompt does not spend a proposal. If the journal still shows `prepared` and the original writer process has stopped, resolve the cause before considering a fresh live check and authorization. Once `started` appears, the operation is spent even if the second check prevented a permit.
 
 ## Checking an earlier edit
 
@@ -86,8 +86,14 @@ This step requires the original Design file in an inactive editor. Use fresh [De
 | [Revision](revise.md) | The requested changes, previous capture, surrounding layers and native renders. For a [coordinated correction](revise.md#coordinate-a-layout-correction), a partial observation lists each assignment as applied, untouched or ambiguous. Never infer that the list was atomic. |
 | [Promotion](promote.md) | The approved copies, their order and destination, source frames and previous entries. |
 
-New Desktop drawings record a correlation ID with the local permit. The writer stamps the new page with that ID, its operation ID, page ID and logical frame IDs only after the recipe and its structural checks finish. A partial page can carry an operation tag without a completion marker. The observer refuses to adopt an unmarked page, a duplicate, an unexpected order or a mismatched ID. This marker is neither proof of file identity nor a snapshot of every layer. Inspect the freshly captured design before approving any later change.
+New Desktop drawings record a correlation ID with the local permit. The writer stamps the new page with that ID, its operation ID, page ID and logical frame IDs only after the recipe and its structural checks finish. A partial page can carry an operation tag without a completion marker. The observer refuses to adopt an unmarked page, a duplicate, an unexpected order or a mismatched ID. This marker is neither proof of file identity nor a snapshot of every layer. Inspect the freshly captured design before making any later change.
 
 If an older draw has neither a writer receipt nor a completion marker, automatic positive recovery is unavailable. `draft-not-found` describes one observation. Even repeated empty observations cannot exclude a late arrival or a transient change. Keep the operation unresolved.
 
 A verified result exits **0**. An inconclusive observation returns JSON and exits **2**. An invalid command, unissued operation or invalid journal exits **1**. A later failed observation returns to the attention list without erasing prior verification. All proof is local to the observed scope and time.
+
+## Authorization recovery
+
+Run `creative-figma auth status` in the original private home. For new writes, `inspect` and `history` retain the authorization mode used when the operation started. A later change of mode does not change that history or cancel an issued permit.
+
+If `authorization-busy` persists after a crash, keep automatic work paused. After confirming no policy change is running, the operator can remove the empty `authorization.lock` directory in that home. Use `creative-figma auth revoke` to restore Manual mode, including after `invalid-authorization`. Keep `authorization.json` in place. Removing the file would select the default mode. Inspect any pending write before continuing.

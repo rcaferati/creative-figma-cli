@@ -1,5 +1,5 @@
-// Human operator entry point. Only ask after live preflight on the bound
-// editor and, on Desktop, release of the helper. Pairing grants no approval.
+// Manual approval and policy-based application share the same validation,
+// live preflight, per-operation permit and mandatory independent observer.
 import { randomBytes } from 'node:crypto'
 import { readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import * as desktop from '../desktop/mac.mjs'
 import { validKey } from './browser-home.mjs'
+import { automaticAuthorization } from './authorization.mjs'
 import { backgroundBinding, check } from './commands.mjs'
 import { codeFromEditor } from './explore.mjs'
 import { inspect } from './journal.mjs'
@@ -121,7 +122,7 @@ function emptyTerminal() {
   return false
 }
 
-async function confirm(prompt, { plan, hash }, signal) {
+async function confirm(prompt, { plan, hash }, signal, purpose = 'authorize this one write') {
   const expires = Date.parse(plan.expiresAt)
   signal.throwIfAborted()
   check(Date.now() < expires, 'approval-expired')
@@ -142,7 +143,7 @@ async function confirm(prompt, { plan, hash }, signal) {
       timeout = setTimeout(() => reject(new Error('approval-expired')), expires - Date.now())
       lines.once('line', resolve)
       lines.once('close', () => resolve(null))
-      process.stderr.write(prompt + '\n' + instruction + ' to authorize this one write. Press Return alone to cancel.\n> ')
+      process.stderr.write(prompt + '\n' + instruction + ' to ' + purpose + '. Press Return alone to cancel.\n> ')
     })
     signal.throwIfAborted()
     check(Date.now() < expires, 'approval-expired')
@@ -154,12 +155,21 @@ async function confirm(prompt, { plan, hash }, signal) {
   }
 }
 
-export async function approveCommand(args) {
+export async function confirmPolicy(prompt, hash) {
+  check(process.stdin.isTTY && process.stderr.isTTY, 'authorization-terminal-required')
+  const plan = { expiresAt: new Date(Date.now() + 60000).toISOString() }
+  return confirm(prompt + '\nDigest     ' + hash, { plan, hash }, new AbortController().signal, 'change this policy')
+}
+
+export const approveCommand = args => executeCommand(args, false)
+export const applyCommand = args => executeCommand(args, true)
+
+async function executeCommand(args, automatic) {
   const { tokens, values } = parseArgs({ args, tokens: true, allowPositionals: false,
     options: { operation: { type: 'string' }, recipe: { type: 'string' }, session: { type: 'string' },
       'background-key': { type: 'string' } } })
   check(tokens.every(t => t.kind === 'option') && Object.keys(values).length === tokens.length, 'unexpected-options')
-  check(process.stdin.isTTY && process.stderr.isTTY, 'approval-terminal-required')
+  if (!automatic) check(process.stdin.isTTY && process.stderr.isTTY, 'approval-terminal-required')
   const { operation, session } = values
   check(session === undefined || values['background-key'] === undefined, 'unexpected-options')
   if (session !== undefined) check(uuid(session), 'invalid-author-session')
@@ -171,6 +181,7 @@ export async function approveCommand(args) {
     check(binding?.backend === 'browser' && validKey(binding.fileKey) && uuid(binding.workspace), 'invalid-write-preflight')
     check(!backgroundKey, 'unexpected-options')
   }
+  const pinned = automatic && automaticAuthorization(root, review.plan, { session, backgroundKey })
   const controller = new AbortController()
   const cancel = () => controller.abort(new Error('operation-cancelled'))
   process.once('SIGINT', cancel)
@@ -195,6 +206,10 @@ export async function approveCommand(args) {
         prompted = true
         // A concurrent attempt, change of bytes or replacement plan voids consent.
         check(proposal(root, values).hash === review.hash, 'plan-changed')
+        if (pinned) {
+          automaticAuthorization(root, review.plan, { session, backgroundKey }, pinned.authorization)
+          return { operation, approve: review.hash, authorization: pinned.authorization }
+        }
         await confirm(summary(review, ready.verifiedAt, session, backgroundKey), review, signal)
         check(proposal(root, values).hash === review.hash, 'plan-changed')
         return { operation, approve: review.hash }

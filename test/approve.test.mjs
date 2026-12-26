@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { temporaryHome } from './support/home.mjs'
+import { initialize } from '../src/local.mjs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { digest, record } from '../src/local.mjs'
@@ -173,7 +174,7 @@ test('browser consent checks the exact file, workspace and fresh Windows challen
 // Use a kernel pseudo-terminal for stdin and stderr only. Answer each prompt
 // when it appears, with optional changes while pairing or awaiting consent.
 const pty = String.raw`
-import json, os, pty, signal, subprocess, sys
+import json, os, pty, re, signal, subprocess, sys
 args, answer, replace, during, interrupt, queued = json.load(sys.stdin)
 os.umask(0o077)
 master, slave = pty.openpty()
@@ -191,6 +192,8 @@ while True:
     for marker in list(steps):
         if marker not in screen: continue
         reply = steps.pop(marker)
+        if reply == 'policy-confirm':
+            reply = re.search(rb'Digest +([a-f0-9]{64})', screen).group(1)[-12:].decode()
         if replace and marker == during.encode():
             with open(replace[0], 'w') as f: f.write(replace[1])
         if interrupt and marker == during.encode():
@@ -209,6 +212,31 @@ function terminal({ cli, env }, args, answer, { replace, during = '\n> ', interr
   assert.equal(result.status, 0, result.error?.message ?? result.stderr)
   return JSON.parse(result.stdout)
 }
+
+test('enabling scoped or autonomous writes requires a fresh operator decision, revocation does not', { skip }, t => {
+  const f = fixture(t)
+  f.env.CREATIVE_FIGMA_HOME = join(f.root, 'isolated')
+  initialize(f.env.CREATIVE_FIGMA_HOME)
+  const scoped = ['auth', 'scoped', '--file-key', 'SampleKey', '--page-id', '3:4']
+  const run = (...args) => spawnSync(process.execPath, [f.cli, 'auth', ...args],
+    { env: f.env, input: 'yes\n', encoding: 'utf8', timeout: 5000 })
+  assert.equal(JSON.parse(run('manual').stdout).mode, 'manual')
+  for (const args of [['autonomous'], scoped.slice(1)]) {
+    assert.equal(JSON.parse(run(...args).stderr).error, 'authorization-terminal-required')
+    const refused = terminal(f, ['auth', ...args], '')
+    assert.equal(refused.status, 1)
+    assert.match(refused.stderr, /approval-declined/)
+    assert.equal(JSON.parse(run('status').stdout).mode, 'manual')
+  }
+  const accepted = terminal(f, scoped, 'policy-confirm')
+  assert.equal(accepted.status, 0, accepted.stderr)
+  assert.match(accepted.stderr, /SampleKey, existing page 3:4/)
+  assert.equal(JSON.parse(run('status').stdout).scope, 'page')
+  const auto = terminal(f, ['auth', 'autonomous'], 'policy-confirm')
+  assert.equal(auto.status, 0, auto.stderr)
+  assert.equal(JSON.parse(run('status').stdout).mode, 'autonomous')
+  assert.equal(JSON.parse(run('revoke').stdout).mode, 'manual')
+})
 
 test('operator reviews exact effects after writer verification and before observation', { skip }, t => {
   const f = fixture(t)

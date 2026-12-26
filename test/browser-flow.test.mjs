@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import { temporaryHome } from './support/home.mjs'
 import { drawTwin } from './support/drawing.mjs'
+import { authCommand } from '../src/authorization.mjs'
 import { checkBrowserWrites } from '../src/journal.mjs'
 
 const title = ['--title', 'Last Light']
@@ -99,11 +100,14 @@ function install(t, fontTimeoutMs) {
     }
   })
 
+  const writeFlags = ({ plan, session }) => plan.action === 'explore' ? ['--recipe', recipe]
+    : session ? ['--session', session] : []
+
   // A synthetic test host answers only the isolated fixture's exact proposal
   // on its inherited pipe. No live process or preloaded decision is involved.
-  async function attempt({ plan, digest, session }, decision) {
-    const extra = plan.action === 'explore' ? ['--recipe', recipe] : session ? ['--session', session] : []
-    const child = spawn(process.execPath, [bin, plan.action, '--apply', plan.operation, ...extra],
+  async function attempt(proposal, decision) {
+    const { plan, digest } = proposal
+    const child = spawn(process.execPath, [bin, plan.action, '--apply', plan.operation, ...writeFlags(proposal)],
       { ...options, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] })
     const closed = once(child, 'close')
     let output = '', notices = 0, failure
@@ -174,8 +178,112 @@ function install(t, fontTimeoutMs) {
       await closed
     }
   }
-  return { setup, run, trace, reload, propose, attempt, issued, proof, root }
+  // run() supplies neither a TTY nor fd 3. The installed CLI has to derive
+  // authority from its own private home, including after a process restart.
+  const apply = proposal => run('apply', '--operation', proposal.plan.operation, ...writeFlags(proposal))
+  return { setup, run, trace, reload, propose, attempt, apply, issued, proof, root }
 }
+
+test('autonomous Chrome writes verify the draft, linked revision and promoted copy without operator input', t => {
+  const { setup, run, propose, apply, trace, proof } = install(t)
+  setup()
+  assert.equal(run('auth', 'status').mode, 'autonomous')
+  const proposal = propose()
+  assert.equal(proposal.nextActor, 'agent')
+  assert.match(proposal.next, / apply --operation /)
+  const draft = apply(proposal)
+  assert.equal(draft.status, 'verified')
+  assert.deepEqual(draft.order, proof(proposal).result.frameIds)
+  const { session } = run('author', '--from', draft.operation)
+  let revision
+  try {
+    const review = run('review', '--operation', draft.operation, '--session', session)
+    const { frames: [frame] } = JSON.parse(readFileSync(join(review.directory, 'layers.json')))
+    const edits = [{ frame: frame.id, node: frame.layers[1].id, property: 'x', value: 2 }]
+    const change = run('revise', '--from', draft.operation, '--baseline', basename(review.directory),
+      '--edits', JSON.stringify(edits), '--session', session)
+    assert.equal(change.session, session)
+    revision = apply(change)
+    assert.equal(revision.status, 'verified')
+    assert.equal(revision.unchangedDraftLayers, 3)
+    assert.equal(revision.comparisons[0].pixels.outsidePixels, 0)
+  } finally {
+    run('end-author', '--session', session)
+  }
+  const promotion = run('promote', '--from', revision.operation, '--baseline', basename(revision.directory),
+    '--frame', draft.order[0], '--new-page', 'Chosen')
+  const copy = apply(promotion)
+  assert.equal(copy.status, 'verified')
+  assert.equal(copy.copies[0].pixelChanges, 0)
+  assert.equal(copy.copies[0].copy, proof(promotion).result.copies[0].copy)
+  assert.deepEqual(run('status').attention, [])
+  assert.throws(() => apply(promotion), error => JSON.parse(error.stderr).error === 'operation-not-prepared')
+  assert.equal(trace().filter(event => event.endsWith('/authorize')).length, 3)
+  assert.equal(trace().filter(event => event === 'create').length, 2)
+})
+
+test('switching a prepared Chrome operation to manual refuses automatic execution and preserves the host path', async t => {
+  const { setup, run, propose, apply, trace, issued, attempt } = install(t)
+  setup()
+  const proposal = propose()
+  assert.throws(() => run('apply', '--operation', proposal.plan.operation, '--recipe', 'last-light'),
+    error => JSON.parse(error.stderr).error === 'recipe-changed')
+  run('auth', 'manual')
+  assert.equal(run('auth', 'status').mode, 'manual')
+  assert.throws(() => apply(proposal), error => JSON.parse(error.stderr).error === 'manual-approval-required')
+  assert.equal(issued(proposal.plan.operation), false)
+  assert.equal(run('inspect', '--operation', proposal.plan.operation).status, 'prepared')
+  assert.ok(!trace().some(event => event.endsWith('/authorize') || event === 'create'))
+  assert.equal((await attempt(proposal, 'confirm')).status, 'verified')
+  assert.equal(trace().filter(event => event.endsWith('/authorize')).length, 1)
+})
+
+test('the browser owner enforces updated document, page and session boundaries without restarting', async t => {
+  const { root, setup, run, propose, apply, issued, trace } = install(t)
+  setup()
+  // The synthetic operator can configure only this disposable fixture.
+  const scope = (...args) => authCommand(join(root, 'private'), ['scoped', ...args], async () => {})
+  await scope('--file-key', 'A')
+  const draft = apply(propose())
+  assert.equal(draft.status, 'verified')
+  const { session } = run('author', '--from', draft.operation)
+  try {
+    const promotion = run('promote', '--from', draft.operation, '--baseline', basename(draft.directory),
+      '--frame', draft.order[0], '--new-page', 'Chosen', '--session', session)
+    const outside = error => JSON.parse(error.stderr).error === 'outside-authorization-scope'
+    await scope('--file-key', 'A', '--page-id', draft.pageId)
+    assert.throws(() => apply(promotion), outside)
+    await scope('--session', session)
+    assert.throws(() => run('apply', '--operation', promotion.plan.operation), outside)
+    assert.equal(issued(promotion.plan.operation, 'promote'), false)
+    assert.equal(apply(promotion).status, 'verified')
+  } finally {
+    run('end-author', '--session', session)
+  }
+  assert.equal(trace().filter(event => event.endsWith('/authorize')).length, 2)
+})
+
+test('autonomous apply surfaces an independent observer failure and only read-only recovery can complete it', t => {
+  const { setup, run, propose, apply, reload, trace, root } = install(t, 500)
+  setup()
+  const proposal = propose()
+  const id = ['--operation', proposal.plan.operation]
+  // The fixture marks a label as missing its font after the writer completes.
+  writeFileSync(join(root, 'private', 'missing-font'), '', { flag: 'wx' })
+  assert.throws(() => apply(proposal), error => {
+    const failure = JSON.parse(error.stderr)
+    assert.equal(failure.error, 'created-unverified')
+    assert.equal(failure.reason, 'browser-font-unavailable')
+    return failure.role === 'observer'
+  })
+  assert.equal(run('inspect', ...id).status, 'created-unverified')
+  assert.throws(() => apply(proposal), error => JSON.parse(error.stderr).error === 'operation-not-prepared')
+  reload('fonts')
+  setup()
+  assert.equal(run('reconcile', ...id).status, 'verified')
+  assert.equal(trace().filter(event => event.endsWith('/authorize')).length, 1)
+  assert.equal(trace().filter(event => event === 'create').length, 1)
+})
 
 test('superseded revisions point to the verified successor without replay or a spurious hold', async t => {
   const { root, setup, propose, attempt, run, trace } = install(t)

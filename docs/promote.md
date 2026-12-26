@@ -6,7 +6,7 @@ Promotion places an editable copy on a separate page in the same file. The selec
 
 ## Identify the exact review
 
-Use `creative-figma context --operation "$ID"` for a verified exploration or revision. Take `operation`, `baseline` and `frames[].id` from the same result. After preparing the proposal, the operator can authorize the exact copy using `creative-figma approve --operation "$PROMOTION_ID"`.
+Use `creative-figma context --operation "$ID"` for a verified exploration or revision. Take `operation`, `baseline` and `frames[].id` from the same result. Prepare a new proposal that names the chosen frames and destination.
 
 Inspect the verified receipt, layers and PNGs together. Use the operation ID and the **last directory name** from the same receipt. Keep the prefix on that directory name.
 
@@ -21,14 +21,14 @@ Keep the original reference page selected and the intended document open in inac
 
 ## Choose one destination
 
-**Create a new page.** Prepare this proposal offline. It includes permission to create the named page when approved. If the name is already in use, stop and check the document.
+**Create a new page.** Prepare this proposal offline. Creating a new destination is outside a page scope. If the name is already in use, stop and check the document.
 
 ```sh
 creative-figma promote --from "$REVISION_ID" --baseline "$AFTER" \
   --frame "$COVER_ID" --new-page "Last Light · Approved"
 ```
 
-**Append to an existing page.** Use this alternative when an approved page already exists. Set `PAGE_ID` from the page index. Pair the fresh observer so the proposal can capture the current destination before you approve it.
+**Append to an existing page.** Use this alternative when an approved page already exists. Set `PAGE_ID` from the page index. Pair the fresh observer so the proposal can capture the current destination before authorization. A page scope must match that destination ID.
 
 ```sh
 creative-figma promote --from "$REVISION_ID" --baseline "$AFTER" \
@@ -37,19 +37,19 @@ creative-figma promote --from "$REVISION_ID" --baseline "$AFTER" \
 
 An existing destination must be separate from the original active page, the draft and every [pinned source page](sources.md). Its top-level entries must all be frames. The CLI supports up to eight frames on the destination including the proposed copies. The first copy on an empty page starts at (0, 0). Otherwise, copies go to the right of the existing entries at y = 0, with an 80 px gap. Existing frames stay in place.
 
-For several frames from one baseline, pass the IDs once in the intended order, for example `--frame "$CHART_ID,$COVER_ID"`. Use commas without spaces. This places the chart first. Check the resulting order and coordinates before approving.
+For several frames from one baseline, pass the IDs once in the intended order, for example `--frame "$CHART_ID,$COVER_ID"`. Use commas without spaces. This places the chart first. Check the resulting order and coordinates before applying the proposal.
 
-## Approve the proposal once
+## Apply the proposal once
 
-Set `PROMOTION_ID` to the new promotion's `plan.operation`. The earlier drawing or revision grant cannot authorize this copy. The operator runs the following command in a private terminal.
+Set `PROMOTION_ID` to the new promotion's `plan.operation`. The earlier drawing or revision permit cannot authorize this copy. Use [Autonomous or a matching scope](first-session.md#choose-an-authorization-mode). In Manual the operator uses `approve` in a private terminal.
 
 ```sh
-creative-figma approve --operation "$PROMOTION_ID"
+creative-figma apply --operation "$PROMOTION_ID"
 ```
 
-Pair the writer first. It checks the selected designs and destination against the proposal before the approval prompt. Review the file, source, selected frames, destination, placement and digest. After approval the writer checks again before requesting a permit. Changes to the approved source or destination require another review. Desktop tags new copies and any newly created page with the operation ID. Chrome retains their exact IDs in the [private browser proof](recovery.md#browser-proof).
+Pair the writer first. It checks the selected designs and destination against the proposal before authorization. Review the file, source, selected frames, destination, placement and digest. After authorization the writer checks again before requesting a permit. Changes to the approved source or destination require another review. Desktop tags new copies and any newly created page with the operation ID. Chrome retains their exact IDs in the [private browser proof](recovery.md#browser-proof).
 
-After the write, a fresh observer checks the result. In [Chrome](browser.md), the CLI handles pairing automatically. On Desktop, pair the observer or append [`--background-key "$KEY"`](local.md#background-pairing) to `approve` to pair both plugins automatically. For an [existing author session](local.md#author-sessions), use `--session "$SESSION"` alone. The [trusted host protocol](explore.md#trusted-hosts) also requires a fresh live check before any decision.
+After the write, a fresh observer checks the result. In [Chrome](browser.md), the CLI handles pairing automatically. On Desktop, pair the observer or append [`--background-key "$KEY"`](local.md#background-pairing) to `apply` or `approve` to pair both plugins automatically. For an [existing author session](local.md#author-sessions), use `--session "$SESSION"` alone. The [trusted host protocol](explore.md#trusted-hosts) also requires a fresh live check before any decision.
 
 ## Inspect the result
 
@@ -70,8 +70,8 @@ Read `attention` and `next` alongside `status`. A `verified` status preserves th
 | Outcome | What to do |
 | --- | --- |
 | `prepared` | Inspect the proposed change. It expires in 15 minutes. |
-| `started` | This attempt has begun. Its approval is spent. Check the running process and wait for its journal before considering further action. |
-| `refused` | No permit was issued. Inspect the reason. A new attempt needs a fresh proposal and approval. |
+| `started` | This attempt has begun. The operation is spent. Check the running process and wait for its journal before considering further action. |
+| `refused` | No permit was issued. Inspect the reason. A new attempt needs a fresh proposal and authorization. |
 | `write-unresolved` | A permit was issued and the confirmation is missing. Inspect the document without repeating the write. |
 | `promoted-unverified` | The writer reported placement. Retry only the independent observation. |
 | `verified` | Check for a later warning before relying on the receipt. Keep the original operation record. |

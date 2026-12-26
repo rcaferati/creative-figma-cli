@@ -70,6 +70,7 @@ test('packed executable, detached worker and follow-up processes work outside th
   assert.equal(globalGuide.example.path, join(realpathSync(globalPackage), 'examples', 'last-light', 'posters.mjs'))
   assert.equal(JSON.parse(globalCommand('skill')).status, 'packaged')
   assert.equal(JSON.parse(globalCommand('status')).total, 0)
+  assert.equal(run('auth', 'status').mode, 'autonomous')
   assert.equal(existsSync(home), false)
   const help = command('--help')
   assert.match(help, /Creative Figma CLI/)
@@ -410,13 +411,18 @@ export async function health(target) {
       if (mode[0] === '--sources') assert.deepEqual(proposal.plan.sources.map(s => s.target), ['1:3', '2:3'])
       assert.equal(proposal.plan.derive === true, mode.includes('--derive'))
       assert.equal(proposal.plan.recipeHash, mode.includes('--derive') ? derived.plan.recipeHash : guide.example.sha256)
-      assert.equal(proposal.nextActor, 'operator')
+      assert.equal(proposal.nextActor, 'agent')
+      assert.equal(proposal.authorization.mode, 'autonomous')
       const expectedCli = windows ? 'creative-figma.cmd' : 'creative-figma'
-      assert.equal(proposal.next, 'Review this proposal and run ' + expectedCli + ' approve --operation ' +
+      assert.equal(proposal.next, expectedCli + ' apply --operation ' +
         proposal.plan.operation + ' --recipe ' + (mode.includes('--derive') ? 'stack-sources' : 'last-light'))
       assert.equal(run('inspect', '--operation', proposal.plan.operation).status, 'prepared')
       assert.equal(readFileSync(code, 'utf8'), idle)
     }
+    assert.equal(run('auth', 'revoke').mode, 'manual')
+    assert.equal(run('auth', 'status').mode, 'manual')
+    assert.throws(() => run('apply', '--operation', plan.operation, '--recipe', recipe), error =>
+      JSON.parse(error.stderr).error === 'manual-approval-required')
     t.diagnostic(pack.files.length + ' files, ' + pack.size + ' packed bytes. Simulated browser and desktop.')
     t.diagnostic('SHA-256 ' + sha256 + ' on ' + process.platform + ' with Node ' + process.version)
   } finally {

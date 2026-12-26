@@ -282,5 +282,5 @@ export async function applyRevision(root, operation, grant, runtime) {
     await dispatch(ctx, { ...runtime, grant: permission, request: ctx.request, source: undefined,
       prepare: (result, persist) => prepare(ctx, result, persist) })
     return await verifyRevision(root, operation, runtime, null)
-  }, runtime.link ? runtime.verifiedAt : undefined)
+  }, runtime)
 }

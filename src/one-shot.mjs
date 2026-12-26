@@ -118,7 +118,7 @@ export async function dispatch(ctx, options) {
   }
 }
 
-async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, grant, request, prepare, link, backgroundKey }, step) {
+async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, grant, request, prepare, link, backgroundKey, session }, step) {
   const revision = ctx.plan.action === 'revise'
   const promotion = ctx.plan.action === 'promote'
   const write = Boolean(source || prepare)
@@ -249,7 +249,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         active('reviewing')
         waiting = false
         if (typeof grant === 'function') return reply({ wait: true })
-        checkGrant(ctx, grant)
+        checkGrant(ctx, grant, { session, backgroundKey })
         phase = 'rechecking'
         deadline(90000)
         return reply({ recheck: true })
@@ -264,8 +264,8 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         if (link) link.check(ctx)
         else if (!detached) await desktop.checkContext()
         active('authorizing')
-        checkGrant(ctx, grant)
-        const until = Math.min(Date.parse(plan.expiresAt), Date.now() + 10000)
+        const permission = checkGrant(ctx, grant, { session, backgroundKey })
+        const until = Math.min(permission.until, Date.now() + 10000)
         // Persist before replying. After this point a lost response cannot
         // prove the absence of a write, even if a later read sees no page.
         const checkpoint = source || privateProof ? randomUUID() : undefined

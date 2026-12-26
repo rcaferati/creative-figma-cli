@@ -165,9 +165,9 @@ export async function checkSetup(local, target, driver, probe, confirmLocal, aut
     if (target.fileKey && !verified) return { ...pending('pairing-required'), probe: result, pairingRequired: true }
     return { ...base, ready: true, probe: result, identityVerified: verified,
       pairingRequired: !verified, next: verified
-        ? 'Use the same title and file key for reads. Each write still requires approval.'
+        ? 'Use the same title and file key for reads. Check the write policy with creative-figma auth status.'
         : 'For a proposal, run creative-figma explore directly. It prompts for the pairing code. ' +
-          'For standalone reads, start with creative-figma pair --title "Exact title". Each write still requires approval.' }
+          'For standalone reads, start with creative-figma pair --title "Exact title". Check the write policy with creative-figma auth status.' }
   } catch (error) {
     const code = reason(error)
     if (['bridge-busy', 'bridge-not-idle', 'different-plugin', 'different-manifest',

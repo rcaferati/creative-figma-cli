@@ -2,7 +2,7 @@
 
 [Overview](../README.md) · [Desktop setup](local.md) · [Chrome setup](browser.md) · [Last Light brief](../examples/last-light.md)
 
-This walkthrough uses the macOS Desktop plugin. To test Chrome separately, follow the [browser setup instructions](browser.md#install-in-a-separate-home) with the same locally built archive. Run `npm test` and `npm run test:package` on each native OS, using `npm.cmd` on Windows. These offline tests cannot establish live support.
+This walkthrough tests one-off manual approvals with the macOS Desktop plugin. For the default Autonomous workflow, see [first session](first-session.md#authorize-one-change). To test Chrome separately, follow the [browser setup instructions](browser.md#install-in-a-separate-home) with the same locally built archive. Run `npm test` and `npm run test:package` on each native OS, using `npm.cmd` on Windows. These offline tests cannot establish live support.
 
 Start from a clean source checkout on macOS with npm, Node.js 22.13 or later, Swift command line tools, Accessibility permission and Figma Desktop with English menus. Use a disposable Design file on an account with edit access. Keep one operator and one bridge registration. This exercise stays local apart from Figma's normal document synchronization.
 
@@ -39,7 +39,7 @@ The two test commands use simulated editors. The remaining commands use the inst
 
 ## Check guided setup
 
-With no registration, check that manual mode reports `bridge-registration-required`, prints the manifest path and exits with **2** without opening a picker.
+With no registration, check that manual import reports `bridge-registration-required`, prints the manifest path and exits with **2** without opening a picker.
 
 ```sh
 setup_exit=0

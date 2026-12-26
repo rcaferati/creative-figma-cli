@@ -229,5 +229,5 @@ export async function applyPromotion(root, operation, grant, runtime) {
     await dispatch(ctx, { ...runtime, grant: permission, request: ctx.request, source: undefined,
       prepare: (result, persist) => prepare(ctx, result, persist) })
     return await reconcile(root, operation, runtime, null)
-  }, runtime.link ? runtime.verifiedAt : undefined)
+  }, runtime)
 }

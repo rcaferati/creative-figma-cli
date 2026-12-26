@@ -33,7 +33,7 @@ export async function apply(root, operation, recipePath, grant, runtime) {
   }, async permission => {
     await dispatch(ctx, { ...runtime, grant: permission, source })
     return review(root, operation, runtime)
-  })
+  }, runtime)
 }
 
 export function codeFromEditor(role, signal) {
