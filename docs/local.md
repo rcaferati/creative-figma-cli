@@ -51,7 +51,7 @@ To reach the hidden installation folder, the helper can create a temporary Finde
 
 ## Establish identity
 
-A new connection requires an unambiguous selected tab in an inactive, unminimized window. Ordinary title-based launches can use a secondary window on the current Space. The launcher pins the main and focused window and checks the selected tab in the target window. It rejects duplicate titles or tabs across the windows it can observe, including the main window when macOS omits it from the visible list. [Keyed background pairing](#background-pairing) uses the main window. Once paired, a resident can serve the same document while you work elsewhere.
+Reuse a matching resident first. It can serve the same document while you work in Figma or elsewhere. A new connection requires an unambiguous selected tab in an inactive, unminimized window. Ordinary title-based launches can use a secondary window on the current Space. The launcher pins the main and focused window and checks the selected tab in the target window. It rejects duplicate titles or tabs across the windows it can observe, including the main window when macOS omits it from the visible list. [Keyed background pairing](#background-pairing) uses the main window.
 
 ```sh
 creative-figma health --title "Last Light" --file-key SampleKey
@@ -102,21 +102,25 @@ The CLI attaches to the matching resident, checks the live target before authori
 | Local `revise` proposal, `inspect`, `context`, `focus` or `explore --index … --reference …` | Omit pairing flags. |
 | Follow-up tasks in an explicit [author session](#author-sessions) | Use `--session "$SESSION"` alone on commands supporting it. |
 
-A resident can read the original pages by ID while a different page is active. You can work in another application, tab or Space between tasks. Each task checks the current page, selection and viewport for changes while it runs. After repeated navigation interrupts a read, the resident can stay connected for verification once the view settles. The CLI never restores your view. See [verification after a page change](#verification-after-a-page-change).
+While a managed document resident is paired, you can work in Figma, another application, tab or Space. The CLI targets pages by ID. It treats page changes, zoom, panning and selection separately from changes to the target. It never restores your view. See [verification after a page change](#verification-after-a-page-change).
 
 ### When a new connection is needed
 
-A fresh keyed launch needs Figma already running with the file selected in its inactive, unminimized main window and the bridge registered. Starting from another Space remains experimental. The native menu can accept a Pair action without the plugin completing its handshake. A resident that is already paired avoids this launch.
+Check `creative-figma resident status` first. A matching connection avoids a new launch. A fresh keyed launch needs Figma already running with the file selected in its inactive, unminimized main window and the bridge registered. Starting from another Space remains experimental.
+
+Before dispatching Pair or handing off an idle resident, the keyed command can wait passively for up to 30 seconds if Figma is in front or a menu is busy. The wait leaves focus and menus untouched. If the block persists, `pairing-deferred` means **this Pair action was never sent**. No job is queued. Agents should report the status once without asking anyone to switch apps, tabs or pages, close a menu or pause work. Keep any operation ID, inspect earlier work and continue offline. Never run a retry loop.
 
 If startup stays blocked, check once with `creative-figma health --title "$TITLE" --background-key "$KEY"`. Health observes the editor without starting a plugin. `ready` indicates preflight only. If `reportingRequired` is true, the launcher can request temporary Accessibility reporting. On the current Space it waits up to 12 seconds for two observations of a closed, actionable Main menu. It still verifies the selected tab and editor key before dispatch.
 
-The helper observes a busy menu for up to two seconds. If a launch stops before dispatch, it can close only the same menu it opened and still recognizes as expanded in the pinned editor. A pre-existing or replaced menu stays untouched. Keyed resident and reader launches can retry brief `figma-foreground`, `menu-busy` or `editor-not-ready` blocks twice before arming. No command is sent twice to force a handshake.
+During launch the helper can observe a busy menu for up to two seconds. If a launch stops before dispatch, it can close only the same menu it opened and still recognizes as expanded in the pinned editor. A pre-existing or replaced menu stays untouched. No command is sent twice to force a handshake.
 
 A hidden app (`figma-hidden`), minimized window (`window-minimized`), ambiguous target or missing editor key can block launch. `background-plugin-unconfirmed` means the Pair action did not yield a confirmed connection. Preserve the reason and any operation ID, inspect the journal and continue offline where possible. Leave the operator's windows, menus, tabs and Spaces alone.
 
 ### Verification after a page change
 
-A revision or promotion can report `pageChangedSinceWrite: true` when another page is active at observation. The first verification requires a matching writer acknowledgment and final view evidence if the page changed. On the original page it requires the original selection and camera. A later check can report `viewportChangedSinceWrite: true` against a verified baseline if the protected data and renders still match. The selection must still match on the original page. If the evidence is insufficient, preserve the operation and follow [read-only recovery](recovery.md#viewport-changes). Never replay a write or move the view to clear a failure.
+You can view the draft during a revision or promotion. A managed document resident records the observed view separately from the design. It still verifies protected layers, source identity and the requested outcome. If evidence is insufficient, preserve the operation and follow [read-only recovery](recovery.md#viewport-changes). Never replay a write or move the view to clear a failure.
+
+The Desktop plugin keeps the code it loaded when it paired. After an upgrade, the next keyed revision or promotion checks the resident's writer build. The CLI can replace its own idle managed resident only after matching the file, resolving outstanding work and confirming safe startup. Reads can keep using the current connection. Leave active sessions and the registered manifest alone.
 
 ## Persistent read-only sessions
 
@@ -195,13 +199,46 @@ The explicit author process owns the bridge exclusively. Successful reviews, pro
 
 ### Automatic management
 
-After a live Desktop `explore`, `creative-figma resident status` reports `managed: true`, the `resident` UUID, the original exploration ID in `from`, the connection state, attachment status and deadlines. The draft `pageId` is available once creation has been verified. Status reports the last successful proof. Only a fresh challenge confirms the plugin can accept work now.
+After a live Desktop `explore`, `creative-figma resident status` reports `managed: true`, the `resident` UUID, current exploration ID in `from`, connection state, attachment status and deadlines. The draft `pageId` is available once creation has been verified. Status reports the last successful proof. Only a fresh challenge confirms the plugin can accept work now.
 
 Use the same private home and the [same target options](#background-pairing) across commands. The CLI checks the target, challenges the original plugin, validates the plan and checks the journal before handing a command a short-lived session. The session ends when that command detaches. The paired worker stays available for up to eight hours from handoff. No login service is installed.
 
-The worker handles one exploration and its follow-up operations. A new live exploration needs a fresh pairing to stage its trusted recipe. The CLI can replace its own detached managed resident after matching the title and key, confirming that no writes remain unresolved and checking readiness for a fresh launch. It refuses to replace a busy, attached, mismatched or explicitly started worker. Leave an unfamiliar connection alone.
+The small **Bridge** panel shows the current Desktop task. **Connected · Idle** means the bridge is waiting for the next task. It may also appear between a write and its independent check. Confirm completion with `creative-figma inspect --operation "$ID"`. A verified operation has finished. Older sessions and editors that cannot display the panel can still show Figma’s running indicator.
+
+When shutdown pauses, `creative-figma resident status` reports the category in `idleShutdown.held` and the specific cause in `idleShutdown.detail`. The private CLI home retains timestamps, reasons and next checks in `idle/<resident UUID>.json` after disconnect. A failed diagnostic save sets `recorded: false`. A routine poll renewal has up to 500 ms to complete before the check defers. A lost or retried poll cannot satisfy that check.
+
+On a managed Desktop connection with a trusted file key, the CLI checks whether it can close the plugin after 60 idle seconds, or 120 seconds after closely spaced commands. `resident status` shows the next `idleShutdown.checkAt`, a check in progress, or the reason for a hold. A live attachment, active proposal or unresolved write keeps the connection available. The CLI waits if it cannot confirm a safe background launch in the same inactive editor on this desktop. It retries the readiness check at intervals of one to five minutes. The next keyed command can pair again if the editor is still ready. Moving to a different desktop after shutdown can still prevent a new launch.
+
+An unused revision or promotion stops holding the bridge open once a later matching operation passes independent verification. The review receipt can change, but the draft, targets, ordered edits or copies, and destination must match. This check affects connection lifetime only. It preserves both journal entries and never issues the older proposal. A new request made after the write still keeps the connection open.
+
+A compatible managed worker paired by file key can handle multiple explorations in the same document. Use the same title, key and private home for each new recipe. To revisit an earlier design, use its original operation ID. The CLI checks the document, journal and source evidence before accepting work. One task runs at a time. Each write requires a fresh proposal, authorization and independent verification. A busy, attached, mismatched or explicitly started worker cannot be replaced automatically. Leave an unfamiliar connection alone.
 
 If a keyed attachment fails transiently before a design task starts and the owner is gone, the CLI can try one fresh pairing. A scoped `read` cannot replace a lost resident this way. After an issued write loses its reply, the keyed workflow can make up to two automatic **read-only** reconciliation attempts for eligible interruptions. Check `creative-figma inspect --operation "$ID"` for saved results before further work. If the write remains uncertain, use [recovery](recovery.md). No attachment or recovery repeats the write.
+
+### Preparing the next recipe
+
+You can keep a detached managed Desktop resident available while writing another recipe. This is optional. Run `creative-figma resident status` and set `RESIDENT` to your worker's `resident` UUID. Confirm that it is detached and belongs to the intended document. Keep `FIRST` as the original exploration ID and set `SOURCE` to a verified layer ID from that round.
+
+```sh
+creative-figma resident hold --resident "$RESIDENT"
+```
+
+A hold lasts up to ten minutes from the request. Check `creativeHoldUntil`. While the hold extends the idle window, `idleShutdown.held` reports `creative-session`. Repeat the hold command to renew it explicitly while work continues. Attaching and detaching cannot extend this deadline. The original eight-hour resident limit still applies. A hold grants no permissions, extends no proposal and cannot revive a stopped plugin.
+
+Write the new recipe locally. For example, use a source from the first design on a new page, then revisit the original. This example assumes Autonomous or a matching file scope. In Manual mode, the operator uses `approve` in place of `apply`.
+
+```sh
+creative-figma explore --title "$TITLE" --page "Second direction" --sources "$SOURCE" --recipe ./second.mjs --background-key "$KEY"
+# Set SECOND to plan.operation from the new proposal.
+creative-figma apply --operation "$SECOND" --recipe ./second.mjs --background-key "$KEY"
+creative-figma review --operation "$FIRST" --background-key "$KEY"
+```
+
+Release your hold after the work finishes or is cancelled, once the worker is detached. Release resumes ordinary idle checks, including outstanding verification and safe restart checks. An abandoned hold expires automatically.
+
+```sh
+creative-figma resident release --resident "$RESIDENT"
+```
 
 ### Explicit resident controls
 
@@ -231,7 +268,7 @@ For manual control of a detached worker on a verified exploration, start one onl
    creative-figma end-author --session "$SESSION"
    ```
 
-   Detach invalidates that session immediately. Repeat step 2 for another session. An authorization scoped to the previous UUID cannot transfer to the new one. Each revision or promotion needs its own permit and a fresh read-only verification task. A missing write reply requires [recovery](recovery.md). Never replay a write. No drawing recipe or arbitrary script runs through this connection.
+   Detach invalidates that session immediately. Repeat step 2 for another session. An authorization scoped to the previous UUID cannot transfer to the new one. Each revision or promotion needs its own permit and a fresh read-only verification task. A missing write reply requires [recovery](recovery.md). Never replay a write. Explicitly attached author sessions cannot submit drawing recipes.
 
 4. To release the bridge, stop only your own idle, detached worker using its exact resident ID. This also works for a managed resident.
 
@@ -311,14 +348,14 @@ A keyed `read` can reuse a matching resident. Its receipt has `reader: "resident
 
 When no author is paired, a Desktop `read --file-key` starts a read-only resident. The helper releases after the first verified read. Reuse the same title and key for up to 4,096 reads, 15 seconds of inactivity or eight hours total. Use `end-reads` before starting a separate author. A standalone `--once` read closes immediately. Short interactive readers still allow four reads within a 15-second idle window.
 
-Each read observes the document again. The plugin checks the page, selected nodes and viewport at operation boundaries. When a resident author detects navigation mid-read, it can discard the partial observation and retry the read up to twice with fresh checks. It keeps the same document binding and time limit. Continuous navigation can still interrupt verification. No writer is retried. Checks cannot prevent concurrent edits or detect every change between observations.
+Each read observes the document again. On a paired document resident, navigation alone leaves the target IDs intact. Explicit readers and older sessions retain stricter view checks. An older resident can discard an interrupted observation and retry the read up to twice on the same binding. No writer is retried. Checks cannot prevent concurrent edits or detect every change between observations.
 
 Use `creative-figma end-reads` for your own idle reader. A short-lived reader can use `read --once` to exit after a single observation. Neither `--once` nor `end-reads` stops a resident author. Allow one command at a time. An occupied bridge, duplicate title, unselected tab at launch, changed target, interruption or uncertain completion can reject a command. The CLI never replays a dispatched write.
 
 ## Storage and trust
 
 - A private loopback listener binds IPv4 port 47859 during setup or a session. The development plugin contacts only `http://localhost:47859`. Each launch has fresh credentials. The macOS driver allows 1.8 seconds for Desktop to notice the staged file before dispatch. After a managed resident pairs, the worker restores the inert entry point on disk and retains exclusive ownership of the listener. Other sessions restore the entry point at orderly shutdown. The listener accepts a single claim. The pairing code never appears in the staged file.
-- Owner-only Unix sockets separate reader requests, resident control and author tasks. Long home paths use a short private socket directory under the OS temporary directory. The reader never receives grants. A managed drawing recipe is fixed when the worker launches. The paired worker accepts structured commands and single-use grants for specific operations. Its control socket cannot upload a new recipe.
+- Owner-only Unix sockets separate reader requests, resident control and author tasks. Long home paths use a short private socket directory under the OS temporary directory. The reader never receives grants. For managed keyed Desktop work, the local host pins trusted recipe source by hash and runs each draw in a fresh QuickJS WebAssembly environment. The current plugin executes typed native operations and returns real measurements. Recipe JavaScript stays on the private host. See [trusted code and its limits](operations.md#trusted-code-and-its-limits).
 - The helper cache under the OS temporary directory is keyed by source and toolchain. The launcher checks the binary digest before dispatch. The bridge checks document identity separately on every launch.
 - A read may inspect up to 10,000 nodes. The PNG limit is 12 MiB and the full wire receipt limit is 32 MiB. The reader stores `reads/<id>/data.json`, optional `render.png` and `receipt.json` under the private home. They can contain sensitive design data and persist until you remove them. An unattended shutdown error can also leave a dated diagnostic in that home.
 - Trust the current OS account, the local installation and the imported development plugin. A process running as the same user can read local files, connect to a private socket or change code. This is a single-user development boundary. Do not run competing editor automations. A menu or manifest picker can remain open after interruption because the helper avoids further actions after takeover.
@@ -331,5 +368,5 @@ The test suite uses a simulated desktop and disposable documents. It does not ce
 1. Record the frontmost application, pointer position, current document, page, selection and viewport independently. Check that the plugin is registered exactly once with hot reload off.
 2. Probe a known file. Record only signal availability and match status. Test a copy with identical content and title. Check that an observable duplicate, wrong tab, wrong key or change between preparation and claim releases no content.
 3. Compare a standalone read with a reused read of the same unchanged node. Check the data hashes, fourth-read shutdown and idle timeout of the short-lived reader. Confirm that an expired pairing cannot be reused.
-4. Verify that takeover during launch prevents dispatch and leaves user menus alone. On a managed round, check resident reuse across commands, page-by-ID verification and preservation of the operator’s current view. Confirm an interruption never issues a second write.
+4. Verify that takeover during launch prevents dispatch and leaves user menus alone. On a managed keyed connection, create a recipe after pairing, draw a second direction and revisit the original by operation ID. Check that the resident UUID stays the same and the helper never relaunches. Confirm the user's view stays untouched and an interruption never issues a second write.
 5. Review the actual PNG and layers together. Record which checks depended on live editor behavior. Keep real exports and file identifiers out of public test reports.

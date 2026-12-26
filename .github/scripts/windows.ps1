@@ -68,10 +68,18 @@ try {
     }
     $copy = [IO.Directory]::CreateDirectory((Join-Path $stage 'source')).FullName
     foreach ($part in @(
-        'bin','src','bridge','desktop','docs','examples','skills','test','package.json','README.md','AGENTS.md','LICENSE',
+        'bin','src','bridge','desktop','docs','examples','skills','test','package.json','package-lock.json','README.md','AGENTS.md','LICENSE',
         '.agents','.claude-plugin','.cursor-plugin','plugin.json'
     )) {
         Copy-Item -LiteralPath (Join-Path $source $part) -Destination $copy -Recurse
+    }
+    # Stage only the locked runtime. No npm credentials or writable checkout
+    # is shared with the standard users, whose npm commands remain offline.
+    $modules = [IO.Directory]::CreateDirectory((Join-Path $copy 'node_modules')).FullName
+    [void][IO.Directory]::CreateDirectory((Join-Path $modules '@jitl'))
+    foreach ($name in @('quickjs-emscripten-core','@jitl/quickjs-ffi-types','@jitl/quickjs-wasmfile-release-sync')) {
+        $part = Join-Path (Join-Path $source 'node_modules') $name
+        Copy-Item -LiteralPath $part -Destination (Join-Path $modules $name) -Recurse
     }
     $scriptDir = [IO.Directory]::CreateDirectory((Join-Path $copy '.github\scripts')).FullName
     foreach ($scriptName in @('windows.mjs','chrome.mjs')) {

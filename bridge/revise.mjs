@@ -50,6 +50,9 @@ export async function capture(figma, job, check, observe, inspectDrafts, onGuard
     if (JSON.stringify(scope()) !== JSON.stringify(roots)) throw Error('draft-changed')
     for (const guard of guards) guard()
   }
+  if (guards.some(guard => guard.components)) unchanged.components = async () => {
+    for (const guard of guards) if (guard.components) await guard.components()
+  }
   if (onGuard) onGuard(unchanged)
   else check.afterRead = unchanged
   if (JSON.stringify(scope()) !== JSON.stringify(roots)) throw Error('draft-changed')
@@ -75,8 +78,10 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
     if (edit.path.slice(1).some(id => targets.has(id))) throw Error('unsafe-target')
   }
   const page = figma.root.children.find(p => p.id === job.request.pageId)
-  if (!page || page.id === job.basePageId || page.id === figma.currentPage.id) throw Error('wrong-draft')
-  await page.loadAsync()
+  // The target is the verified draft, regardless of which page the user is
+  // viewing. An active page is already loaded. Never select it or navigate.
+  if (!page || page.id === job.basePageId) throw Error('wrong-draft')
+  if (page.id !== figma.currentPage.id) await page.loadAsync()
   check()
 
   function mixed(value) {
@@ -150,7 +155,7 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
   }
   function validateAll() {
     check()
-    if (page.removed || page.name !== job.page || page.id === job.basePageId || page.id === figma.currentPage.id ||
+    if (page.removed || page.name !== job.page || page.id !== job.request.pageId || page.id === job.basePageId ||
         (check?.tags ? check.tags.read(page, 'creative-figma-operation') : page.getPluginData('creative-figma-operation')) !== job.parentOperation) throw Error('wrong-draft')
     for (const edit of edits) validate(edit, targets.get(edit.node))
   }
@@ -190,29 +195,39 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
     validateAll()
   }
   step('capture-baseline')
-  let guard
-  const before = await capture(figma, job, check, observe, inspectDrafts, fn => { guard = fn })
-  const state = await snapshot()
+  const guards = []
+  const pin = fn => guards.push(fn)
+  const before = await capture(figma, job, check, observe, inspectDrafts, pin)
+  const state = await snapshot(pin)
   validateAll()
-  guard()
+  for (const guard of guards) guard()
   step('authorize')
   const baseline = { reference: state.reference, index: state.index, rounds: state.rounds, before }
   if (job.validationOnly === true) return baseline
   const permit = await post('authorize', baseline)
   step('recheck-baseline')
-  const current = await snapshot()
-  if (JSON.stringify(current) !== JSON.stringify(state)) throw Error('stale-baseline')
-  await resolve()
-  // No yield from the last all-target preflight through the final readback.
-  // Figma has no transaction here. A partial failure must go to observation,
-  // never a retry, compensating edit or successful acknowledgement.
-  validateAll()
-  guard()
+  function active() {
+    check()
+    if (permit.operation !== job.operation || !Number.isFinite(permit.deadline)) throw Error('stale-baseline')
+    if (Date.now() >= permit.deadline) throw Error('permit-expired')
+  }
+  try {
+    active()
+    for (const guard of guards) if (guard.components) await guard.components()
+    // The captured objects must still be attached to the authorized tree.
+    validateAll()
+    for (const guard of guards) guard()
+    active()
+  } catch (error) {
+    if (permit.operation === job.operation && permit.refusal) {
+      try { await post('refuse', { operation: job.operation, refusal: permit.refusal }) } catch {}
+    }
+    throw error
+  }
+  // Never return a permit after even one setter was attempted.
   step('assign-property')
   for (const edit of edits) {
-    check()
-    if (permit.operation !== job.operation || !Number.isFinite(permit.deadline) ||
-        !(Date.now() < permit.deadline)) throw Error('stale-baseline')
+    active()
     const node = targets.get(edit.node).node
     if (node.removed || node[edit.property] !== edit.before) throw Error('stale-target')
     if (edit.property === 'characters') node.characters = edit.value

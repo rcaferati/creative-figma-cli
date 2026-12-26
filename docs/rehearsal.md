@@ -12,6 +12,7 @@ From the checkout root, use the same Bash or zsh session throughout. The package
 
 ```sh
 umask 077
+npm ci --ignore-scripts --no-audit --no-fund
 RUN=$(mktemp -d /private/tmp/creative-figma.XXXXXXXX)
 printf '%s\n' "$RUN"
 mkdir "$RUN/app" "$RUN/tmp"
@@ -35,7 +36,7 @@ The two test commands use simulated editors. The remaining commands use the inst
 1. For a first-time import test, use a desktop profile with no **Creative Figma Bridge** registration. Leave **Plugins → Development → Hot reload plugin** off. An existing registration for another home can prevent this isolated package from connecting.
 2. Create a new Figma Design file in Drafts with a unique title and room for three pages. This walkthrough uses **Last Light rehearsal**. On the first page make one normal, top-level frame named **Reference**. Give it a visible fill and one editable text child reading **Last Light**. A 360 × 240 frame and an available Inter font work well.
 3. For the occupied destination test, add a second page named **Approved**. Place one top-level 720 × 960 frame there at (0, 0) with a visible label inside, such as **Previous event**. Keep all top-level entries as frames. If you skip this page, use the new-page alternative below.
-4. Return to the first page. Leave the tab selected in Figma’s main window, visible and unminimized. Switch to the terminal. Leave room to see the editor's notices. Start each command with Figma inactive.
+4. The rehearsal assumes the page containing **Reference** is active for the initial index. Setup checks for a visible, unminimized, inactive main window with the file selected. Interactive pairing needs a visible editor notice.
 
 ## Check guided setup
 
@@ -61,7 +62,7 @@ Repeat setup with JSON output. Expect the existing registration to bypass the pi
 
 Expect exit **0**, the same manifest, `registration` set to `"existing"`, `probe.contentRead` false and `pairingRequired` true.
 
-Confirm exactly one bridge responds, previous registrations are intact and no temporary Finder alias remains. In a separate clean profile, cancel an import during `setup --json` and check that `setup --manual` detects any existing registration before you import by hand. Reads, edits and verification must leave Figma inactive.
+Confirm exactly one bridge responds, previous registrations are intact and no temporary Finder alias remains. In a separate clean profile, cancel an import during `setup --json` and check that `setup --manual` detects any existing registration before you import by hand. Reads, edits and verification must preserve the active app and the user’s view.
 
 ## Read the reference
 
@@ -195,7 +196,7 @@ Compare `observed.json` with the verified result. Require one approved copy, a d
 
 Before removing the private home, run `"$CLI" status` and `"$CLI" history`. Keep the journal for any unresolved attempt and follow the [recovery guide](recovery.md). Never rerun a write to obtain a missing confirmation.
 
-- If pairing fails, end the reader and inspect the tab before retrying reads. Never replay a write for a missing receipt.
+- If pairing fails, check the resident and original journal first. A `pairing-deferred` result leaves nothing queued. Never force a launch or replay a write for a missing receipt.
 - For confirmed creation with a missing review, run `"$CLI" review --operation "$DRAW"`. For an issued revision, take its operation ID from `edit-plan.json` and use [read-only revision verification](revise.md#recover-without-another-assignment). Preserve the recovered verified JSON before continuing.
 - For an issued promotion, use the status and reconcile commands above. A missing copy can arrive later. Stop if unresolved. See [promotion recovery](promote.md#recover-without-copying-again).
 

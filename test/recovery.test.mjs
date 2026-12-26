@@ -85,11 +85,11 @@ test('a busy keyed observer stops after two retries and leaves the lost write un
   const result = await d.recover()
   assert.equal(attempts, 3)
   assert.equal(result.status, 'write-unresolved')
-  assert.equal(result.reason, 'menu-busy')
+  assert.equal(result.reason, 'pairing-deferred')
   assert.equal(result.stage, 'launch')
   assert.equal(result.role, 'observer')
   assert.equal(d.state().attempts.length, 1)
-  assert.equal(d.state().latestAttempt.reason, 'menu-busy')
+  assert.equal(d.state().latestAttempt.reason, 'pairing-deferred')
   assert.equal(status(d.root).attention.length, 1)
 })
 
@@ -148,12 +148,20 @@ test('background guidance retains the pairing method without printing the key or
     assert.match(command, /--background-key KEY$/)
   }
   assert.match(guide.desktop.read, /--file-key KEY$/)
+  assert.match(guide.desktop.scope, /Reuse a matching resident first/)
+  assert.match(guide.desktop.handoff, /up to 30 seconds before dispatch/)
+  assert.match(guide.desktop.recovery, /pairing-deferred.*Nothing is queued/)
   const windows = onboarding('win32')
   assert.equal(windows.desktop, undefined)
   assert.doesNotMatch(JSON.stringify(windows.steps), /--background-key/)
-  for (const code of ['figma-foreground', 'figma-hidden', 'window-minimized', 'menu-busy', 'inactive-target-required']) {
-    assert.match(hint(code), /Leave /)
+  for (const code of ['pairing-deferred', 'figma-foreground', 'figma-hidden', 'window-minimized',
+    'menu-busy', 'editor-not-ready', 'inactive-target-required', 'target-ambiguous-or-unselected']) {
+    assert.match(hint(code), /Leave .*view untouched/)
+    assert.match(hint(code), /Never ask the user to switch pages.*apps.*close a menu.*pause a review/)
   }
+  assert.match(hint('pairing-deferred'), /never dispatched.*Nothing is queued/)
+  assert.match(hint('pairing-deferred'), /without a question.*Never loop or replay/)
+  assert.doesNotMatch(hint('background-plugin-unconfirmed'), /never dispatched|Nothing is queued/)
 })
 
 for (const reverse of [false, true]) {

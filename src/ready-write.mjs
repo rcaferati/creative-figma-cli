@@ -1,6 +1,6 @@
 import { resolve, join } from 'node:path'
 import { backgroundBinding, check } from './commands.mjs'
-import { inspect } from './journal.mjs'
+import { inspect, checkDesktopWrites } from './journal.mjs'
 import { kinds } from './outcomes.mjs'
 import { checkGrant, read, uuid } from './plan.mjs'
 import { digest } from './local.mjs'
@@ -10,7 +10,7 @@ import { applyPromotion } from './promote.mjs'
 import { browserHome, checkBinding, readiness } from './browser-home.mjs'
 import { browserRequest } from './browser-client.mjs'
 import * as desktop from '../desktop/mac.mjs'
-import { withDocument, recoverWrite } from './document.mjs'
+import { browserDocument, withDocument, recoverWrite, lostConnection } from './document.mjs'
 import { sendAuthor } from './author.mjs'
 
 // Single entry for policy decisions, the operator terminal and trusted hosts.
@@ -38,6 +38,9 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
     check(inspect(root, operation).status === 'prepared', 'operation-not-prepared')
   }
   current()
+  // Check before starting a new pairing or asking for authority. The writer
+  // checks again after authorization, immediately before spending the proposal.
+  checkDesktopWrites(root, ctx.plan)
   let prompted = false
   async function request(receipt, cancelled) {
     current()
@@ -77,19 +80,53 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
       signal.removeEventListener('abort', abort)
     }
   }
-  if (!session && !browser && (runtime.driver === desktop || runtime.launchResident)) {
-    const target = { title:ctx.plan.title, from:ctx.plan.parentOperation ?? operation, backgroundKey, recipe }
-    let submitted = false
+  const paired = !session && browser && !runtime.driver?.instance && await browserDocument(root)
+  // Recovery receives no grant, recipe or callback for sending a write.
+  async function afterSubmission(error) {
+    if (browser && !lostConnection(error) && !inspect(root, operation).permitReturned) throw error
     try {
-      return await withDocument(root, target, runtime, async handle => {
-        const proof = await sendAuthor(root, { session:handle, operation, action:'preflight' })
-        const grant = await request(proof)
-        submitted = true
-        return sendAuthor(root, { action, session:handle, operation, grant, preflight:proof.preflight })
-      })
+      return await recoverWrite(root, operation, { signal:runtime.signal, driver:runtime.driver,
+        launchResident:runtime.launchResident, backgroundKey:paired || backgroundKey,
+        browserBinding:browser?.binding, authorSession:session }, error)
+    } catch (failure) {
+      // Even if the socket vanished before returning a journal pointer,
+      // give the caller the original ID. Do not infer that no write occurred.
+      if (lostConnection(error) && !failure.operationFailure) {
+        failure.operationFailure = { operation, status:'check-journal', replayed:false }
+      }
+      throw failure
+    }
+  }
+  if (paired) {
+    const info = await browserRequest(root, { action:'status', target:{ title:ctx.plan.title, fileKey:paired } })
+    check(info.ready && info.writeCapable, info.error ?? 'browser-capability-missing')
+  }
+  if (paired || (!session && !browser && (runtime.driver === desktop || runtime.launchResident))) {
+    const target = { title:ctx.plan.title, from:ctx.plan.parentOperation ?? operation, backgroundKey:paired || backgroundKey, recipe,
+      requireCurrentWriter: action === 'revise' || action === 'promote' }
+    let submitted = false, failedRead
+    async function verifiedWrite(handle) {
+      check(!submitted && !prompted, 'operation-not-prepared')
+      let proof
+      try { proof = await sendAuthor(root, { session:handle, operation, action:'preflight' }) }
+      catch (error) { failedRead = error; throw error }
+      const grant = await request(proof)
+      submitted = true
+      return sendAuthor(root, { action, session:handle, operation, grant, preflight:proof.preflight })
+    }
+    try {
+      try { return await withDocument(root, target, runtime, verifiedWrite) }
+      catch (error) {
+        // Only a lost read before the first authorization can start over.
+        // The new attachment must verify the same proposal from scratch.
+        if (error !== failedRead || submitted || prompted || !backgroundKey || !lostConnection(error)) throw error
+        current()
+        checkDesktopWrites(root, ctx.plan)
+        return await withDocument(root, target, runtime, verifiedWrite)
+      }
     } catch (error) {
       if (!submitted) throw error
-      return recoverWrite(root, operation, { ...runtime, backgroundKey }, error)
+      return afterSubmission(error)
     }
   }
   if (session !== undefined) {
@@ -99,7 +136,7 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
     }
     const proof = await sendAuthor(root, { session, operation, action: 'preflight' })
     const grant = await request(proof)
-    return sendAuthor(root, { action, session, operation, grant, preflight: proof.preflight })
+    return sendAuthor(root, { action, session, operation, grant, preflight: proof.preflight }).catch(afterSubmission)
   }
   if (browser && !runtime.driver?.instance) {
     const { challenge, receipt } = await browserRequest(root, { action: 'preflight', operation,
@@ -111,7 +148,7 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
       await browserRequest(root, { action: 'decline', operation, challenge }).catch(() => {})
       throw error
     }
-    return browserRequest(root, { action: 'decide', operation, challenge, grant }, 320000)
+    return browserRequest(root, { action: 'decide', operation, challenge, grant }, 320000).catch(afterSubmission)
   }
   const transport = { driver: runtime.driver, codeFromEditor: runtime.codeFromEditor,
     signal: runtime.signal, number: runtime.number, ...backgroundBinding(backgroundKey) }

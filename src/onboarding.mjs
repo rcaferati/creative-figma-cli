@@ -9,6 +9,7 @@ const bundledRecipes = new Map([
   ['stack-sources', '../examples/derive/stack.mjs']
 ])
 const commandName = platform => platform === 'win32' ? 'creative-figma.cmd' : 'creative-figma'
+const preserveView = 'Leave the user’s view untouched. Never ask the user to switch pages, tabs, desktops or apps, put Figma in the background, close a menu or pause a review.'
 
 export function resolveRecipe(value) {
   check(typeof value === 'string' && value.trim(), 'recipe-required')
@@ -27,6 +28,7 @@ export function onboarding(platform = process.platform) {
     version: 1,
     principle: 'Maximize expressive freedom. Minimize uncertainty about the consequences of actions.',
     skill: cli + ' skill',
+    editing: 'Revise or promote a verified draft while it is open. Use the reviewed IDs. ' + preserveView,
     authorization: { default: defaultMode, status: cli + ' auth status', verification: 'automatic',
       autonomous: 'Apply verified proposals in this configured workspace without per-write prompts.',
       scoped: 'Apply only within the configured file, existing page or author session until expiry.',
@@ -36,14 +38,18 @@ export function onboarding(platform = process.platform) {
       scope: 'Use a separate absolute CREATIVE_FIGMA_HOME. Sign in personally and open the exact Design file. Omit --background-key in Chrome.' },
     ...(!windows && { desktop: {
       resident: cli + ' resident status',
+      hold: cli + ' resident hold --resident UUID',
+      release: cli + ' resident release --resident UUID',
       health: cli + ' health --title "My design" --background-key KEY',
       read: cli + ' read --title "My design" --file-key KEY',
       review: cli + ' review --operation ID --background-key KEY',
       verify: cli + ' revise --verify REVISION --background-key KEY',
       reconcile: cli + ' reconcile --operation ID --background-key KEY',
-      scope: 'Desktop automatically starts a resident for a live exploration. Use the same trusted --background-key for apply, approve, promote and verification. A keyed read uses --file-key. No explicit session is needed.',
-      handoff: 'A new recipe needs one fresh pairing. The CLI can replace its own idle resident once pending work is resolved. Use --index and --reference without a key for an offline proposal.',
-      recovery: 'Inspect interrupted operations first. Leave Figma and the user’s view untouched. Let the CLI handle brief readiness delays. Never repeat a write or force another pairing.' } }),
+      scope: 'Reuse a matching resident first. A live exploration starts one automatically. Use the same trusted --background-key for apply, approve, promote and verification. A keyed read uses --file-key. No explicit session is needed.',
+      rounds: 'Use --background-key KEY for each new recipe in the same file. Keep the exploration IDs to revisit earlier rounds. A compatible managed resident reuses the existing plugin without another pairing. Each write needs its own proposal, permit and verification.',
+      creativeSession: 'For multi-round work, hold your detached keyed resident while preparing a recipe. Check creativeHoldUntil. Renew explicitly for 10 minutes at a time within the original deadline. Release when done. A hold grants no write authority.',
+      handoff: 'A closed plugin or older build may require fresh pairing. A keyed launch or handoff can wait up to 30 seconds before dispatch if Figma is in front or a menu is busy. Use --index and --reference without a key for an offline proposal.',
+      recovery: 'The CLI retries confirmed unsent startup interruptions and uses read-only recovery after a lost write reply. Inspect interrupted operations first. On pairing-deferred, this pairing was never dispatched. Nothing is queued. On dispatch-interrupted, Pair delivery is uncertain. Check resident status and the journal. Report once without a question and continue offline. Never loop, switch tools, repeat a write or force another pairing.' } }),
     example: { recipe: 'last-light', path, sha256: recipe(path).sha256,
       custom: 'Use --recipe ./your-design.mjs and optional --options JSON. Review trusted source before authorizing.' },
     steps: [
@@ -86,23 +92,30 @@ export function hint(code) {
     case 'init-required': return 'creative-figma setup'
     case 'invalid-background-key': return 'Use the exact alphanumeric key from the intended Figma file URL.'
     case 'background-plugin-unconfirmed': return 'Pair was sent without a confirmed handshake. Check the journal and resident status. Do not relaunch automatically.'
-    case 'figma-foreground': return 'Figma is in use. Leave it in front. Reuse a matching resident or wait until Figma is in the background.'
+    case 'dispatch-interrupted': return 'Pair delivery is uncertain. Check creative-figma resident status and inspect the original operation. Use read-only reconciliation after issuance. Do not relaunch, replay, switch tools or ask the user to change their view.'
+    case 'pair-start-interrupted': return 'Pair was not sent. Keep the original operation ID. Check resident status and inspect any earlier work. Do not retry manually or switch tools.'
+    case 'pairing-deferred': return 'This pairing was never dispatched. Nothing is queued. ' + preserveView + ' Inspect any earlier operation. Report once without a question and continue offline. Never loop or replay a write.'
+    case 'figma-foreground': return 'Figma is in front. Reuse a matching resident first. ' + preserveView
     case 'context-changed': return 'Leave the current view alone. Inspect the original operation. For an issued change with missing evidence, use read-only reconcile on the same document when the view settles. Never repeat the write.'
-    case 'figma-hidden': return 'Figma is hidden. Leave it hidden. A new connection needs a visible background window.'
-    case 'window-minimized': return 'The Figma window is minimized. Leave it as it is. A new connection needs an unminimized background window.'
+    case 'wrong-draft': return 'Inspect the original operation and verify the document, draft ID and ownership. A draft may be active. Never ask the user to switch pages or replay the write.'
+    case 'stale-target':
+    case 'draft-changed': return 'Inspect the operation. Preserve concurrent edits. Reconcile any issued change read-only. Refresh the review before planning new work. Never replay a write.'
+    case 'figma-hidden': return 'Figma is hidden. Reuse a matching resident first. ' + preserveView
+    case 'window-minimized': return 'The Figma window is minimized. Reuse a matching resident first. ' + preserveView
     case 'menu-busy':
-    case 'editor-not-ready': return 'Leave menus, dialogs and the editor untouched. Check resident status before another launch. Resume only after the editor is idle.'
+    case 'editor-not-ready': return 'Check creative-figma resident status. Leave menus and dialogs untouched. Never force a launch. ' + preserveView
     case 'inactive-window-required':
     case 'inactive-target-required':
     case 'ambiguous-window':
     case 'target-ambiguous-or-unselected':
     case 'tab-unavailable':
     case 'editor-key-unavailable':
-    case 'pairing-notification-unavailable': return 'Leave the user’s view untouched. Check resident status or run health with the same title and --background-key. Stop if the editor cannot be identified.'
+    case 'pairing-notification-unavailable': return 'Check resident status first. Diagnose once with health using the same title and --background-key. Stop if the editor cannot be identified. ' + preserveView
     case 'resident-unavailable': return 'Check creative-figma status and inspect pending work. If the resident has ended, use the original file key for read-only recovery. Never replay a write.'
     case 'invalid-resident':
     case 'resident-mismatch': return 'Check creative-figma resident status. Confirm the original resident and exploration before attaching.'
-    case 'resident-handoff-required': return 'Check creative-figma resident status. Stop only your own idle bridge with creative-figma resident stop --resident UUID. Use --background-key KEY for automatic handoff between recipes in the same document.'
+    case 'resident-handoff-required': return 'Check creative-figma resident status and inspect pending operations. Use --background-key KEY for a compatible managed resident in the same document. Leave busy or unfamiliar connections alone.'
+    case 'resident-hold-unsupported': return 'Only a managed Desktop resident paired by file key supports a creative hold. Keep the active connection and its current deadline.'
     case 'resident-attached': return 'Check creative-figma resident status. Let active work finish. End only your own explicit session with creative-figma end-author --session UUID. If the receipt was lost, wait for idleExpiresAt.'
     case 'author-busy': return 'Let the current task finish. Inspect any pending operation before continuing. Never replay a write.'
     case 'invalid-session':
@@ -127,6 +140,10 @@ export function hint(code) {
     case 'operation-not-prepared':
     case 'operation-not-found':
     case 'invalid-operation': return 'creative-figma history'
+    case 'recipe-runtime-stalled':
+    case 'recipe-runtime-timeout':
+    case 'recipe-runtime-limit':
+    case 'recipe-runtime-failed': return 'Inspect the operation first. Reconcile issued work read-only. Review the recipe for unsupported calls, excessive work or missing results. Never switch executors automatically or replay a write.'
     case 'recipe-changed':
     case 'preflight-required':
     case 'invalid-write-preflight': return 'Check the operation status. Only a prepared proposal can start another live verification. Never replay an issued write.'

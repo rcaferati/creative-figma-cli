@@ -7,8 +7,10 @@ import { digest, privateDir } from './local.mjs'
 import { once, read, sourcePins, uuid } from './plan.mjs'
 import { verify } from './verify.mjs'
 import { verifyDrafts } from './verify-drafts.mjs'
+import { roundedSourceInk } from './verify-copy.mjs'
 import { compareLayout } from './layout-proof.mjs'
-import { pixelDiff } from './pixel-diff.mjs'
+import { sameDestination } from './destination.mjs'
+import { sameRaster } from './pixel-diff.mjs'
 
 function validCamera(view) {
   if (!view) return false
@@ -31,29 +33,31 @@ const hash = value => digest(JSON.stringify(value))
 function writerView({ dir, plan }, result, view) {
   const issued = read(join(dir, 'issued.json'))
   check(issued.operation === plan.operation && validView(view), 'invalid-view')
-  return { operation: plan.operation, planHash: hash(plan), before: issued.before, resultHash: hash(result), view }
+  return { operation: plan.operation, planHash: hash(plan), before: issued.before, resultHash: hash(result), view,
+    ...(issued.documentResident === true && !plan.binding && { documentResident: true }) }
 }
 
-// Only a completed writer can attest that the view stayed fixed through the
-// write. Bind the second measurement to the exact permit and acknowledgement.
+// Bind the writer's actual final sample to the permit and acknowledgement.
+// Only a Desktop document resident can accept drift during the operation.
 export function recordWriterView(ctx, result, view) {
   const record = writerView(ctx, result, view)
   const dir = privateDir(join(ctx.dir, 'before'))
   const files = read(join(dir, 'files.json'))
   const scope = readPrivate(join(dir, 'scope.json'))
   check(hash(files) === record.before && digest(scope) === files['scope.json'], 'before-evidence-changed')
-  check(equal(JSON.parse(scope).view, view), 'context-changed')
+  if (!record.documentResident) check(equal(JSON.parse(scope).view, view), 'context-changed')
   once(ctx.dir, 'writer-view.json', record)
 }
 
-function writerReceipt(ctx, view) {
+function writerReceipt(ctx, view, documentResident = false) {
   const { dir, plan } = ctx
   const ack = plan.action === 'revise' ? 'changed.json' : 'promoted.json'
   const file = join(dir, 'writer-view.json')
   check(lstatSync(file, { throwIfNoEntry: false }) && lstatSync(join(dir, ack), { throwIfNoEntry: false }),
     'context-changed')
   const record = read(file)
-  check(equal(record, writerView(ctx, read(join(dir, ack)), view)), 'context-changed')
+  check(equal(record, writerView(ctx, read(join(dir, ack)), documentResident ? record.view : view)) &&
+    (record.documentResident === true) === documentResident, 'context-changed')
   return record
 }
 
@@ -153,27 +157,37 @@ export function loadSample(ctx, name, manifestHash) {
     pngs: ctx.request.frameIds.map((_, i) => bytes('frame-' + (i + 1) + '.png')) }
 }
 
-// A different page has a different selection and camera. Keep both original
-// captures. For the first independent observation only the writer's own
-// matching final measurement can establish the view part of the comparison.
-function compareAtWrite(ctx, before, after, strict) {
-  const initial = before.scope.view, observed = after.scope.view
-  if (initial.page === observed.page) return strict(before, after)
-  const writer = writerReceipt(ctx, initial)
-  const measured = { ...after, scope: { ...after.scope, view: writer.view } }
-  return { ...strict(before, measured), viewUnchanged: false, pageChangedSinceWrite: true, writerViewHash: hash(writer) }
+// A person can navigate, select another layer or zoom between tasks. Keep
+// both actual captures. Only a matching final writer measurement can establish
+// that the view remained stable during the write itself.
+export function viewChanges(initial, observed) {
+  if (initial.page !== observed.page) return { pageChangedSinceWrite: true }
+  const { selection, ...camera } = initial
+  const { selection: next, ...current } = observed
+  return { ...(!equal(selection, next) && { selectionChangedSinceWrite: true }),
+    ...(!equal(camera, current) && { viewportChangedSinceWrite: true }) }
 }
 
-// Every later observation must reproduce all protected data and native
-// renders from an independent verification. Never chain camera exceptions.
-export function compareObservation(ctx, before, after, baseline, strict) {
-  const initial = before.scope.view, observed = after.scope.view
-  if (equal(initial, observed)) return strict(before, after)
-  check(validView(initial) && validView(observed) && (!initial.bounds || observed.bounds), 'invalid-view')
-  const switched = initial.page !== observed.page
-  check(switched || equal(initial.selection, observed.selection), 'context-changed')
-  if (!baseline) return compareAtWrite(ctx, before, after, strict)
-  function surroundings({ view, ...rest }) { return rest }
+// In document mode the user may navigate at any point. Preserve all actual
+// samples and report observable differences without ascribing them to the
+// user or plugin. An interrupted write cannot attest anything about the view.
+export function documentViews(ctx, initial, observed, acknowledged) {
+  check(!ctx.plan.binding && validView(initial) && validView(observed), 'invalid-view')
+  const delta = viewChanges(initial, observed)
+  if (!acknowledged) return { viewUnchanged: false, viewDuringWriteUnknown: true, ...delta }
+  const writer = writerReceipt(ctx, initial, true)
+  const moved = !equal(initial, writer.view)
+  return { viewUnchanged: !moved && equal(initial, observed), writerViewHash: hash(writer),
+    ...(moved && { viewChangedDuringWrite: true }), ...delta }
+}
+
+function viewAtWrite(ctx, initial, observed) {
+  if (equal(initial, observed)) return { viewUnchanged: true }
+  const writer = writerReceipt(ctx, initial)
+  return { viewUnchanged: false, ...viewChanges(initial, observed), writerViewHash: hash(writer) }
+}
+
+function originalObservation(ctx, baseline) {
   check(typeof baseline === 'string' && baseline.startsWith('after-') && uuid(baseline.slice(6)), 'invalid-review')
   const dir = privateDir(join(ctx.dir, baseline))
   const proof = read(join(dir, 'verified.json'))
@@ -181,70 +195,71 @@ export function compareObservation(ctx, before, after, baseline, strict) {
     proof.status === 'verified' && win32.basename(proof.directory) === baseline && !proof.viewportBaseline, 'invalid-review')
   const original = loadSample(ctx, baseline, proof.afterHash)
   check(validView(original.scope.view), 'invalid-view')
-  const changes = compareAtWrite(ctx, before, original, strict)
-  check(proof.viewUnchanged === changes.viewUnchanged && proof.writerViewHash === changes.writerViewHash &&
-    proof.pageChangedSinceWrite === changes.pageChangedSinceWrite, 'invalid-review')
-  check(equal(surroundings(original.scope), surroundings(after.scope)) && equal(original.data, after.data) &&
-    equal(original.pngs, after.pngs) && equal(original.reference, after.reference), 'protected-state-changed')
-  const { writerViewHash, pageChangedSinceWrite, ...verified } = changes
-  return { ...verified, viewUnchanged: false, viewportChangedSinceWrite: true, viewportBaseline: baseline,
-    ...(switched && { pageChangedSinceWrite: true }) }
+  return { proof, original }
 }
 
-function within(bounds, box) {
-  return bounds && [bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite) &&
-    bounds.width >= 0 && bounds.height >= 0 && bounds.x >= box.x - 2 && bounds.y >= box.y - 2 &&
-    bounds.x + bounds.width <= box.x + box.width + 2 && bounds.y + bounds.height <= box.y + box.height + 2
+function checkProtected(ctx, before, original, after) {
+  function surroundings({ view, destination, ...rest }) { return rest }
+  // The full destination (including every copied ID) lives in scope.
+  check(equal(surroundings(original.scope), surroundings(after.scope)) &&
+    sameDestination(original.scope.destination, after.scope.destination) &&
+    sameRaster(original.pngs, after.pngs) && sameRaster(original.reference, after.reference), 'protected-state-changed')
+  if (!equal(original.data, after.data)) {
+    // Only the promotion's selected source ink may round. Anchor both
+    // observations to the immutable pre-write tree to prevent gradual drift.
+    check(ctx.plan.action === 'promote', 'protected-state-changed')
+    roundedSourceInk(before.data, original.data, ctx.plan.picks)
+    roundedSourceInk(before.data, after.data, ctx.plan.picks)
+  }
 }
 
-// Only the requested property and the native measurements derived from text
-// may differ. Build the expected tree from the preflight copy, then compare
-// the entire result, including order, instance links, run styles and IDs.
+// Every later observation must reproduce all protected data and native
+// renders from an independent verification. Never chain camera exceptions.
+export function compareObservation(ctx, before, after, baseline, strict) {
+  const initial = before.scope.view, observed = after.scope.view
+  const resident = read(join(ctx.dir, 'issued.json')).documentResident === true
+  const sameView = equal(initial, observed)
+  if (!resident && !sameView) check(validView(initial) && validView(observed) &&
+    (!initial.bounds || observed.bounds), 'invalid-view')
+  const anchor = baseline && originalObservation(ctx, baseline)
+  let views
+  if (resident) {
+    const ack = ctx.plan.action === 'revise' ? 'changed.json' : 'promoted.json'
+    views = documentViews(ctx, initial, observed, !!lstatSync(join(ctx.dir, ack), { throwIfNoEntry: false }))
+    if (baseline) views.viewportBaseline = baseline
+  } else if (!anchor || sameView) {
+    views = viewAtWrite(ctx, initial, observed)
+  } else {
+    const { proof, original } = anchor
+    const changes = viewAtWrite(ctx, initial, original.scope.view)
+    check(proof.viewUnchanged === changes.viewUnchanged && proof.writerViewHash === changes.writerViewHash &&
+      proof.selectionChangedSinceWrite === changes.selectionChangedSinceWrite &&
+      proof.viewportChangedSinceWrite === changes.viewportChangedSinceWrite &&
+      proof.pageChangedSinceWrite === changes.pageChangedSinceWrite, 'invalid-review')
+    const delta = viewChanges(initial, observed)
+    // Preserve the historical viewport flag for rechecks from another page.
+    views = { viewUnchanged: false, viewportBaseline: baseline, ...delta,
+      ...(delta.pageChangedSinceWrite && { viewportChangedSinceWrite: true }) }
+  }
+  // Always compare the live contents. Comparing a historical sample instead
+  // would hide fresh evidence or make validation depend on the current camera.
+  const verified = strict(before, { ...after, scope: { ...after.scope, view: initial } })
+  if (anchor) checkProtected(ctx, before, anchor.original, after)
+  return { ...verified, ...views }
+}
+
+// Keep the original single-change receipt shape while sharing the full
+// structural, painted-region and control proof with coordinated edits.
 export function compare(edit, before, after) {
   if (Array.isArray(edit)) return compareLayout(edit, before, after)
-  check(equal(before.scope.view, after.scope.view), 'context-changed')
-  check(equal(before.scope, after.scope), 'scope-changed')
-  check(equal(before.reference, after.reference), 'reference-render-changed')
-  const expected = structuredClone(before.data)
-  const i = expected.frames.findIndex(f => f.id === edit.frame)
-  const frame = expected.frames[i]
-  const root = frame.layers[0]
-  const wanted = frame.layers.find(n => n.id === edit.node)
-  const seen = after.data.frames[i].layers.find(n => n.id === edit.node)
-  check(seen && seen[edit.property] === edit.value && wanted[edit.property] === edit.before, 'edit-mismatch')
-  const original = structuredClone(wanted)
-  wanted[edit.property] = edit.value
-  if (edit.property === 'characters') {
-    wanted.segments[0].characters = edit.value
-    wanted.segments[0].end = edit.value.length
-    check(seen.width > 0 && seen.width <= frame.width, 'invalid-text-width')
-    wanted.width = seen.width
-    if (wanted.absoluteBoundingBox) {
-      wanted.absoluteBoundingBox.width = seen.width
-      check(within(seen.absoluteRenderBounds, wanted.absoluteBoundingBox), 'unexpected-ink-bounds')
-      wanted.absoluteRenderBounds = seen.absoluteRenderBounds
-    }
-  }
-  check(equal(expected, after.data), 'unexpected-layer-change')
-  const x = original.absoluteBoundingBox.x - root.absoluteBoundingBox.x
-  const y = original.absoluteBoundingBox.y - root.absoluteBoundingBox.y
-  const width = Math.max(original.width, seen.width)
-  check(x >= 0 && y >= 0 && x + width <= frame.width && y + original.height <= frame.height,
-    'target-exceeds-frame')
-  const region = { x: x - 2, y: y - 2, width: width + 4, height: original.height + 4 }
-  const pixels = pixelDiff(before.pngs[i], after.pngs[i], region)
-  check(!pixels.outsidePixels, 'unexpected-pixel-change')
-  check(pixels.changedPixels > 0, 'no-visible-change')
-  const controls = []
-  for (const [k, png] of before.pngs.entries()) {
-    if (k === i) continue
-    check(png.equals(after.pngs[k]), 'control-render-changed')
-    controls.push(expected.frames[k].id)
-  }
+  const { comparisons, changes, movedDescendants, ...summary } = compareLayout([edit], before, after)
+  const { regions, pixels } = comparisons[0]
+  const x = Math.min(...regions.map(r => r.x)), y = Math.min(...regions.map(r => r.y))
+  const region = { x, y, width: Math.max(...regions.map(r => r.x + r.width)) - x,
+    height: Math.max(...regions.map(r => r.y + r.height)) - y }
+  const layer = sample => sample.data.frames.find(f => f.id === edit.frame).layers.find(n => n.id === edit.node)
+  const original = layer(before), seen = layer(after)
   return { node: edit.node, property: edit.property, before: edit.before, after: seen[edit.property],
     changedFields: Object.keys(seen).filter(key => !equal(original[key], seen[key])),
-    unchangedDraftLayers: expected.frames.reduce((sum, f) => sum + f.layers.length, 0) - 1,
-    additionalLayers: before.scope.additional.reduce((sum, a) => sum + a.layers.length, 0),
-    referenceLayers: referenceTrees(before.scope.reference).reduce((sum, ref) => sum + ref.layers.length, 0),
-    controls, referenceUnchanged: true, viewUnchanged: true, orderUnchanged: true, region, pixels }
+    ...summary, region, pixels }
 }

@@ -55,7 +55,7 @@ Installing the skill leaves [your authorization mode](#choose-how-the-agent-can-
 
 ## Propose your first two posters
 
-**On macOS**, follow the [Desktop setup guide](docs/local.md#one-time-setup) for permissions. In Figma Desktop, open a blank, single-page Design file named **My design**. Make sure no other tab has that name. Leave the file selected and visible behind your terminal. Run each command separately.
+**On macOS**, follow the [Desktop setup guide](docs/local.md#one-time-setup) for permissions. In Figma Desktop, open a blank, single-page Design file named **My design**. Make sure no other tab has that name. One-time setup checks for the selected file in a visible, inactive window. Run each command separately.
 
 ```sh
 creative-figma setup --title "My design"
@@ -76,7 +76,11 @@ creative-figma apply --operation "$ID" --recipe last-light
 creative-figma inspect --operation "$ID"
 ```
 
-A fresh read-only task checks the new page and saves layer data and PNGs. `inspect` shows the outcome offline. The same resident handles follow-up work across CLI restarts. After pairing, you can work in Figma and change pages between tasks. The CLI checks pages by ID and leaves your view alone. Keep the target file open. A new recipe needs a new pairing. [Desktop pairing details](docs/local.md#background-pairing) · [Chrome setup](docs/browser.md)
+A fresh read-only task checks the new page and saves layer data and PNGs. `inspect` shows the outcome offline. The same resident handles follow-up work across CLI restarts. With the file open and paired, you can work in Figma and change pages between tasks. The CLI checks pages by ID and leaves your view alone.
+
+**Keep one pairing for multiple recipes.** On Desktop, use the same file key for each `explore` and `apply`. You can draw a second direction, then review the first by operation ID while the plugin stays paired. [Hold the connection](docs/local.md#preparing-the-next-recipe) while preparing a longer recipe.
+
+When a new connection is needed, a keyed Desktop launch can wait up to 30 seconds if Figma is in front or a menu is busy. You can keep working. If the CLI reports `pairing-deferred`, that pairing never started and nothing is queued. [Desktop pairing details](docs/local.md#when-a-new-connection-is-needed) · [Chrome setup](docs/browser.md)
 
 ## Choose how the agent can write
 

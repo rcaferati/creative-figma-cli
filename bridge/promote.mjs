@@ -7,8 +7,7 @@ export async function inspectPromotion(figma, job, check, capture, observe, insp
     const matches = figma.root.children.filter(p => spec.create ? p.name === spec.name : p.id === spec.id)
     if (spec.create && !matches.length) return null
     if (matches.length !== 1 || matches[0].name !== spec.name || matches[0].removed ||
-        matches[0].id === job.basePageId || matches[0].id === job.request.pageId ||
-        (job.picks && matches[0].id === figma.currentPage.id)) {
+        matches[0].id === job.basePageId || matches[0].id === job.request.pageId) {
       throw Error('invalid-destination')
     }
     return matches[0]
@@ -22,7 +21,7 @@ export async function inspectPromotion(figma, job, check, capture, observe, insp
   if (page.id !== figma.currentPage.id) await page.loadAsync()
   function metadata() {
     const current = destination()
-    if (!current || current.id !== page.id || current.children.length > 8) throw Error('invalid-destination')
+    if (!current || current.id !== page.id || current.children.length > 24) throw Error('invalid-destination')
     const tags = current.children.map(n => {
       if (n.type !== 'FRAME' || n.removed || n.parent.id !== current.id) throw Error('invalid-destination')
       return { id: n.id, operation: (check?.tags ? check.tags.read(n, 'creative-figma-promotion') : n.getPluginData('creative-figma-promotion')) || '',
@@ -33,8 +32,20 @@ export async function inspectPromotion(figma, job, check, capture, observe, insp
   const result = metadata()
   const baseline = JSON.stringify(result)
   const frameIds = result.tags.map(t => t.id)
-  result.draft = frameIds.length
-    ? await inspectDrafts(figma, { pageId: page.id, frameIds, basePageId: job.basePageId }, guard) : null
+  // Observe one entry at a time. Retain all guards through the last export,
+  // including instance links and the page order, before accepting any entry.
+  result.draft = frameIds.length ? { pageId: page.id, pageName: page.name, order: frameIds, frames: [] } : null
+  let count = 0, remaining = 64 * 1024 * 1024
+  for (const id of frameIds) {
+    const draft = await inspectDrafts(figma, { pageId: page.id, frameIds: [id], basePageId: job.basePageId }, guard)
+    const frame = draft.frames[0]
+    if (draft.pageId !== page.id || draft.pageName !== result.name || draft.frames.length !== 1 ||
+        frame?.id !== id || draft.order.length !== 1 || draft.order[0] !== id) throw Error('destination-changed')
+    count += frame.layers.length
+    remaining -= JSON.stringify(frame).length
+    if (count > 40000 || remaining < 0) throw Error('payload-too-large')
+    result.draft.frames.push(frame)
+  }
   guard(() => { if (JSON.stringify(metadata()) !== baseline) throw Error('destination-changed') })
   return { source, destination: result }
 }
@@ -59,7 +70,7 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
   const owner = figma.root.children.find(n => n.id === job.request.pageId)
   function sources() {
     check()
-    if (!owner || owner.removed || owner.name !== job.page || owner.id === job.basePageId || owner.id === figma.currentPage.id ||
+    if (!owner || owner.removed || owner.name !== job.page || owner.id === job.basePageId ||
         (check?.tags ? check.tags.read(owner, 'creative-figma-operation') : owner.getPluginData('creative-figma-operation')) !== job.parentOperation) throw Error('wrong-draft')
     return job.picks.map(pick => {
       const frame = owner.children.find(n => n.id === pick.source)
@@ -68,10 +79,21 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
       return frame
     })
   }
-  const before = await inspectPromotion(figma, job, check, capture, observe, inspectDrafts, () => {})
+  // The earlier, read-only preflight has already checked the proposal.
+  // Export again for the writer, before asking the host to start the clock.
+  // Retain guards for every page, reference, draft and destination across
+  // the host round trip. No export or page load precedes the first mutation
+  // once this permit arrives.
+  const guards = []
+  let sourceGuard
+  const before = await inspectPromotion(figma, job, check, capture, observe, inspectDrafts, (fn, kind) => {
+    if (kind === 'source') sourceGuard = fn
+    guards.push(fn)
+  })
   if (spec.create && before.destination) throw Error('destination-exists')
   sources()
-  const state = await snapshot()
+  const state = await snapshot(fn => guards.push(fn))
+  for (const verify of guards) verify()
   step('authorize')
   const baseline = { reference: state.reference, index: state.index, rounds: state.rounds, before }
   if (job.validationOnly === true) return baseline
@@ -79,20 +101,26 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
   step('recheck-baseline')
   function active() {
     check()
-    if (permit.operation !== job.operation || !(Date.now() < permit.deadline)) throw Error('stale-baseline')
+    if (permit.operation !== job.operation || !Number.isFinite(permit.deadline)) throw Error('stale-baseline')
+    if (Date.now() >= permit.deadline) throw Error('permit-expired')
   }
-  active()
-  const guards = []
-  let sourceGuard
-  const current = await inspectPromotion(figma, job, check, capture, observe, inspectDrafts, (fn, kind) => {
-    if (kind === 'source') sourceGuard = fn
-    guards.push(fn)
-  })
-  if (JSON.stringify(before) !== JSON.stringify(current) ||
-      JSON.stringify(state) !== JSON.stringify(await snapshot())) throw Error('stale-baseline')
-  for (const verify of guards) verify()
-  const originals = sources()
-  active()
+  let originals
+  try {
+    active()
+    // Instance bindings are the only pinned layer data read asynchronously.
+    // Check them before the final uninterrupted structural pass.
+    for (const verify of guards) if (verify.components) await verify.components()
+    for (const verify of guards) verify()
+    originals = sources()
+    active()
+  } catch (error) {
+    // The only path allowed to return the unused permit. Never enclose
+    // createPage, clone, placement or a later check in this handler.
+    if (permit.operation === job.operation && permit.refusal) {
+      try { await post('refuse', { operation: job.operation, refusal: permit.refusal }) } catch {}
+    }
+    throw error
+  }
   let page
   if (spec.create) {
     step('create-page')
@@ -116,24 +144,36 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
     if (JSON.stringify(owner.children.map(n => n.id)) !== JSON.stringify(before.source.roots)) {
       throw Error('draft-changed')
     }
+    if (sourceGuard.components) await sourceGuard.components()
     sourceGuard()
     sources()
-    if (page.removed || page.name !== spec.name || page.id === figma.currentPage.id || page.children.length ||
+    if (page.removed || page.name !== spec.name || (!check.documentResident && page.id === figma.currentPage.id) || page.children.length ||
         (check?.tags ? check.tags.read(page, 'creative-figma-promotion') : page.getPluginData('creative-figma-promotion')) !== job.operation ||
         figma.root.children.filter(n => n.name === spec.name).length !== 1) throw Error('destination-changed')
   } else {
     page = figma.root.children.find(p => p.id === spec.id)
   }
-  active()
+  if (spec.create) active()
   const copies = []
-  // Figma may attach a clone to the original parent. Reparent immediately,
-  // with no asynchronous work or user code in between.
+  // The operator may be viewing either page. A native clone can start on
+  // the source or active page. Never move an existing frame as the copy.
+  const known = new Set()
+  for (const parent of [owner, page, figma.currentPage]) {
+    for (const child of parent.children) known.add(child.id)
+  }
   for (let i = 0; i < originals.length; i++) {
     const original = originals[i]
     const pick = job.picks[i]
     step('clone-frame')
     const copy = original.clone()
+    if (!copy || copy.removed || copy.type !== 'FRAME' || !copy.id || known.has(copy.id) ||
+        (copy.parent && copy.parent.id !== owner.id && copy.parent.id !== figma.currentPage.id)) {
+      throw Error('placement-uncertain')
+    }
+    // No yield between cloning and final placement. A partial result needs
+    // independent observation, never a second clone or a selection reset.
     page.appendChild(copy)
+    known.add(copy.id)
     step('place-copy')
     if (check.tags) check.tags.save(copy, 'creative-figma-promotion', job.operation)
     else copy.setPluginData('creative-figma-promotion', job.operation)
@@ -144,7 +184,9 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
     copy.y = pick.y
     if (copy.id === original.id || copy.parent.id !== page.id || original.parent.id !== owner.id ||
         copy.x !== pick.x || copy.y !== pick.y) throw Error('placement-failed')
+    check()
     copies.push({ source: original.id, copy: copy.id })
   }
+  sourceGuard()
   return { destination: { id: page.id, name: page.name }, copies }
 }

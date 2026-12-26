@@ -24,11 +24,13 @@ function validSetupTitle(title) {
 // stays open for the full read session, even when the plugin is already up.
 async function start({ title, fileKey, backgroundKey, manifest, onReady, signal }, command, runtime) {
   if (runtime.platform !== 'darwin') throw failure('macos-required')
-  const probe = command === 'Health'
+  const restart = command === 'RestartHealth'
+  const probe = command === 'Health' || restart
   const importing = command === 'Import'
   const lookup = command === 'SetupTitle'
   const oneShot = probe || importing || lookup
   const background = backgroundKey !== undefined
+  if (restart && !background) throw failure('invalid-target')
   if (background && ((!probe && command !== 'Pair') || fileKey !== undefined || !validSetupTitle(title) ||
       typeof backgroundKey !== 'string' || !/^[A-Za-z0-9]{1,128}$/.test(backgroundKey))) {
     throw failure('invalid-target')
@@ -58,7 +60,7 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
   let phase = oneShot ? 'checking' : 'waiting'
   let result, error, completion, pending, checkTimer
   let checks = 0, pinRequested = false
-  const timeout = importing ? runtime.importTimeout ?? 110_000 : oneShot ? 20_000 : background ? 150_000 : 110_000
+  const timeout = importing ? runtime.importTimeout ?? 110_000 : restart ? 45_000 : oneShot ? 20_000 : background ? 150_000 : 110_000
   const timer = setTimeout(() => stop('desktop-timeout'), timeout)
   function settleCheck(err, value) {
     if (!pending) return
@@ -124,6 +126,10 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
       try {
         result = JSON.parse(line.slice(7))
         if (typeof result.ready !== 'boolean') throw Error()
+        if (restart && result.ready && (result.inactive !== true || result.selected !== true ||
+          result.registered !== true || result.menuAvailable !== true || result.menuBusy !== false ||
+          result.documentKey !== 'matching' || result.offSpace !== false || result.reportingRequired !== false ||
+          result.backgroundPairing !== true || result.launchVerified !== false || result.reason !== undefined)) throw Error()
       } catch {
         return stop('invalid-health')
       }
@@ -138,12 +144,13 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
       }
       Promise.resolve().then(async () => {
         if (error) return
-        await onReady({ documentKey })
+        const checkStage = await onReady({ documentKey })
         // Let Desktop process the staged development file before dispatch.
         // A file-change notification after launch can unload the new reader.
         if (runtime.stageSettleMs) await delay(runtime.stageSettleMs)
         if (error) return
         if (helper.executable() !== executable) return stop('helper-changed')
+        if (background && typeof checkStage === 'function') checkStage()
         phase = 'armed'
         child.stdin.write('ARMED\n')
       }).catch(() => stop('arming-failed'))
@@ -214,6 +221,16 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
 export async function health(options = {}, runtime = system) {
   try {
     return await start(options, 'Health', runtime)
+  } catch (error) {
+    return { ready: false, reason: error.code ?? 'probe-failed' }
+  }
+}
+
+// A managed resident may opt into a bounded reporting check before giving
+// up its plugin. Like health, this command has no arming or dispatch path.
+export async function restartHealth(options = {}, runtime = system) {
+  try {
+    return await start(options, 'RestartHealth', runtime)
   } catch (error) {
     return { ready: false, reason: error.code ?? 'probe-failed' }
   }

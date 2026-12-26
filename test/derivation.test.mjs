@@ -58,6 +58,11 @@ async function prepareRounds(t, options) {
   const second = await apply(root, operation, recipe, () => ({ operation, approve: proposal.digest }), runtime)
   const a = (await figma.getNodeByIdAsync(first.frames[0].id)).children[0]
   const b = await figma.getNodeByIdAsync(second.frames[1].id)
+  if (options?.ink) {
+    const box = { x: 0, y: 0, width: 12, height: 8 }
+    b.children[0].absoluteBoundingBox = box
+    b.children[0].absoluteRenderBounds = box
+  }
   const calls = []
   enableCloning(figma, a, calls)
   enableCloning(figma, b, calls)
@@ -196,22 +201,80 @@ test('drift inside the second source blocks a derived round before any clone or 
 test('an altered nested copy fails independent inspection and recovery never issues a new grant', async t => {
   const d = await prepareRounds(t)
   const { root, plan, runtime, figma, b } = d
+  let expected
   const interrupted = { ...runtime, codeFromEditor: async role => {
     if (role === 'observer') {
       const [, panel] = figma.root.children.at(-1).children[0].children
+      expected = { source: b.children[0].id, copy: panel.children[0].id, index: 1, property: 'characters' }
       panel.children[0].characters = 'Incorrect duplicate'
     }
     return d.driver.code
   } }
-  await assert.rejects(d.execute(undefined, interrupted),
-    e => e.message === 'created-unverified' && e.cause?.message === 'copy-layer-mismatch')
-  assert.equal(inspect(root, plan.operation).status, 'created-unverified')
+  await assert.rejects(d.execute(undefined, interrupted), e => {
+    assert.equal(e.message, 'created-unverified')
+    assert.equal(e.cause?.message, 'copy-layer-mismatch')
+    assert.deepEqual(e.cause.copyMismatch, expected)
+    assert.deepEqual(e.operationFailure.copyMismatch, expected)
+    return true
+  })
+  const row = inspect(root, plan.operation)
+  assert.equal(row.status, 'created-unverified')
+  assert.deepEqual(row.interruption.copyMismatch, expected)
+  assert.doesNotMatch(JSON.stringify(row), /Incorrect duplicate|Second Two/)
   assert.equal(b.children[0].characters, 'Second Two')
   const result = await reconcileOperation(root, plan.operation, runtime)
   assert.equal(result.status, 'created-unverified')
+  assert.deepEqual(result.copyMismatch, expected)
+  assert.deepEqual(inspect(root, plan.operation).latestAttempt.copyMismatch, expected)
   assert.equal(authorizationRequests(d), 3)
   assert.deepEqual(d.calls, [d.a.id, b.id])
 })
+
+for (const mismatch of ['copy-layer-mismatch', 'copy-bounds-mismatch']) {
+  test('a later verified round witnesses draft roots after ' + mismatch, async t => {
+    const d = await prepareRounds(t)
+    const { root, plan, runtime, figma, input } = d
+    let label
+    const interrupted = { ...runtime, codeFromEditor: async role => {
+      if (role === 'observer') {
+        label = figma.root.children.at(-1).children[0].children[1].children[0]
+        label.characters = 'Changed after creation'
+      }
+      return d.driver.code
+    } }
+    await assert.rejects(d.execute(undefined, interrupted), error => error.cause?.message === 'copy-layer-mismatch')
+    // Exercise the historical observer category independently of today's
+    // failed layer comparison. Both must still require the native proof.
+    const path = join(root, 'operations', plan.operation, 'interruption.json')
+    const incident = JSON.parse(readFileSync(path))
+    delete incident.copyMismatch
+    writeFileSync(path, JSON.stringify({ ...incident, reason: mismatch }))
+    const draft = figma.currentPage = figma.root.children.at(-1)
+    writeFileSync(input.recipe, 'export async function compose(api) { return [api.createFrame()] }')
+    const next = await prepareExplore(root, { title: input.title, page: 'Draft 04',
+      recipe: input.recipe, 'from-node': draft.children[0].id }, runtime)
+    const operation = next.plan.operation
+    await apply(root, operation, input.recipe, () => ({ operation, approve: next.digest }), runtime)
+    const count = authorizationRequests(d)
+    const recover = () => reconcileOperation(root, plan.operation, runtime)
+    assert.equal((await recover()).reason, 'copy-layer-mismatch')
+    label.characters = 'Second Two'
+    const tag = 'creative-figma-completed'
+    const marker = draft.getPluginData(tag)
+    draft.setPluginData(tag, JSON.stringify({ ...JSON.parse(marker), derivations: [] }))
+    assert.equal((await recover()).reason, 'index-changed')
+    draft.setPluginData(tag, marker)
+    const frame = draft.children[0], original = frame.name
+    frame.name += '!'
+    assert.equal((await recover()).reason, 'index-changed')
+    frame.name = original
+    const before = JSON.stringify(figma)
+    assert.equal((await recover()).status, 'verified')
+    assert.equal(JSON.stringify(figma), before)
+    assert.equal(authorizationRequests(d), count)
+    assert.deepEqual(d.calls, [d.a.id, d.b.id])
+  })
+}
 
 test('an interrupted confirmation recovers the native mappings without running the recipe again', async t => {
   let interrupt = false
@@ -234,6 +297,60 @@ test('an interrupted confirmation recovers the native mappings without running t
   const checked = await review(d.root, d.plan.operation, d.runtime)
   assert.deepEqual(read(checked, 'derivation.json'), proof)
   assert.equal(JSON.stringify(d.figma.root), before)
+  assert.equal(authorizationRequests(d), 3)
+  assert.deepEqual(d.calls, [d.a.id, d.b.id])
+})
+
+test('repeated paint-only conflict isolates the page without granting a successful review', async t => {
+  const d = await prepareRounds(t, { ink: true })
+  const { root, runtime, plan, figma } = d
+  let observations = 0
+  const host = { ...runtime, codeFromEditor: async role => {
+    if (role === 'observer') {
+      observations++
+      const panel = figma.root.children.at(-1).children[0].children[1]
+      const child = panel.children[0]
+      child.absoluteBoundingBox = { x: 20, y: 0, width: 12, height: 8 }
+      child.absoluteRenderBounds = { ...child.absoluteBoundingBox, x: 20.01 }
+    }
+    return d.driver.code
+  } }
+  await assert.rejects(d.execute(undefined, host), e => e.cause.message === 'copy-bounds-mismatch')
+  const row = inspect(root, plan.operation)
+  assert.equal(row.status, 'created-unverified')
+  assert.equal(observations, 2)
+  assert.equal(row.verification, undefined)
+  assert.equal(row.outcomes.restriction, 'affected-designs')
+  assert.equal(row.outcomes.rendering, 'review-required')
+  assert.equal(row.disputedBounds, 1)
+  const permits = authorizationRequests(d)
+  const prior = await review(root, d.first.operation, runtime)
+  assert.equal(prior.status, 'verified')
+  assert.equal(authorizationRequests(d), permits)
+  const bad = row.interruption.inkReview[0].file
+  writeFileSync(join(root, 'operations', plan.operation, bad), '{}')
+  assert.equal(inspect(root, plan.operation).status, 'damaged')
+})
+
+test('different observations keep the document locked until read-only proof succeeds', async t => {
+  const d = await prepareRounds(t, { ink: true })
+  let observations = 0, child
+  const host = { ...d.runtime, codeFromEditor: async role => {
+    if (role === 'observer') {
+      child = d.figma.root.children.at(-1).children[0].children[1].children[0]
+      child.absoluteBoundingBox = { x: 20, y: 0, width: 12, height: 8 }
+      child.absoluteRenderBounds = { ...child.absoluteBoundingBox, x: 20 + ++observations * 0.01 }
+    }
+    return d.driver.code
+  } }
+  await assert.rejects(d.execute(undefined, host), e => e.cause.message === 'copy-bounds-mismatch')
+  assert.equal(observations, 2)
+  const row = inspect(d.root, d.plan.operation)
+  assert.equal(row.outcomes.restriction, 'document')
+  assert.equal(row.verification, undefined)
+  child.absoluteRenderBounds = { ...child.absoluteBoundingBox }
+  const checked = await reconcileOperation(d.root, d.plan.operation, d.runtime)
+  assert.equal(checked.status, 'verified')
   assert.equal(authorizationRequests(d), 3)
   assert.deepEqual(d.calls, [d.a.id, d.b.id])
 })

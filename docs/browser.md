@@ -76,7 +76,23 @@ For the isolated proof, check that the only page is empty. Prepare the proposal 
 
 Recheck the result with `creative-figma review --operation "$ID"` from a fresh CLI. Inspect both ordered, editable posters, layer trees, fonts, component links, native PNGs and the preserved base page. After the operator reloads the dedicated editor between operations, rebind by the same key and repeat the read-only review. Check the same page and ordered frame IDs. A lookalike must fail verification. Each new drawing needs its own proposal and permit.
 
-The same [source](sources.md), [derivation](derive.md), [revision](revise.md) and [promotion](promote.md) commands use the bound owner. Each write requires a fresh live check, one-use permit and automatic read-only verification. The owner can host an author or resident for a verified exploration without a foreground helper. Use `browserVerified: true` and `writeAuthority: false` for browser author readiness. A reconnect invalidates preflight. Never run a recipe through a reusable session. Trust the local account, installed package and approved code. A process controlling that account can alter files or supply input.
+The same [source](sources.md), [derivation](derive.md), [revision](revise.md) and [promotion](promote.md) commands use the bound owner. Each write requires a fresh live check, one-use permit and automatic read-only verification. The owner can host an author or resident for a verified exploration without a foreground helper. Use `browserVerified: true` and `writeAuthority: false` for browser author readiness. A reconnect invalidates preflight. Reusable readers cannot run recipes. Trust the local account, installed package and approved code. A process controlling that account can alter files or supply input.
+
+### Several recipes in the same editor
+
+With a verified exploration in the bound file, opt into a document resident for the next round. Keep the same private home and Chrome owner. Set `SOURCE` to a verified layer ID. Use a new page name for each design.
+
+```sh
+creative-figma resident start --from "$ID" --document
+# Save the returned resident UUID as RESIDENT. Check documentResident and browserVerified.
+creative-figma explore --title "$TITLE" --page "Second direction" --sources "$SOURCE" --recipe ./second.mjs
+# Set SECOND to plan.operation. In Manual mode the operator uses approve.
+creative-figma apply --operation "$SECOND" --recipe ./second.mjs
+creative-figma review --operation "$ID"
+creative-figma resident stop --resident "$RESIDENT"
+```
+
+Each recipe runs in a fresh local JavaScript environment. The editor receives scoped drawing commands and returns native values such as measured text widths. CLI processes can revisit earlier drafts by operation ID. A document resident has no standing write permission. Stop your detached resident before closing its browser owner. Desktop idle holds do not apply in Chrome.
 
 ## Font readiness
 
@@ -104,7 +120,7 @@ Start with `creative-figma status` and `creative-figma inspect --operation "$ID"
 | --- | --- |
 | Chrome missing | Check the installation or set `CREATIVE_FIGMA_CHROME` to its trusted absolute executable path. Run setup explicitly. |
 | Sign-in or target missing, duplicate tabs, changed context | Have the operator restore one signed-in Design tab and rerun setup with the original key. Check health before another observation. |
-| Active editor, missing API or checkpoint capability | Pause. Leave the editor in the background and check health. Inspect the journal for a partial effect. |
+| Active editor, missing API or checkpoint capability | Pause CLI work. Leave the user's view alone. Inspect the journal for a partial effect. Resume only when health confirms a matching background editor and the required capabilities. |
 | `browser-font-unavailable` | Check [font readiness](#font-readiness). Inspect any issued operation and reconcile it read-only. |
 | Owner stopped or outdated | Inspect outstanding operations. End old sessions, stop any outdated owner and rerun setup from the intended installation. Reconcile before further writes. |
 | Busy or shutdown unconfirmed | Check active work and resident status. Preserve the profile. If necessary, the operator can close the dedicated window after saving. |

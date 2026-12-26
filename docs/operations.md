@@ -18,6 +18,7 @@ On Desktop the launcher checks the desktop context and Creative Figma Bridge che
 | `setup --browser` | Dedicated home, optional file key and title | None. Launch Chrome for sign-in or bind an editor. Only explicit `--open` may open a missing file by key. | Connection, binding and capability check |
 | `browser status`, `browser stop` | Dedicated home | None. Check the active owner or close its idle profile. | Live status or shutdown confirmation |
 | `health` | Project binding | None. Check prerequisites without dispatching the plugin. | Readiness, missing requirements and uncertainty |
+| `resident hold`, `resident release` | UUID of a detached managed Desktop resident paired by key | None. Extend or release the idle window while preparing another recipe. | Connection status and `creativeHoldUntil` when held. No write authority |
 | `session-status` | Persistent session UUID | None. Query the owning worker. | Connection state, reconnect count, deadlines and remaining reads where applicable |
 | `reconnect` | Same persistent session UUID | None. Replace or await the idle transport, preserving the original pairing and deadlines. | A fresh authenticated idle connection or a refusal |
 | `read` | Explicit reference and scope | None. No script execution. | Observed identity, requested text, layers or image and scope of evidence |
@@ -71,6 +72,8 @@ Use [local inspection and read-only reconciliation](recovery.md) for all three w
 
 The creative path accepts trusted local recipes and an optional drawing library. The standard revision and promotion paths accept structured data only. Keep the receiver local and short-lived. Never execute source supplied by a read response or a remote peer.
 
-A recipe running with access to the host API can exceed the intended scope. Static checks and friendly drawing helpers cannot contain hostile code. Test recipes in a disposable file. Review every standard path to an approved destination, including helpers. Document any capability that can bypass checks before making a claim about enforced isolation.
+In a document resident on keyed Desktop or [dedicated Chrome](browser.md#several-recipes-in-the-same-editor), the private host checks each trusted recipe against its proposal hash and runs the draw in a fresh QuickJS WebAssembly environment. The paired editor receives typed operations and returns native Figma measurements. No recipe JavaScript is sent to that editor. Each draw has its own handles. Unsupported operations stop without a fallback or replay. Use the [recipe API](explore.md#write-a-recipe) and inspect any interrupted operation before continuing.
+
+Treat recipes as trusted code on every backend. Direct access to the editor API can exceed the intended scope. Static checks and drawing helpers cannot contain hostile code. Test recipes in disposable documents and review the helpers they use.
 
 The CLI trusts the local account, installation, approval host and authorized code. Chrome runs in a dedicated signed-in profile. Protect it like a credential. Keep policy changes and manual decisions outside the proposing agent's control. Another process controlling the same account can supply input or modify files. Receipts cannot guarantee tamper resistance, invisible intermediate states, rollback or server synchronization.

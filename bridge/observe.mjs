@@ -1,6 +1,6 @@
 // Serialized into the development plugin. Keep this function self-contained.
 // The reader accepts data requests only. It has no script or mutation path.
-export async function observe(figma, request, fonts, onGuard) {
+export async function observe(figma, request, fonts, onGuard, documentResident) {
   const limit = 10000
   function check(condition, message) {
     if (!condition) throw new Error(message)
@@ -23,9 +23,11 @@ export async function observe(figma, request, fonts, onGuard) {
     check(keys.includes('target') && id(target), 'Invalid read scope')
   }
 
-  // Observe the operator's view at await boundaries. Never restore a changed view.
+  // Document-bound reads pin data by ID and keep checking file identity.
+  // Other readers also pin the operator's view. Never restore a changed view.
   const key = () => { try { return figma.fileKey || '' } catch { return '' } }
   function context() {
+    if (documentResident === true) return JSON.stringify([key(), figma.root.id, figma.root.name])
     const page = figma.currentPage
     const view = figma.viewport
     return JSON.stringify([key(), figma.root.id, figma.root.name, page.id,
@@ -234,6 +236,7 @@ export async function observe(figma, request, fonts, onGuard) {
       if (instances.size) {
         await components(true)
         unchanged()
+        if (onGuard) unchanged.components = () => components(true)
         for (const source of sources) {
           for (const layer of source.layers) {
             if (layer.type === 'INSTANCE') layer.mainComponentId = links.get(layer.id)

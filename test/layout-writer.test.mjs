@@ -10,7 +10,7 @@ function fixture() {
     basePageId: '0:1', pageId: '0:2', parentOperation: 'original', frameIds: ['1:1'], referenceId: null }
   const { pageId, frameIds, title, page, referenceId, parentOperation } = config
   const calls = [], fonts = [], writes = [], nodes = new Map()
-  const active = { id: config.basePageId, type: 'PAGE', name: 'Original', selection: [], children: [] }
+  const active = { id: config.basePageId, type: 'PAGE', name: 'Original', selection: [], children: [], async loadAsync() {} }
   const draft = { id: pageId, name: page, type: 'PAGE', children: [], loadAsync: async () => {},
     getPluginData: key => key === 'creative-figma-operation' ? parentOperation : '' }
   const figma = {
@@ -62,7 +62,7 @@ function fixture() {
       result: calls.find(c => c.route === '/task/complete')?.body.result,
       blocked: calls.find(c => c.route.endsWith('/blocked'))?.body }
   }
-  return { job, edit, run, figma, group, empty, rect, label, fonts, writes, permit, root, draft, layer }
+  return { config, job, edit, run, figma, group, empty, rect, label, fonts, writes, permit, root, draft, layer }
 }
 
 // Anonymous geometry only. Reuse the resident fixture's first root and add
@@ -85,6 +85,30 @@ function multiFrame() {
   }
   return { ...d, place }
 }
+
+test('a resident can reorder sections on two frames of the viewed draft without navigating', async () => {
+  const d = multiFrame()
+  d.config.resident = true
+  const nodes = []
+  for (const [x, width, first, second] of [[0, 1440, 640, 420], [1600, 390, 780, 900]]) {
+    const root = d.place(d.draft, x, 0, width, 2000)
+    const a = d.place(root, 0, 100, width, first)
+    const b = d.place(root, 0, 100 + first, width, second)
+    nodes.push(a, b)
+    d.job.edit.push(d.edit(b, 'y', 100), d.edit(a, 'y', 100 + second))
+  }
+  d.figma.currentPage = d.draft
+  d.draft.selection = [nodes[1]]
+  d.figma.viewport = { center: { x: 730, y: 895 }, zoom: 0.75 }
+  const viewport = structuredClone(d.figma.viewport)
+  const { permits, result } = await d.run()
+  assert.equal(permits, 1)
+  assert.deepEqual(result.edits, d.job.edit.map(({ node, property, value }) => ({ node, property, value })))
+  assert.deepEqual(nodes.map(n => n.y), [520, 100, 1000, 100])
+  assert.equal(d.figma.currentPage, d.draft)
+  assert.deepEqual(d.draft.selection, [nodes[1]])
+  assert.deepEqual(d.figma.viewport, viewport)
+})
 
 test('five nested text offsets across three frames include a three-pixel correction and half pixels', async () => {
   const d = multiFrame()

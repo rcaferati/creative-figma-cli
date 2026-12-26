@@ -54,8 +54,11 @@ export function launchChrome(profile) {
   }
   let proof
   figma.createPage = () => {
-    const dir = join(home, figma.root.children.length === 1 ? 'operations' : 'promotions')
-    const issued = readdirSync(dir).filter(id => existsSync(join(dir, id, 'issued.json')))
+    const open = ['operations','promotions'].map(name=>join(home,name)).filter(existsSync)
+      .flatMap(dir=>readdirSync(dir).filter(id=>existsSync(join(dir,id,'issued.json')) &&
+        !existsSync(join(dir,id,'browser-proof.json'))).map(id=>({dir,id})))
+    const dir = open[0]?.dir
+    const issued = open.map(entry=>entry.id)
     record(issued.length === 1 ? 'create' : 'missing-permit')
     if (issued.length !== 1) throw Error('missing-permit')
     proof = join(dir, issued[0], 'browser-proof.json')

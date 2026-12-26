@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync,
   readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { extraReader, temporaryHome } from './support/home.mjs'
-import { history, inspect, status } from '../src/journal.mjs'
+import { checkBrowserWrites, history, inspect, pendingProposal, status, unresolvedWrites } from '../src/journal.mjs'
 import { digest } from '../src/local.mjs'
 import { once } from '../src/plan.mjs'
 import { reconcileOperation } from '../src/recovery.mjs'
@@ -20,13 +20,13 @@ function temporary(t) {
 }
 
 const at = second => new Date(1700000000000 + second * 1000).toISOString()
-function proposal(root, action = 'explore') {
+function proposal(root, action = 'explore', binding) {
   const group = { explore: 'operations', revise: 'revisions', promote: 'promotions' }[action]
   const operation = randomUUID()
   const dir = join(root, group, operation)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const hash = digest('sample')
-  const plan = { version: 1, operation, action, expiresAt: at(900), title: 'PRIVATE title',
+  const plan = { version: 1, operation, action, binding, expiresAt: at(900), title: 'PRIVATE title',
     page: 'PRIVATE page', referenceId: '1:2', options: { copy: 'PRIVATE copy' }, index: randomUUID(),
     reference: randomUUID(), recipeHash: hash, referenceHash: hash, indexHash: hash,
     parentOperation: randomUUID(), parentDigest: hash, pageId: '2:1', order: ['2:2'],
@@ -34,10 +34,34 @@ function proposal(root, action = 'explore') {
     destination: { name: 'PRIVATE destination', create: true }, picks: [{ source: '2:2' }] }
   const sum = digest(JSON.stringify(plan))
   once(dir, 'plan.json', { plan, digest: sum })
-  const start = time => once(dir, 'started.json', { operation, digest: sum, at: at(time) })
+  const start = time => once(dir, 'started.json', { operation, binding, digest: sum, at: at(time) })
   const issue = () => once(dir, 'issued.json', { operation, at: at(3), deadline: Date.parse(at(13)) })
-  return { dir, operation, start, issue, row: () => inspect(root, operation) }
+  return { dir, operation, start, issue, plan, row: () => inspect(root, operation) }
 }
+
+test('browser and parent gates distinguish an unissued proposal from missing permit evidence', t => {
+  const root = temporary(t)
+  const binding = { backend: 'browser', workspace: randomUUID(), fileKey: 'A' }
+  const work = proposal(root, 'promote', binding)
+  const gate = () => checkBrowserWrites(root, binding)
+  const children = () => unresolvedWrites(root, work.plan.parentOperation)
+  assert.doesNotThrow(gate)
+  work.start(2)
+  mkdirSync(join(work.dir, 'before'), { mode: 0o700 })
+  once(work.dir, 'interruption.json', { operation: work.operation, status: 'refused', at: at(3) })
+  assert.equal(children().size, 0)
+  assert.doesNotThrow(gate)
+  for (const file of ['promoted.json', 'browser-proof.json', 'verified.json', 'writer-view.json',
+    'reconcile-' + randomUUID() + '.json', 'after-' + randomUUID()]) {
+    once(work.dir, file, {})
+    assert.equal(work.row().status, 'damaged')
+    assert.throws(gate, /write-unresolved/)
+    assert.throws(children, /invalid-journal/)
+    assert.doesNotThrow(() => checkBrowserWrites(root, { ...binding, fileKey: 'B' }))
+    renameSync(join(work.dir, file), join(work.dir, 'away-' + file))
+    assert.doesNotThrow(gate)
+  }
+})
 
 test('empty, absent or staged bridge homes are never initialized or reset by local commands', t => {
   const base = temporary(t)
@@ -149,6 +173,74 @@ test('a fresh observer proves a draft independently, a later failed recheck reta
   if (process.platform === 'win32') linkSync(png + '.old', png)
   else symlinkSync(png + '.old', png)
   assert.equal(inspect(root, operation).status, 'damaged')
+})
+
+async function repeatRevision(t, firstValue = 0.5) {
+  const d = await setup(t)
+  editableFrames(d.figma, {})
+  const draft = await d.execute()
+  const from = draft.operation
+  const frame = d.figma.root.children.at(-1).children[0]
+  const propose = value => previewRevision(d.root, { from, baseline:basename(draft.directory),
+    frame:frame.id, node:frame.children[0].id, property:'opacity', value })
+  const first = propose(firstValue)
+  const { plan:{operation}, digest } = propose(0.5)
+  const pending = () => pendingProposal(d.root, from)
+  assert.equal(pending(), true)
+  const result = await applyRevision(d.root, operation, () => ({ operation, approve:digest }), d.runtime)
+  assert.equal(result.status, 'verified')
+  return { ...d, first, operation, propose, pending, result }
+}
+
+test('a verified edit does not release a proposal for another value on the same layer', async t => {
+  const d = await repeatRevision(t, 0.25)
+  assert.equal(d.pending(), true)
+})
+
+test('the same assignments in another order remain separate proposals', async t => {
+  const d = await setup(t)
+  editableFrames(d.figma, {layout:true})
+  const draft = await d.execute()
+  const from = draft.operation
+  const input = { from, baseline:basename(draft.directory) }
+  const edits = d.figma.root.children.at(-1).children.map(frame => ({
+    frame:frame.id, node:frame.children[0].id, property:'opacity', value:0.5 }))
+  previewRevision(d.root, { ...input, edits:edits.toReversed() })
+  const { plan:{operation}, digest } = previewRevision(d.root, { ...input, edits })
+  await applyRevision(d.root, operation, () => ({ operation, approve:digest }), d.runtime)
+  assert.equal(pendingProposal(d.root, from), true)
+})
+
+test('a new request stays pending when a previous identical edit is rechecked later', async t => {
+  const d = await repeatRevision(t)
+  assert.equal(d.pending(), false)
+  const latest = d.propose(0.5)
+  assert.equal((await reconcileOperation(d.root, d.operation, d.runtime)).status, 'verified')
+  assert.equal(d.pending(), true)
+  assert.equal(inspect(d.root, latest.plan.operation).issued, false)
+})
+
+test('a started attempt is protected even if a separate identical edit verified', async t => {
+  const d = await repeatRevision(t)
+  assert.equal(d.pending(), false)
+  const { plan:{operation}, digest } = d.first
+  once(join(d.root, 'revisions', operation), 'started.json', { operation, digest, at:new Date().toISOString() })
+  assert.equal(d.pending(), true)
+})
+
+test('a failed recheck disqualifies a previously verified replacement', async t => {
+  const d = await repeatRevision(t)
+  assert.equal(d.pending(), false)
+  once(join(d.root, 'revisions', d.operation), 'reconcile-' + randomUUID() + '.json', {
+    operation:d.operation, at:new Date().toISOString(), status:'revised-unverified', reason:'edit-mismatch' })
+  assert.equal(d.pending(), true)
+})
+
+test('a damaged replacement proof prevents idle retirement', async t => {
+  const d = await repeatRevision(t)
+  assert.equal(d.pending(), false)
+  appendFileSync(join(d.result.directory, 'layers.json'), ' ')
+  assert.throws(d.pending, /invalid-journal/)
 })
 
 async function switchedRevision(t) {

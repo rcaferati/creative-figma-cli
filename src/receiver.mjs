@@ -149,6 +149,10 @@ export async function receiver({ paths, job, number, onFailure, maxReads = 4 }) 
         command: pair ? 'pair' : 'read', probe: job.action === 'probe',
         ...(job.persistent ? { persistent: true, maxReads } : {}) })
       phase = 'armed'
+      if (reset.assertCurrent) return () => {
+        check(phase === 'armed', 'background-plugin-unconfirmed')
+        reset.assertCurrent()
+      }
     },
     async claim(timeout = 12000) {
       await wait(waiting.promise, timeout)

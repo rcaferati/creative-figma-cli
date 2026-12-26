@@ -97,6 +97,17 @@ async function draft(t, { multi = false } = {}) {
     verify: () => verifyRevision(root, id, runtime) }
 }
 
+test('a native sub-quantum opacity revision records unchanged pixels without repeating the edit', async t => {
+  const d = await draft(t)
+  d.hooks.staleRender = true
+  const { plan, digest } = previewRevision(d.root, { ...d.input, property: 'opacity', value: .9999 })
+  const { operation } = plan
+  const report = await applyRevision(d.root, operation, () => ({ operation, approve: digest }), d.runtime)
+  assert.equal(report.rendering, 'unchanged')
+  assert.equal(inspect(d.root, operation).outcomes.rendering, 'unchanged')
+  assert.equal(d.permits(), 1)
+})
+
 test('standalone revision checks the live target before asking and verifies one approved edit', async t => {
   const d = await draft(t)
   const start = d.driver.endpoints.length
@@ -283,14 +294,19 @@ test('a later revision check accepts a new camera and the resulting receipt can 
   assert.equal(d.permits(), 1)
 })
 
-test('a different camera cannot mask selection, layer or in-progress view changes on revision recheck', async t => {
+test('new selection and zoom between tasks preserve evidence, movement during a read and changed layers still fail', async t => {
   const d = await draft(t)
   await d.apply()
   const check = () => reconcileOperation(d.root, d.id, d.runtime)
   d.figma.viewport.zoom *= 2
   const selection = d.figma.currentPage.selection
   d.figma.currentPage.selection = []
-  assert.equal((await check()).reason, 'context-changed')
+  const moved = await check()
+  assert.equal(moved.status, 'verified')
+  assert.equal(moved.selectionChangedSinceWrite, true)
+  assert.equal(moved.viewportChangedSinceWrite, true)
+  assert.equal(inspect(d.root, d.id).latestAttempt.selectionChangedSinceWrite, true)
+  assert.deepEqual(d.figma.currentPage.selection, [])
   d.figma.currentPage.selection = selection
   d.hooks.observer = () => { d.figma.viewport.center.y += 20 }
   assert.equal((await check()).reason, 'context-changed')
@@ -326,17 +342,42 @@ test('repeated camera changes stay anchored to a strict revision and cannot outl
   assert.equal(d.permits(), 1)
 })
 
-test('a later observer cannot excuse viewport drift before the first verified revision', async t => {
+for (const intact of [true, false]) test('first same-page recovery after navigation ' +
+  (intact ? 'verifies the writer measurement' : 'blocks without a writer measurement'), async t => {
   const d = await draft(t)
+  d.figma.currentPage = d.page
+  d.page.selection = [d.target]
   d.hooks.observer = () => { d.stats.failRender = true }
   await assert.rejects(d.apply(), /revised-unverified/)
   d.hooks.observer = null
   d.stats.failRender = false
   d.figma.viewport.zoom += 0.25
+  d.page.selection = [d.cover]
+  if (!intact) unlinkSync(join(d.dir, 'writer-view.json'))
   const attempt = await reconcileOperation(d.root, d.id, d.runtime)
-  assert.equal(attempt.status, 'revised-unverified')
-  assert.equal(attempt.reason, 'context-changed')
-  assert.equal(attempt.previouslyVerified, false)
+  if (intact) {
+    assert.equal(attempt.status, 'verified')
+    assert.equal(attempt.viewUnchanged, false)
+    assert.equal(attempt.pageChangedSinceWrite, undefined)
+    assert.equal(attempt.selectionChangedSinceWrite, true)
+    assert.equal(attempt.viewportChangedSinceWrite, true)
+    assert.match(attempt.writerViewHash, /^[a-f0-9]{64}$/)
+    const row = inspect(d.root, d.id)
+    assert.equal(row.status, 'verified')
+    assert.equal(row.verification.selectionChangedSinceWrite, true)
+    assert.equal(row.verification.viewportChangedSinceWrite, true)
+    d.figma.viewport.zoom -= 0.25
+    const later = await d.verify()
+    assert.equal(later.viewportBaseline, basename(attempt.directory))
+    assert.equal(later.selectionChangedSinceWrite, true)
+    assert.equal(later.viewportChangedSinceWrite, undefined)
+    assert.equal(inspect(d.root, d.id).status, 'verified')
+  } else {
+    assert.equal(attempt.status, 'revised-unverified')
+    assert.equal(attempt.reason, 'context-changed')
+    assert.equal(attempt.previouslyVerified, false)
+  }
+  assert.deepEqual(d.page.selection, [d.cover])
   assert.deepEqual(d.writes, [d.input.value])
   assert.equal(d.permits(), 1)
 })
@@ -366,14 +407,43 @@ test('a revision can run from another page, then be rechecked while viewing the 
   assert.equal(d.permits(), 1)
 })
 
-test('an active draft remains read-only during revision preflight', async t => {
+test('a selected layer on the active draft can be revised and independently verified in place', async t => {
   const d = await draft(t)
   d.figma.currentPage = d.page
   d.page.selection = [d.target]
-  await assert.rejects(d.apply(), /wrong-draft/)
-  assert.equal(d.permits(), 0)
-  assert.deepEqual(d.writes, [])
+  d.figma.viewport.zoom = 1.25
+  const viewport = structuredClone(d.figma.viewport)
+  const result = await d.apply()
+  assert.equal(result.status, 'verified')
+  assert.equal(result.viewUnchanged, true)
+  const scope = JSON.parse(readFileSync(join(result.directory, 'scope.json')))
+  assert.equal(scope.index.pageId, d.figma.root.children[0].id)
+  assert.equal(scope.view.page, d.page.id)
+  assert.deepEqual(scope.view.selection, [d.target.id])
   assert.equal(d.figma.currentPage, d.page)
+  assert.deepEqual(d.page.selection, [d.target])
+  assert.deepEqual(d.figma.viewport, viewport)
+  assert.deepEqual(d.roles, ['writer', 'observer'])
+  assert.equal(d.permits(), 1)
+  assert.deepEqual(d.writes, [d.input.value])
+  assert.equal(result.pixels.outsidePixels, 0)
+})
+
+test('a concurrent edit to the selected text after authorization is preserved without replay', async t => {
+  const d = await draft(t)
+  d.figma.currentPage = d.page
+  d.page.selection = [d.target]
+  d.hooks.fetch = url => {
+    if (url.endsWith('/authorize')) d.target.characters = 'Operator'
+  }
+  await assert.rejects(d.apply(), /write-unresolved/)
+  assert.equal(d.record('interruption').reason, 'stale-target')
+  assert.equal(d.has('changed'), false)
+  await assert.rejects(d.apply(), /operation-already-used/)
+  assert.equal(d.permits(), 1)
+  assert.deepEqual(d.writes, ['Operator'])
+  assert.equal(d.figma.currentPage, d.page)
+  assert.deepEqual(d.page.selection, [d.target])
 })
 
 for (const intact of [true, false]) {
@@ -579,8 +649,8 @@ test('a lost confirmation cannot silently replay the assignment', async t => {
 for (const [reason, expected, drift] of [
   ['another layer', 'unexpected-layer-change', d => { d.chart.children[0].name = 'External edit' }],
   ['a second property of the target', 'unexpected-layer-change', d => { d.target.opacity = 0.75 }],
-  ['the viewport between launches', 'context-changed', d => { d.figma.viewport.zoom += 0.5 }],
-  ['the selection between launches', 'context-changed', d => { d.figma.currentPage.selection = [] }],
+  ['the viewport during observer pairing', 'context-changed', d => { d.figma.viewport.zoom += 0.5 }],
+  ['the selection during observer pairing', 'context-changed', d => { d.figma.currentPage.selection = [] }],
   ['the text with a stale, unchanged image', 'no-visible-change', d => { d.hooks.staleRender = true }],
   ['a shared component outside both posters', 'scope-changed', d => { d.page.children.at(-1).name = 'New' }],
   ['a control pixel only', 'control-render-changed', d => {

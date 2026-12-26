@@ -75,6 +75,51 @@ test('cold one-shot reads retry only before dispatch and leave no reader', async
   assert.equal((await cli('end-reads')).ended, false)
 })
 
+test('a foreground spell and a busy menu only poll health until a single keyed launch is possible', async t => {
+  const { driver, cli } = fixture(t)
+  const launch = driver.launch
+  let elapsed = 0, probes = 0, attempts = 0
+  driver.pairingDelay = async ms => { elapsed += ms }
+  driver.health = async ({title, backgroundKey}) => {
+    probes++
+    assert.equal(title, 'Last Light')
+    assert.equal(backgroundKey, 'SampleKey')
+    if (elapsed < 10_000) return {ready:false, reason:'figma-foreground'}
+    if (elapsed < 14_000) return {ready:false, reason:'menu-busy'}
+    return {ready:true}
+  }
+  const check = await cli('health', '--title', 'Last Light', '--background-key', 'SampleKey')
+  assert.equal(check.userActionRequired, false)
+  assert.equal(check.ready, false)
+  assert.equal(check.identityVerified, false)
+  assert.equal(elapsed, 0)
+  driver.launch = options => {
+    if (!attempts++) throw Error('figma-foreground')
+    assert(elapsed >= 14_000 && elapsed <= 30_000)
+    return launch(options)
+  }
+  assert.equal((await cli(...read)).documentWrites, 0)
+  assert(probes > 3)
+  driver.health = () => assert.fail('warm reader must ignore focus')
+  assert.equal((await cli(...read)).documentWrites, 0)
+  assert.equal(attempts, 2)
+  assert.equal(driver.launches, 1)
+})
+
+test('persistent foreground defers before dispatch without leaving any reader or work queued', async t => {
+  const { driver, cli, root } = fixture(t)
+  let elapsed = 0, attempts = 0
+  driver.pairingDelay = async ms => { elapsed += ms }
+  driver.health = async () => ({ready:false, reason:'figma-foreground'})
+  driver.launch = async () => { attempts++; throw Error('figma-foreground') }
+  await assert.rejects(cli(...read), /pairing-deferred/)
+  assert.equal(elapsed, 30_000)
+  assert.equal(attempts, 1)
+  assert.equal(driver.launches, 0)
+  assert.equal((await cli('end-reads')).ended, false)
+  ready(root)
+})
+
 test('a cold reader without the private editor challenge cannot become resident', async t => {
   const { driver, cli } = fixture(t, {incorrect:true})
   driver.document.fileKey = undefined

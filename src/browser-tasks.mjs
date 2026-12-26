@@ -81,11 +81,12 @@ export function ownerTasks(root, editor, noteWrite) {
         case 'capture':
           fields(message, ['title', 'node', 'sources'])
           return await captureBaseline(message.title, message.node, { root, ...runtime }, message.sources)
+        case 'document':
         case 'author':
         case 'resident':
           fields(message, ['from'])
           check(uuid(from), 'invalid-operation')
-          return await startAuthor(root, from, { ...runtime, resident: action === 'resident' })
+          return await startAuthor(root, from, { ...runtime, resident:action !== 'author', managed:action === 'document' })
         case 'destination': {
           fields(message, ['input'])
           const { from, baseline, frame, destination, 'new-page': newPage } = message.input

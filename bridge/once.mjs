@@ -1,13 +1,14 @@
 // This entry point receives a single fixed task at staging time. The server
 // cannot supply JS. Independent inspection is staged without any writer code.
-export async function oneShot(figma, job, observe, task, reasons, roundStamps, transport) {
+export async function oneShot(figma, job, observe, task, reasons, roundStamps, transfer, transport) {
   // Only this bundle's fixed code sets the diagnostic step. The observer
   // receives no drawing source and the recipe never receives this callback.
   let stage = 'context'
   function step(name) { stage = name }
-  async function post(path, data) {
+  const post = (path, data) => transfer(path, data, send)
+  async function send(path, body) {
     const r = await fetch(job.url + '/' + path, {
-      method: 'POST', cache: 'no-store', body: JSON.stringify(data),
+      method: 'POST', cache: 'no-store', body,
       headers: { 'Content-Type': 'application/json', 'X-Creative-Figma': job.ticket }
     })
     if (!r.ok) throw Error('refused')
@@ -28,7 +29,7 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
       if (figma.editorType !== 'figma' || (transport ? !transport.valid() : figma.command !== 'pair') ||
           figma.root.name !== job.title || view() !== initial) throw Error('context-changed')
     }
-    async function snapshot() {
+    async function snapshot(onGuard) {
       check()
       const request = job.sourceIds ? { kind: 'sources', targets: job.sourceIds }
         : { kind: 'layers', target: job.referenceId }
@@ -36,14 +37,15 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
       // Loading another page may yield to an edit of an earlier capture.
       const guards = []
       const pin = fn => guards.push(fn)
-      const laterLoad = job.roundBaseIds || job.basePageId !== figma.currentPage.id
+      const laterLoad = onGuard || job.roundBaseIds || job.basePageId !== figma.currentPage.id
       const reference = job.referenceId === null ? null : await observe(figma, request, undefined, laterLoad && pin)
       check()
-      const index = await observe(figma, { kind: 'index', basePageId: job.basePageId }, undefined, job.roundBaseIds && pin)
+      const index = await observe(figma, { kind: 'index', basePageId: job.basePageId }, undefined, (onGuard || job.roundBaseIds) && pin)
       check()
-      const rounds = await roundStamps(figma, check, job.roundBaseIds)
+      const rounds = await roundStamps(figma, check, job.roundBaseIds, onGuard)
       check()
       for (const guard of guards) guard()
+      if (onGuard) for (const guard of guards) onGuard(guard)
       if (check.afterRead) {
         check.afterRead()
         delete check.afterRead
@@ -119,32 +121,58 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
 // factory facade constrain ordinary effects. Neither is a hostile-code sandbox.
 export async function draw(figma, job, snapshot, post, check, step, recipe, makeDerivation) {
   step('capture-baseline')
-  // Factories can briefly append to the visible page. When it differs from
-  // the pinned index, protect that page's top-level entries independently.
-  function visibleRoots() {
+  // Factories can briefly append to whichever page the user is viewing.
+  // Preserve the root list of each such page by ID, even after navigation.
+  const documentResident = check.documentResident === true
+  const touched = new Map()
+  function roots(current) {
     check()
-    if (figma.currentPage.id === job.basePageId) return null
-    const nodes = figma.currentPage.children
+    if (current.removed) throw Error('index-changed')
+    const nodes = current.children
     if (nodes.length > 10000) throw Error('payload-too-large')
-    return JSON.stringify(nodes.map(node => [node.id, node.type, node.name]))
+    return nodes.map(node => [node.id, node.type, node.name])
   }
-  const initialRoots = visibleRoots()
+  function protect(current) {
+    if (!touched.has(current.id)) {
+      const entries = roots(current)
+      touched.set(current.id, { current, stamp: JSON.stringify(entries), ids: new Set(entries.map(row => row[0])) })
+    }
+    return touched.get(current.id)
+  }
+  if (figma.currentPage.id !== job.basePageId) protect(figma.currentPage)
   function checkRoots() {
-    if (visibleRoots() !== initialRoots) throw Error('index-changed')
+    check()
+    for (const { current, stamp } of touched.values()) {
+      if (JSON.stringify(roots(current)) !== stamp) throw Error('index-changed')
+    }
   }
-  const before = await snapshot()
+  const guards = []
+  const before = await snapshot(fn => guards.push(fn))
+  for (const guard of guards) guard()
   checkRoots()
   if (before.index.pages.some(p => p.name === job.page)) throw Error('destination-exists')
   step('authorize')
   if (job.validationOnly === true) return before
   const permit = await post('authorize', before)
   step('recheck-baseline')
-  if (permit.operation !== job.operation || Date.now() >= permit.deadline) throw Error('stale-baseline')
-  const current = await snapshot()
-  if (JSON.stringify(current) !== JSON.stringify(before) || Date.now() >= permit.deadline) {
-    throw Error('stale-baseline')
+  function active() {
+    check()
+    if (permit.operation !== job.operation || !Number.isFinite(permit.deadline)) throw Error('stale-baseline')
+    if (Date.now() >= permit.deadline) throw Error('permit-expired')
   }
-  checkRoots()
+  try {
+    active()
+    for (const guard of guards) if (guard.components) await guard.components()
+    try { for (const guard of guards) guard() } catch { throw Error('stale-baseline') }
+    checkRoots()
+    active()
+  } catch (error) {
+    // No creation or recipe call may ever be inside this handler.
+    if (permit.operation === job.operation && permit.refusal) {
+      try { await post('refuse', { operation: job.operation, refusal: permit.refusal }) } catch {}
+    }
+    throw error
+  }
   step('create-page')
   const page = figma.createPage()
   step('initialize-page')
@@ -155,8 +183,9 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
   await page.loadAsync()
   function currentDraft() {
     check()
-    if (page.removed || page.name !== job.page || page.id === figma.currentPage.id ||
+    if (page.removed || page.name !== job.page || (!documentResident && page.id === figma.currentPage.id) ||
         (check?.tags ? check.tags.read(page, 'creative-figma-operation') : page.getPluginData('creative-figma-operation')) !== job.operation) throw Error('wrong-draft')
+    if (documentResident && figma.currentPage.id !== page.id) protect(figma.currentPage)
   }
   currentDraft()
   // Figma first attaches many factories to the active page. Reparent each
@@ -167,7 +196,15 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
     value: Object.freeze(job.sourceIds ? job.sourceIds.slice() : job.referenceId ? [job.referenceId] : [])
   })
   const owned = new Set()
-  function attach(node) {
+  function create(make) {
+    currentDraft()
+    const active = figma.currentPage
+    const original = documentResident && active.id !== page.id ? touched.get(active.id) : null
+    const node = make()
+    if (!node || node.removed || (original && original.ids.has(node.id)) ||
+        (documentResident && node.parent && node.parent.id !== active.id && node.parent.id !== page.id)) {
+      throw Error('placement-uncertain')
+    }
     page.appendChild(node)
     if (node.parent.id !== page.id) throw Error('placement-failed')
     owned.add(node)
@@ -178,8 +215,7 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
     'createNodeFromSvg', 'createSlice', 'createTransformGroup']) {
     if (typeof figma[name] !== 'function') continue
     Object.defineProperty(tools, name, { value: function (...args) {
-      currentDraft()
-      return attach(figma[name](...args))
+      return create(() => figma[name](...args))
     } })
   }
   // Expose native design methods and data. Keep pre-existing nodes behind
@@ -195,8 +231,7 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
         if (key === 'parent') return reference(node.parent)
         if (key === 'children') return (node.children || []).map(reference)
         if (key === 'createInstance' && node.type === 'COMPONENT') return () => {
-          currentDraft()
-          return attach(node.createInstance())
+          return create(() => node.createInstance())
         }
         const value = node[key]
         if (typeof value === 'function') return undefined

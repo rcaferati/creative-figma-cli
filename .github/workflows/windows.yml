@@ -31,6 +31,8 @@ jobs:
           node-version: ${{ matrix.node }}
           architecture: ${{ matrix.arch }}
           package-manager-cache: false
+      - name: Install locked recipe runtime for the isolated test users
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Check isolation, headless Chrome, CLI and installed package as standard users
         shell: powershell
         env:

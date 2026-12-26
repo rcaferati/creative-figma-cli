@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { browserObservation } from './browser-proof.mjs'
 import { existsSync, mkdirSync } from 'node:fs'
 import { readPrivate } from './private-platform.mjs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { check } from './commands.mjs'
 import { checkBinding, readiness } from './browser-home.mjs'
@@ -10,6 +10,7 @@ import { digest, privateDir, ready } from './local.mjs'
 import { loadPlan, once, read, sourceSummary, stamp, uuid } from './plan.mjs'
 import { derivationSummary } from './derive-proof.mjs'
 import { derivationReview } from './derivation-history.mjs'
+import { resolveReturned } from './non-execution.mjs'
 import { dispatch } from './one-shot.mjs'
 import { inspect, viewportBaseline } from './journal.mjs'
 import { creation } from './drafts.mjs'
@@ -17,7 +18,7 @@ import { checkPrepared, writeAttempt } from './write-attempt.mjs'
 import { verifyDrafts } from './verify-drafts.mjs'
 import { describeLayout } from './layout-plan.mjs'
 import { comparisonHTML, assignmentStates } from './layout-report.mjs'
-import { assertDecodable } from './pixel-diff.mjs'
+import { assertDecodable, sameRaster } from './pixel-diff.mjs'
 import { compare, compareObservation, evidence, restore, save } from './revision-evidence.mjs'
 
 const hash = data => digest(JSON.stringify(data))
@@ -206,7 +207,7 @@ function prepare(ctx, result, persist = true) {
   const targets = new Set()
   if (Array.isArray(edit)) {
     // A coordinated correction depends on the exact composition reviewed.
-    check(equal(sample.data, ctx.reviewed) && equal(sample.pngs, ctx.reviewedPngs), 'stale-target')
+    check(equal(sample.data, ctx.reviewed) && sameRaster(sample.pngs, ctx.reviewedPngs), 'stale-target')
     for (const item of edit) targets.add(item.frame)
   } else {
     const { frame, node } = edit
@@ -250,11 +251,15 @@ export async function verifyRevision(root, operation, runtime, prior = viewportB
   const after = evidence(ctx, result)
   const directory = join(ctx.dir, 'after-' + randomUUID())
   const afterHash = save(directory, after)
+  if (existsSync(join(ctx.dir, 'refusal.json'))) return resolveReturned(ctx, basename(directory))
   const { edit } = ctx.plan
   let changes
   try {
     changes = compareObservation(ctx, before, after, prior, (a, b) => compare(edit, a, b))
   } catch (error) {
+    if (prior && ['edit-mismatch', 'unexpected-layer-change', 'unexpected-pixel-change', 'no-visible-change'].includes(error.message)) {
+      error.recheckCapture = { receipt: basename(directory), afterHash }
+    }
     if (Array.isArray(edit)) {
       error.assignments = assignmentStates(edit, after.data)
       once(directory, 'observed.json', { operation, afterHash, assignments: error.assignments })
@@ -266,7 +271,10 @@ export async function verifyRevision(root, operation, runtime, prior = viewportB
     once(directory, 'comparison.html', Buffer.from(html))
     changes.comparisonHash = digest(html)
   }
+  const visible = changes.comparisons?.map(c => c.pixels.changedPixels) ?? [changes.pixels.changedPixels]
+  const rendering = visible.every(Boolean) ? 'changed' : visible.some(Boolean) ? 'partly-unchanged' : 'unchanged'
   const report = { status: 'verified', operation, at: stamp(), directory, afterHash,
+    execution: 'confirmed', rendering,
     ...(ctx.plan.binding && { binding: ctx.plan.binding, browserObservation: browserObservation(ctx) }),
     parentOperation: ctx.plan.parentOperation, pageId: ctx.plan.pageId,
     ...(Array.isArray(edit) ? { digest: ctx.digest } : { frame: edit.frame }),

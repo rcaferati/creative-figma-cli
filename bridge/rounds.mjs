@@ -1,6 +1,6 @@
 // Serialized into the bridge. Never use plugin data to choose pages to load.
 // A duplicate tag remains detectable even on a broken marker.
-export function roundStamps(figma, check, roundBaseIds) {
+export function roundStamps(figma, check, roundBaseIds, onGuard) {
   const stamps = []
   const id = value => typeof value === 'string' && value.length <= 512 && /^\d+:\d+$/.test(value)
   if (roundBaseIds !== undefined) {
@@ -18,6 +18,16 @@ export function roundStamps(figma, check, roundBaseIds) {
       if (page.id !== figma.currentPage.id) await page.loadAsync()
       check()
     }
+    const state = snapshot()
+    if (onGuard) {
+      const baseline = JSON.stringify(state)
+      onGuard(() => {
+        if (JSON.stringify(snapshot()) !== baseline) throw Error('index-changed')
+      })
+    }
+    return state
+  }
+  function snapshot() {
     let remaining = 10000
     const live = new Map(figma.root.children.map(p => [p.id, p]))
     const bases = roundBaseIds.map(target => {
@@ -57,6 +67,12 @@ export function roundStamps(figma, check, roundBaseIds) {
     }
     stamp.checkpoint = marker.checkpoint
     stamp.frameIds = marker.frameIds
+  }
+  if (onGuard) {
+    const baseline = JSON.stringify(stamps)
+    onGuard(() => {
+      if (JSON.stringify(roundStamps(figma, check)) !== baseline) throw Error('index-changed')
+    })
   }
   return stamps
 }

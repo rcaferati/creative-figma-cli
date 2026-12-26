@@ -14,7 +14,10 @@ export function failureFields(error, observing) {
   const code = reason(error)
   const preparing = ['init-required', 'bridge-not-idle', 'unsafe-bridge-file', 'unsafe-private-directory',
     'different-manifest', 'different-plugin', 'pending-promotion', 'plan-changed', 'invalid-reference'].includes(code)
-  return { reason: code, ...(error.assignments && { assignments: error.assignments }), ...(preparing ? { stage: 'prepare', role: observing ? 'observer' : 'writer' }
+  return { reason: code, ...(observing && code === 'copy-pixels-mismatch' && error.renderCheck && { renderCheck: error.renderCheck }),
+    ...(observing && code === 'copy-bounds-mismatch' && error.inkReview && { inkReview: error.inkReview }),
+    ...(observing && error.recheckCapture && { recheckCapture: error.recheckCapture }),
+    ...(error.assignments && { assignments: error.assignments }), ...(preparing ? { stage: 'prepare', role: observing ? 'observer' : 'writer' }
     : observing ? { stage: 'verify', role: 'observer' } : {}), ...diagnosticFields(error) }
 }
 

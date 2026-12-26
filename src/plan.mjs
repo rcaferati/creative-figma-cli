@@ -11,6 +11,7 @@ import { checkBinding, validKey } from './browser-home.mjs'
 import { automaticAuthorization } from './authorization.mjs'
 import { verify } from './verify.mjs'
 import { derivationPins } from './derive-proof.mjs'
+import { nonExecution } from './non-execution.mjs'
 
 export { read, stamp, uuid }
 const hash = value => digest(JSON.stringify(value))
@@ -113,7 +114,7 @@ function baselines({ base, binding }, { index, reference, blank, page, title, de
     b = verifiedRead(base, reference, ['layers', 'sources'])
     checkBinding(b.record.browser, binding)
     check(a.record.session === b.record.session && a.record.read < b.record.read &&
-      a.record.binding === b.record.binding && (!binding || (a.record.instance === b.record.instance &&
+      a.record.documentHash === b.record.documentHash && a.record.binding === b.record.binding && (!binding || (a.record.instance === b.record.instance &&
         a.record.titleHash === b.record.titleHash)), 'unrelated-reference')
     check(b.record.request.native === derive && (!derive || b.data.kind === 'sources'), 'invalid-reference-mode')
     if (derive) derivationPins(b.data)
@@ -136,7 +137,9 @@ function baselines({ base, binding }, { index, reference, blank, page, title, de
   check(!a.data.pages.some(p => p.name === page), 'destination-exists')
   // Pin the original read session and editor instance without requiring a
   // future read-only observer to reuse the original browser context.
-  return { index: a.data, reference: b?.data ?? null, sources,
+  if (a.record.documentHash !== undefined) check(!binding && /^[0-9a-f]{64}$/.test(a.record.documentHash) &&
+    a.record.titleHash === digest(title), 'unrelated-reference')
+  return { documentHash:a.record.documentHash, index: a.data, reference: b?.data ?? null, sources,
     ...(binding && { readEvidenceHash: hash([a.record, b?.record ?? null]) }) }
 }
 
@@ -154,6 +157,7 @@ export function preview(root, input, operation = randomUUID()) {
   if (input.expectedRecipeHash !== undefined) check(input.expectedRecipeHash === recipeHash, 'recipe-changed')
   const plan = {
     version: 1, action: 'explore', operation, title, page, index,
+    ...(data.documentHash && { documentHash:data.documentHash }),
     ...(binding && { binding, readEvidenceHash: data.readEvidenceHash }),
     ...(blank ? { blank: true, reference: null } : { reference }),
     ...(input.derive && { derive: true }),
@@ -183,13 +187,16 @@ export function loadPlan(root, operation) {
   check(plan.blank === undefined ? uuid(plan.reference) :
     plan.blank === true && plan.reference === null && plan.referenceId === null && plan.referenceHash === null,
   'plan-changed')
-  const { index, reference, sources, readEvidenceHash } = baselines(paths, plan)
+  const { index, reference, sources, readEvidenceHash, documentHash } = baselines(paths, plan)
+  check(documentHash === plan.documentHash, 'document-mismatch')
   check(readEvidenceHash === plan.readEvidenceHash && hash(index) === plan.indexHash &&
     equal(sources, plan.sources) && (plan.blank ||
     ((sources?.[0].target ?? reference.target) === plan.referenceId && hash(reference) === plan.referenceHash)),
   'reference-changed')
   const registered = promotionHistory(paths, operation).registered
-  return { paths, dir, plan, digest, index, reference, registered }
+  // Derived actions replace plan with their own proposal. Keep the verified
+  // exploration's binding available when comparing later document rounds.
+  return { paths, dir, plan, digest, index, reference, registered, ...(documentHash && { documentHash }) }
 }
 
 // Both the journal entry and the independent observer's receipt must be
@@ -234,6 +241,7 @@ export function promotionHistory(paths, parentOperation) {
     check(hash(plan) === digest && plan.operation === id && plan.action === 'promote', 'plan-changed')
     if (plan.parentOperation !== parentOperation) continue
     checkBinding(plan.binding, paths.binding)
+    if (nonExecution(dir, plan)) continue
     if (!existsSync(join(dir, 'verified.json'))) {
       unresolved.push(id)
       continue

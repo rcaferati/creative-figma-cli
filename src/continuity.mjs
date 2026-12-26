@@ -80,6 +80,31 @@ export function idleChannel(fail, wait, { author = false } = {}) {
     if (phase !== 'waiting') await wait(available.promise, ms)
     check(phase === 'waiting' && !current.res.destroyed, 'session-reconnecting')
   }
+  // The idle shutdown timer can coincide with the ten-second poll rotation.
+  // Observe only that rotation, without probing the editor, renewing leases
+  // or treating a lost, retried or skipped poll as a clean handoff.
+  function settleRenewal(signal) {
+    if (phase !== 'renewing' || challenge) return
+    const pending = available, expected = generation + 1, retries = reconnects
+    const started = Date.now(), graceMs = 500
+    return new Promise(resolve => {
+      const timeout = setTimeout(cancel, graceMs)
+      function cancel() { finish(false) }
+      function finish(clean) {
+        clearTimeout(timeout)
+        signal.removeEventListener('abort', cancel)
+        resolve(clean)
+      }
+      if (signal.aborted) return cancel()
+      signal.addEventListener('abort', cancel, { once:true })
+      pending.promise.then(() => {
+        // On wake, buffered I/O may run before an overdue timeout callback.
+        const elapsed = Date.now() - started
+        finish(elapsed >= 0 && elapsed < graceMs && phase === 'waiting' && !current.res.destroyed &&
+          !challenge && available === pending && generation === expected && reconnects === retries)
+      })
+    })
+  }
   function dispatch(data, next) {
     check(phase === 'waiting' && !current.res.destroyed, 'session-reconnecting')
     clearTimeout(timer)
@@ -136,7 +161,7 @@ export function idleChannel(fail, wait, { author = false } = {}) {
   }
   return {
     token, accept, ready, send, complete, reconnect, close,
-    ...(author ? { probe, pulse } : {}),
+    ...(author ? { probe, pulse, settleRenewal } : {}),
     status: () => ({ state: phase === 'reconnecting' ? phase :
       ['initial', 'returning', 'renewing'].includes(phase) ? 'renewing' :
         phase === 'waiting' ? 'connected' : phase, reconnects, duplicatePolls })

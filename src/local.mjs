@@ -6,6 +6,7 @@ import { isAbsolute, join } from 'node:path'
 import { readers } from '../bridge/readers.mjs'
 import { runBridge } from '../bridge/runtime.mjs'
 import { idleRequests } from '../bridge/idle.mjs'
+import { statusPanel } from '../bridge/panel.mjs'
 import { check } from './commands.mjs'
 import { privateAddress, privateDir, readPrivate, windowsPath, writePrivate } from './private-platform.mjs'
 
@@ -59,6 +60,18 @@ function atomic(path, contents) {
   try { renameSync(tmp, path) } finally { rmSync(tmp, { force: true }) }
 }
 
+// Keep the short, content-free history even after the resident exits.
+// Only owners that actually defer shutdown create an evidence file.
+export function idleRecorder(base, owner) {
+  check(uuid(owner), 'invalid-resident')
+  const holds = []
+  return ({ at, held, detail, checkAt }) => {
+    holds.push({ at, held, detail, checkAt })
+    const dir = privateDir(join(base, 'idle'), true)
+    atomic(join(dir, owner + '.json'), JSON.stringify({ resident:owner, holds }, null, 2) + '\n')
+  }
+}
+
 function readManaged(path) {
   return readPrivate(path, 'unsafe-bridge-file').toString('utf8')
 }
@@ -96,7 +109,7 @@ export function stageAuthor(p, entry) {
   const reset = stageEntry(p, entry)
   if (p.binding) return { reset, run: fn => fn() }
   const pin = { path: p.code, bytes: marker + entry }
-  return { reset, run: fn => authorOwner.run(pin, fn) }
+  return { reset, assertCurrent:reset.assertCurrent, run: fn => authorOwner.run(pin, fn) }
 }
 
 // Local proposals consume immutable read receipts only. A live operation
@@ -124,7 +137,8 @@ export function ready(root) {
 export function stage(p, job) {
   return stageEntry(p, '(' + runBridge.toString() + ')(figma,' +
     JSON.stringify(job).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') +
-    ',' + readers(p.binding).observe + ',' + idleRequests.toString() + (p.binding ? ',transport' : '') + ')\n')
+    ',' + readers(p.binding).observe + ',' + idleRequests.toString() +
+    (p.binding ? ',undefined,transport' : job.persistent ? ',' + statusPanel : '') + ')\n')
 }
 
 export function stageEntry(p, entry) {
@@ -137,12 +151,16 @@ export function stageEntry(p, entry) {
   check(readManaged(p.code) === idle, 'bridge-not-idle')
   atomic(p.code, source)
   let active = true
-  return () => {
+  function reset() {
     if (!active) return
     check(readManaged(p.code) === source, 'bridge-changed')
     atomic(p.code, idle)
     active = false
   }
+  reset.assertCurrent = () => {
+    check(active && readManaged(p.code) === source && readManaged(p.manifest) === manifest, 'bridge-changed')
+  }
+  return reset
 }
 
 export function record(p, evidence, { data, png }) {

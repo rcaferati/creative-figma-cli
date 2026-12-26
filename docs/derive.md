@@ -52,7 +52,7 @@ export async function compose(api, page, options, check) {
 - Choose an owned, unlocked parent already inside the draft. A whole frame can go straight onto the new page and be returned as a design. New containers around copied pieces can use ordinary native drawing tools. Keep the copied subtree intact during creation. Translate its root with x and y. Rotation, scaling, layout-induced changes and nesting another copy inside the first can invalidate the comparison.
 - Pin 1–16 distinct scene roots, on any pages of one file. Use each at least once. Repeated copies are allowed. Select the entire linked instance for its overrides. A detached instance child, missing component link, locked source path or incomplete geometry cannot establish this proof.
 - Return 1–8 top-level frames. Limits include 128 placements, 10,000 layer occurrences per source set and 10,000 observed draft layers in total. The existing [message and export limits](sources.md#what-is-verified) still apply.
-- For a reinterpretation that redraws or changes the content, ordinary `--sources` exposes the same ordered IDs and read-only lookups. Native copying is opt-in. Only the dedicated writer runs trusted recipe code. An author or resident session can review, revise and promote after creation.
+- For a reinterpretation that redraws or changes the content, ordinary `--sources` exposes the same ordered IDs and read-only lookups. Native copying is opt-in. The [managed Desktop resident](local.md#resident-bridge) can serve successive recipes in the same file. Each draw requires a separate proposal and authorization.
 
 ## Check what happened
 

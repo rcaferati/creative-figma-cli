@@ -1,3 +1,4 @@
+import { isDeepStrictEqual as equal } from 'node:util'
 import { check } from './commands.mjs'
 import { verifyCopiedTree } from './verify-copy.mjs'
 
@@ -50,6 +51,29 @@ function translation(pin, copy, nodes) {
   const dy = b.y - a.y
   check(Number.isFinite(dx) && Number.isFinite(dy), 'copy-bounds-mismatch')
   return { dx, dy }
+}
+
+// A newly authored viewport can crop a native copy without changing any
+// layer. Prove a simple rectangular clip from the independent draft read.
+// Don't infer a clip or the world translation from the disputed ink.
+function viewportClip(parent, source, copy) {
+  if (!parent || parent.type !== 'FRAME' || parent.parentId !== null || parent.clipsContent !== true ||
+      parent.visible !== true || parent.isMask !== false || parent.rotation !== 0 ||
+      ![parent.cornerRadius, parent.topLeftRadius, parent.topRightRadius, parent.bottomLeftRadius,
+        parent.bottomRightRadius].every(radius => radius === 0)) return
+  const { x, y, width, height } = parent
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0 ||
+      !equal(parent.relativeTransform, [[1, 0, x], [0, 1, y]]) ||
+      !equal(parent.absoluteBoundingBox, { x, y, width, height })) return
+  for (const node of [source, copy]) {
+    const box = node.absoluteBoundingBox
+    if (!box || ![box.x, box.y, box.width, box.height].every(Number.isFinite) ||
+        box.width <= 0 || box.height <= 0 || node.visible !== true || node.isMask !== false ||
+        !equal(node.relativeTransform, [[1, 0, node.x], [0, 1, node.y]])) return
+  }
+  if (copy.absoluteBoundingBox.x !== Math.fround(x + copy.x) ||
+      copy.absoluteBoundingBox.y !== Math.fround(y + copy.y)) return
+  return parent.absoluteBoundingBox
 }
 
 export function derivationPins(reference) {
@@ -113,6 +137,18 @@ export const derivationSummary = proofs =>
 // Both inputs are independently checked snapshots (sources and verifyDrafts).
 // Claims only identify candidate roots. Rebuild the complete mapping in order.
 export function verifyDerivation(reference, data, derivations) {
+  return compareDerivation(reference, data, derivations)
+}
+
+// This path never returns a proof. Even one non-paint conflict aborts it.
+export function disputedPaint(reference, data, derivations) {
+  const differences = []
+  compareDerivation(reference, data, derivations, differences)
+  check(differences.length > 0, 'missing-paint-conflict')
+  return differences
+}
+
+function compareDerivation(reference, data, derivations, differences) {
   check(Array.isArray(derivations) && derivations.length > 0 && derivations.length <= 128, 'invalid-derivation')
   const { pins, protectedIds } = derivationPins(reference)
   const nodes = indexDraft(data, protectedIds)
@@ -133,8 +169,9 @@ export function verifyDerivation(reference, data, derivations) {
     }
     const { x, y, parentId } = entry.layer
     const world = translation(pin, entry.layer, nodes)
+    const clip = viewportClip(nodes.get(parentId)?.layer, pin.layers[0], entry.layer)
     const mapping = verifyCopiedTree({ id: source, layers: pin.layers }, { id: copy, layers },
-      { x, y, parent: parentId, world })
+      { x, y, parent: parentId, world, clip }, differences)
     covered.add(source)
     return { source, copy, parent, frame, mapping }
   })

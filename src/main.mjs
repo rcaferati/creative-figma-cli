@@ -11,6 +11,7 @@ import { browserHome } from './browser-home.mjs'
 import { maxFontWait } from './font-diagnostics.mjs'
 import { browserRequest, browserStatus } from './browser-client.mjs'
 import { checkSetup } from './setup.mjs'
+import { pairingBusy } from './pair-readiness.mjs'
 
 function worker(job) {
   return new Promise((resolve, reject) => {
@@ -84,6 +85,10 @@ export async function run(job, {
     } catch (error) { local = reason(error) }
     const result = await driver.health(job.backgroundKey ? { ...job.target, backgroundKey: job.backgroundKey } : job.target)
     return { platform: platform(), local, manifest, desktop: result,
+      ...(key && manifest && !result.ready && pairingBusy(result.reason) && {
+        userActionRequired:false,
+        next:'Leave the editor alone. The intended keyed command handles a temporary busy editor automatically. Do not ask the user to switch apps, change pages or close a menu.'
+      }),
       ready: !!job.target && result.ready === true && !!manifest, identityVerified: false }
   }
   if (job.action === 'probe' && !browser && job.target.fileKey) {
@@ -112,11 +117,13 @@ export async function run(job, {
     if (response) return response
     check(job.session === undefined, 'reader-session-unavailable')
     if (job.action === 'end-reads') return { ended: false }
-    if (!browser && job.target.fileKey && !job.code) {
-      const { observeDocument } = await import('./document.mjs')
-      const result = await observeDocument(root, { title:job.target.title, optional:true },
-        { backgroundKey:job.target.fileKey }, { action:'observe', target:job.target, request:job.request })
-      if (result) return result
+    if (job.target.fileKey && !job.code) {
+      const { browserDocument, observeDocument } = await import('./document.mjs')
+      if (!browser || await browserDocument(root)) {
+        const result = await observeDocument(root, { title:job.target.title, optional:true },
+          { backgroundKey:job.target.fileKey }, { action:'observe', target:job.target, request:job.request })
+        if (result) return result
+      }
     }
     check(job.target.fileKey && !job.code, 'pairing-required')
   }

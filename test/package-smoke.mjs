@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
+import { createServer } from 'node:net'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -28,7 +29,14 @@ test('packed executable, detached worker and follow-up processes work outside th
   const [pack] = JSON.parse(npm(cwd, 'pack', '--json', '--pack-destination', root))
   assert.equal(pack.name, 'creative-figma')
   assert.ok(pack.files.some(entry => entry.path === 'LICENSE'))
+  const engines = ['@jitl/quickjs-ffi-types','@jitl/quickjs-wasmfile-release-sync','quickjs-emscripten-core']
+  assert.deepEqual(pack.bundled.sort(), engines)
   for (const entry of pack.files) {
+    if (entry.path.startsWith('node_modules/')) {
+      assert.ok(engines.some(name => entry.path.startsWith('node_modules/' + name + '/')))
+      assert.doesNotMatch(entry.path, /\.node$|\/node_modules\//)
+      continue
+    }
     assert.match(entry.path, /^(README\.md$|AGENTS\.md$|LICENSE$|package\.json$|(bin|src|desktop|bridge|docs|examples|skills)\/)/)
     assert.doesNotMatch(entry.path, /(\.sock|\.tgz|\.env|receipt\.json|manifest\.json|code\.js)$/)
     assert.doesNotMatch(entry.path, /(?:^|\/)(?:\.|(?:chrome-profile|profile|rehearsal|grants?|sessions?|operations|reads|private)\/)/i)
@@ -86,6 +94,12 @@ test('packed executable, detached worker and follow-up processes work outside th
   })
   assert.match(help, /pair --title NAME \[--persistent\]/)
   assert.match(help, /end-reads \[--session UUID\]/)
+  const engine = await import(new URL('./src/recipe-runtime.mjs', (await import('node:url')).pathToFileURL(join(installed, 'package.json'))))
+  const runtime = await engine.createRuntime('async function draw(api){ return [api.createFrame()] }')
+  try {
+    assert.deepEqual(await runtime.turn(null), {ops:[['make',1,'createFrame',[]]]})
+    assert.deepEqual(await runtime.turn({}), {frames:[1]})
+  } finally { runtime.close() }
   const guide = run('guide')
   if (windows) assert.deepEqual(JSON.parse(viaCmd(root, 'guide')), guide)
   assert.equal(guide.example.path, join(realpathSync(installed), 'examples', 'last-light', 'posters.mjs'))
@@ -179,9 +193,22 @@ export function launchChrome() {
   }
   // Replace the desktop boundary inside this disposable installation.
   // Production never selects a mock through a flag, a config or an environment variable.
+  // Give all fixture processes one shared test port. Keep testing exclusive
+  // ownership without contending with a resident in the user's real home.
+  const probe = createServer()
+  probe.listen(0, '127.0.0.1')
+  await once(probe, 'listening')
+  const { port } = probe.address()
+  await new Promise(resolve => probe.close(resolve))
+  const local = join(installed, 'src', 'local.mjs')
+  const source = readFileSync(local, 'utf8')
+  assert.match(source, /^export const port = 47859$/m)
+  writeFileSync(local, source.replace(/^export const port = 47859$/m, 'export const port = ' + port))
   const fake = readFileSync(new URL('support/driver.mjs', import.meta.url), 'utf8')
   writeFileSync(join(installed, 'desktop', 'mac.mjs'),
     fake.replace('../../examples/last-light/', '../examples/last-light/')
+      .replace('export function launch(options) {', `export function launch(options) {
+        if (options.title === 'BusyFixture') throw Error('figma-foreground')`)
       .replace('const figma = state.document', `const figma = state.document
         for (const page of figma.root.children) {
           const label = page.children[0].children[0]
@@ -207,7 +234,9 @@ export async function importBridge({ manifest, title }) {
   writeFileSync(registration, JSON.stringify({ manifest, title, idle }), { flag: 'wx' })
   return { imported: true }
 }
+export async function pairingDelay() {}
 export async function health(target) {
+  if (target?.title === 'BusyFixture') return { ready:false, reason:'figma-foreground' }
   const registered = existsSync(registration)
   return { ready: registered && !!target, inactive: true, registered, accessibility: true,
     registrationState: registered ? 'ready' : 'missing',
@@ -301,6 +330,19 @@ export async function health(target) {
   assert.equal(readFileSync(code, 'utf8'), idle)
   assert.equal(run('init').manifest, realpathSync(manifest))
   try {
+    // The installed CLI must pass the worker outcome through as a deferral.
+    // No menu, pairing code, launch retry or pending job for the operator.
+    assert.throws(() => run('read', '--title', 'BusyFixture', '--file-key', 'SampleKey'), error => {
+      const result = JSON.parse(error.stderr)
+      assert.equal(result.error, 'pairing-deferred')
+      assert.equal(result.status, 'deferred')
+      assert.equal(result.userActionRequired, false)
+      assert.equal(result.queued, false)
+      assert.match(result.next, /never dispatched.*without a question/)
+      assert.doesNotMatch(error.stderr, /BusyFixture|SampleKey/)
+      return error.status === 1 && !error.stdout
+    })
+    assert.equal(readFileSync(code, 'utf8'), idle)
     assert.throws(() => run('read', '--title', 'Copy', '--file-key', 'Copy123'), error =>
       JSON.parse(error.stderr).error === 'plugin-context-mismatch')
     const solo = run(...inspect, '--once')

@@ -24,6 +24,8 @@ test('resident commands reject missing IDs, positional values and extra authorit
     ['start'], ['start', '--from', 'bad'], ['start', '--from', id, '--background-key', 'a-b'],
     ['start', '--from', id, '--from', id], ['start', '--from', id, '--pair-code', '01234567'],
     ['start', '--from', id, '--resident', id], ['attach', '--resident', id], ['attach', '--from', id],
+    ['hold'], ['hold', '--resident', 'bad'], ['hold', '--resident', id, '--minutes', '1000'],
+    ['release'], ['release', '--resident', id, '--from', id],
     ['attach', '--resident', id, '--from', id, '--apply', id], ['stop'], ['stop', '--resident', 'bad'],
     ['stop', '--resident', id, '--from', id], ['stop', '--resident', id, '--yes']
   ]) await assert.rejects(residentCommand(args))
@@ -135,6 +137,9 @@ test('start exits after the owner is ready, separate processes attach and detach
     assert.equal(info.session, undefined)
     assert.equal(info.writeAuthority, false)
     assert.equal((await d.status()).resident, owner)
+    await assert.rejects(d.resident('hold', '--resident', id), refusal('resident-mismatch'))
+    await assert.rejects(d.resident('hold', '--resident', owner), refusal('resident-hold-unsupported'))
+    await assert.rejects(d.resident('release', '--resident', owner), refusal('resident-hold-unsupported'))
     await assert.rejects(d.attach(id), refusal('resident-mismatch'))
     const attached = await d.attach(owner)
     try {

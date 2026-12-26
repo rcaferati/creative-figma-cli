@@ -48,7 +48,7 @@ try {
     const policy = report.plan && report.digest ? proposalAuthorization(home(), report) : undefined
     const result = guidedResult(report, args, process.platform, policy)
     console.log(JSON.stringify(result, null, args[0] === 'author' ? undefined : 2))
-    if ((args[0] === 'reconcile' && report.status !== 'verified') || report.status === 'superseded') process.exitCode = 2
+    if ((args[0] === 'reconcile' && !['verified', 'not-executed'].includes(report.status)) || report.status === 'superseded') process.exitCode = 2
   } else {
     const job = parse(args)
     if (job.action === 'help') console.log(help)
@@ -72,6 +72,9 @@ try {
       ...(details.reason === 'browser-font-unavailable' && { guidance: browserHints['browser-font-unavailable'] }),
       next: 'creative-figma inspect --operation ' + details.operation }))
   } else console.error(JSON.stringify({ error: errorCode, ...fontFields(error),
+    ...(errorCode === 'pairing-deferred' && { status:'deferred', queued:false, userActionRequired:false }),
+    ...(['pair-start-interrupted','dispatch-interrupted','background-plugin-unconfirmed'].includes(errorCode) &&
+      { pairing:errorCode === 'pair-start-interrupted' ? 'not-sent' : 'unconfirmed', queued:false, userActionRequired:false }),
     next: browserHints[errorCode] ?? (error.missingFonts || error.failedFontLoad ? browserHints['browser-font-unavailable'] :
       process.argv[2] === 'setup' ? setupHint(errorCode) : hint(errorCode)) }))
   process.exitCode = 1

@@ -12,6 +12,7 @@ import { applyPromotion, previewPromotion } from '../src/promote.mjs'
 import { applyRevision, previewRevision } from '../src/revise.mjs'
 import { extendRounds, roundBases } from '../src/rounds.mjs'
 import { reconcileOperation } from '../src/recovery.mjs'
+import { inspect as journal, needsAttention } from '../src/journal.mjs'
 import { setup } from './support/drawing.mjs'
 
 // Use the same offline editor and independently saved receipts as explore.
@@ -37,6 +38,9 @@ test('a different round base requires its own unchanged live children and origin
   const { ctx, expected, inspect, figma, a } = await rounds(t, true)
   const [original, later, firstDraft] = figma.root.children
   assert.deepEqual(roundBases(ctx), [later.id])
+  // A lookalike with the same title, index prefix and layer IDs cannot
+  // enroll a historical receipt from outside a keyed document.
+  assert.deepEqual(roundBases({ ...ctx, documentHash: 'c'.repeat(64) }), [])
   figma.currentPage = firstDraft
   firstDraft.selection = [firstDraft.children[0]]
   const before = JSON.stringify(figma)
@@ -134,7 +138,7 @@ test('a verified later round permits an earlier review without issuing another g
 
 // Give the in-memory editor cloneable frames and one pixel whose opacity
 // follows the editable label. All receipts still come from the real observers.
-async function promotedRound(t) {
+async function promotedRound(t, { intervening = false, held = false } = {}) {
   const env = await setup(t)
   const { root, runtime, figma, input: { recipe, title } } = env
   const { createFrame, createText } = figma
@@ -159,7 +163,7 @@ async function promotedRound(t) {
       async exportAsync(options) {
         const blank = await exportAsync.call(this, options)
         const data = Buffer.alloc(49 * 8)
-        data[4] = Math.round(255 * this.children[0].opacity)
+        data[4] = held && this.parent.name === 'Selected' ? 192 : Math.round(255 * this.children[0].opacity)
         const body = Buffer.concat([Buffer.from('IDAT'), deflateSync(data)])
         const chunk = Buffer.alloc(body.length + 8)
         chunk.writeUInt32BE(body.length - 4)
@@ -181,14 +185,85 @@ async function promotedRound(t) {
   const edit = previewRevision(root, { from: derived.operation, baseline: basename(derived.directory),
     frame: frame.id, node: frame.children[0].id, property: 'opacity', value: 0.5 })
   const revision = await applyRevision(root, edit.plan.operation, () => grant(edit), runtime)
-  const promote = async newPage => {
+  const promote = async (newPage, hold = false) => {
     const proposal = await previewPromotion(root, { from: revision.operation, baseline: basename(revision.directory),
       frame: frame.id, newPage }, runtime)
-    return applyPromotion(root, proposal.plan.operation, () => grant(proposal), runtime)
+    const result = applyPromotion(root, proposal.plan.operation, () => grant(proposal), runtime)
+    if (!hold) return result
+    await assert.rejects(result, /promoted-unverified/)
+    return journal(root, proposal.plan.operation)
   }
-  const promoted = await promote('Selected')
-  return { ...env, original, derived, promoted, promote, derive }
+  const extra = intervening && await derive('Extra', original.frames[1].id)
+  const promoted = await promote('Selected', held)
+  return { ...env, original, derived, extra, promoted, promote, derive }
 }
+
+test('promoting an earlier round preserves both adjacent reviews and their separate registries', async t => {
+  const { root, original, derived, extra, promoted, runtime, driver, figma } =
+    await promotedRound(t, { intervening: true })
+  assert.equal(promoted.status, 'verified')
+  const before = JSON.stringify(figma.root)
+  for (const draft of [extra, original, derived]) {
+    const checked = await reconcileOperation(root, draft.operation, runtime)
+    assert.equal(checked.status, 'verified', checked.reason)
+    assert.deepEqual(loadPlan(root, draft.operation).registered, draft === derived ? [promoted.destination] : [])
+  }
+  assert.equal(JSON.stringify(figma.root), before)
+  assert.equal(driver.endpoints.filter(path => path === '/authorize').length, 5)
+  const stamp = figma.root.children.find(p => p.id === derived.pageId)
+  stamp.setPluginData('creative-figma-operation', randomUUID())
+  await assert.rejects(review(root, extra.operation, runtime), /index-changed/)
+})
+
+test('interleaved owners retain the verified prefix and cannot swap their new pages', async t => {
+  const { root, original, derived, promoted, derive, promote, runtime, figma } = await promotedRound(t)
+  const extra = await derive('Later', original.frames[1].id)
+  const second = await promote('Second')
+  const proposal = await previewPromotion(root, { from: original.operation, baseline: basename(original.directory),
+    frame: original.frames[1].id, newPage: 'Third' }, runtime)
+  const operation = proposal.plan.operation
+  const third = await applyPromotion(root, operation, () => ({ operation, approve: proposal.digest }), runtime)
+  assert.deepEqual(loadPlan(root, derived.operation).registered, [promoted.destination, second.destination])
+  assert.deepEqual(loadPlan(root, original.operation).registered, [third.destination])
+  for (const draft of [original, derived, extra]) {
+    assert.equal((await review(root, draft.operation, runtime)).status, 'verified')
+  }
+  const pages = figma.root.children
+  const key = 'creative-figma-promotion'
+  pages.at(-1).setPluginData(key, '')
+  await assert.rejects(review(root, original.operation, runtime), /index-changed/)
+  pages.at(-1).setPluginData(key, operation)
+  pages.splice(-2, 2, ...pages.slice(-2).reverse())
+  for (const draft of [original, derived, extra]) {
+    await assert.rejects(review(root, draft.operation, runtime), /index-changed/)
+  }
+})
+
+test('a held copy proves the new page exists without authorizing it or blocking a sibling edit', async t => {
+  const { root, original, derived, promoted, runtime, figma, driver, promote } =
+    await promotedRound(t, { held: true })
+  assert.equal(promoted.restriction, 'affected-designs')
+  for (const draft of [derived, original]) {
+    const checked = await reconcileOperation(root, draft.operation, runtime)
+    assert.equal(checked.status, 'verified', checked.reason)
+    assert(!needsAttention(journal(root, draft.operation)))
+    assert.deepEqual(loadPlan(root, draft.operation).registered, [])
+  }
+  await assert.rejects(promote('Another selection'), /pending-promotion/)
+  const target = figma.root.children.find(p => p.id === original.pageId).children[1]
+  const edit = previewRevision(root, { from: original.operation, baseline: basename(original.directory),
+    frame: target.id, node: target.children[0].id, property: 'opacity', value: 0.75 })
+  const operation = edit.plan.operation
+  const changed = await applyRevision(root, operation, () => ({ operation, approve: edit.digest }), runtime)
+  assert.equal(changed.status, 'verified')
+  assert.equal(target.children[0].opacity, 0.75)
+  assert.equal(journal(root, promoted.operation).restriction, 'affected-designs')
+  assert.equal(driver.endpoints.filter(path => path === '/authorize').length, 5)
+  const held = join(root, 'promotions', promoted.operation)
+  const pair = promoted.interruption.renderCheck
+  appendFileSync(join(held, pair[0].receipt, 'scope.json'), ' ')
+  await assert.rejects(review(root, original.operation, runtime), /index-changed/)
+})
 
 test('review the original two frames after deriving, revising and promoting a later frame', async t => {
   const { root, original, promoted, inspect, driver, figma } = await promotedRound(t)

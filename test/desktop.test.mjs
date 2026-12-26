@@ -7,7 +7,7 @@ import { setImmediate as tick, setTimeout as delay } from 'node:timers/promises'
 import { mkdtempSync, rmSync, writeFileSync, chmodSync, symlinkSync, readFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { health, importBridge, launch, setupTitle } from '../desktop/mac.mjs'
+import { health, importBridge, launch, restartHealth, setupTitle } from '../desktop/mac.mjs'
 import { compiledHelper } from '../desktop/swift-helper.mjs'
 import { initialize } from '../src/local.mjs'
 
@@ -233,6 +233,48 @@ for (const command of ['Read only', 'Pair']) {
 
 const backgroundTarget = { title: target.title, backgroundKey: target.fileKey }
 
+test('restart readiness requires a complete keyed current-Space check and a clean helper exit', async () => {
+  const invalid = desktop()
+  assert.equal((await restartHealth(target, invalid.runtime)).reason, 'invalid-target')
+  assert.equal(invalid.calls.length, 0)
+  const ready = {
+    ready: true, inactive: true, selected: true, registered: true, menuAvailable: true, menuBusy: false,
+    documentKey: 'matching', offSpace: false, reportingRequired: false, backgroundPairing: true, launchVerified: false
+  }
+  for (const [message, exit, expected] of [
+    [ready, 0, { ...ready, cache: 'hit' }],
+    [ready, 1, { ready: false, reason: 'helper-interrupted' }],
+    [{ ready: true }, 0, { ready: false, reason: 'invalid-health' }],
+    [{ ...ready, offSpace: true }, 0, { ready: false, reason: 'invalid-health' }],
+    ['READY matching', 0, { ready: false, reason: 'unexpected-helper-message' }],
+    ['ERROR reporting-restore-failed', 1, { ready: false, reason: 'reporting-restore-failed' }]
+  ]) {
+    const d = desktop()
+    const response = restartHealth(backgroundTarget, d.runtime)
+    await tick()
+    assert.deepEqual(d.calls[0].args, ['RestartHealth'])
+    d.send(typeof message === 'string' ? message : 'HEALTH ' + JSON.stringify(message))
+    d.finish(exit)
+    assert.deepEqual(await response, expected)
+    assert.deepEqual(d.writes, [JSON.stringify(backgroundTarget) + '\n'])
+  }
+})
+
+test('cancelling restart readiness signals EOF and waits for reporting cleanup', async () => {
+  const d = desktop()
+  const controller = new AbortController()
+  let settled = false
+  const response = restartHealth({ ...backgroundTarget, signal: controller.signal }, d.runtime)
+    .finally(() => { settled = true })
+  await tick()
+  controller.abort()
+  await tick()
+  assert.ok(d.ended())
+  assert.equal(settled, false)
+  d.finish()
+  assert.deepEqual(await response, { ready: false, reason: 'aborted' })
+})
+
 test('background targeting requires an explicit title and a separate key for Pair or its passive probe', async () => {
   const d = desktop()
   for (const invalid of [{ title: undefined }, { title: '' }, { title: ' ' }, { fileKey: 'Other' },
@@ -240,6 +282,7 @@ test('background targeting requires an explicit title and a separate key for Pai
     const options = { ...backgroundTarget, ...invalid }
     await assert.rejects(launch({ ...options, command: 'Pair', onReady() {} }, d.runtime), { code: 'invalid-target' })
     assert.equal((await health(options, d.runtime)).reason, 'invalid-target')
+    assert.equal((await restartHealth(options, d.runtime)).reason, 'invalid-target')
   }
   await assert.rejects(launch({ ...backgroundTarget, onReady() {} }, d.runtime), { code: 'invalid-target' })
   assert.equal(d.calls.length, 0)

@@ -16,12 +16,12 @@ const nodeId = id => typeof id === 'string' && id.length <= 512 && /^I?\d+:\d+(;
 // This checker uses the request supplied by the host. Frames and PNGs follow
 // that order. The page stacking order is a separate observation to compare
 // with the intended effect of the operation.
-export function verifyDrafts(request, result) {
+export function verifyDrafts(request, result, { destination = false } = {}) {
   fields(request, ['pageId', 'frameIds'])
   fields(result, ['pageId', 'pageName', 'order', 'frames'])
   const { pageId, frameIds } = request
   check(directId(pageId) && result.pageId === pageId && typeof result.pageName === 'string' &&
-    Array.isArray(frameIds) && frameIds.length > 0 && frameIds.length <= 8 && frameIds.every(directId),
+    Array.isArray(frameIds) && frameIds.length > 0 && frameIds.length <= (destination ? 24 : 8) && frameIds.every(directId),
     'Invalid draft scope')
   const wanted = new Set(frameIds)
   check(wanted.size === frameIds.length && !wanted.has(pageId) &&
@@ -36,7 +36,7 @@ export function verifyDrafts(request, result) {
     fields(frame, ['id', 'name', 'width', 'height', 'layers', 'png'])
     const { id, name, width, height, layers, png } = frame
     check(id === frameIds[index] && Array.isArray(layers) && layers.length &&
-      layers.length + types.size <= 10000, 'Invalid draft target or layer count')
+      layers.length <= 10000 && layers.length + types.size <= (destination ? 40000 : 10000), 'Invalid draft target or layer count')
     const root = layers[0]
     check(root?.type === 'FRAME' && name === root.name && width === root.width && height === root.height,
       'Draft metadata disagrees with root')
@@ -75,6 +75,9 @@ export function verifyDrafts(request, result) {
   for (const id of links) {
     check(!types.has(id) || types.get(id) === 'COMPONENT', 'Invalid draft component target')
   }
-  check(Buffer.byteLength(JSON.stringify(result)) <= 30 * 1024 * 1024, 'Draft evidence too large')
+  if (destination) for (const frame of result.frames) {
+    check(Buffer.byteLength(JSON.stringify(frame)) <= 30 * 1024 * 1024, 'Draft evidence too large')
+  }
+  check(Buffer.byteLength(JSON.stringify(result)) <= (destination ? 64 : 30) * 1024 * 1024, 'Draft evidence too large')
   return { data: { pageId, pageName: result.pageName, order: result.order, frames }, pngs }
 }

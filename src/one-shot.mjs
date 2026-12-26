@@ -2,6 +2,7 @@ import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { check } from './commands.mjs'
 import { fontFields } from './font-diagnostics.mjs'
+import { copyFields } from './verify-copy.mjs'
 import { digest, stageAuthor } from './local.mjs'
 import { checkpoint as retainCheckpoint } from './browser-proof.mjs'
 import { listen } from './receiver.mjs'
@@ -10,6 +11,8 @@ import { derivationTools } from '../bridge/derive.mjs'
 import { roundStamps } from '../bridge/rounds.mjs'
 import { checkDerivedParent, extendRounds, roundBases } from './rounds.mjs'
 import { checkClaims } from './derive-proof.mjs'
+import { transfer } from '../bridge/transfer.mjs'
+import { evidenceTransfer } from './evidence-transfer.mjs'
 import { oneShot, draw, inspect } from '../bridge/once.mjs'
 import { readers as stagedReaders } from '../bridge/readers.mjs'
 import { expectedRevision } from './layout-report.mjs'
@@ -18,7 +21,7 @@ import { capture, revise } from '../bridge/revise.mjs'
 import { promote, readPromotion, inspectPromotion } from '../bridge/promote.mjs'
 
 const secret = () => randomBytes(32).toString('hex')
-const blockedReasons = ['index-changed', 'browser-font-unavailable', 'context-changed', 'stale-baseline', 'destination-exists', 'placement-failed', 'payload-too-large',
+const blockedReasons = ['index-changed', 'browser-font-unavailable', 'context-changed', 'stale-baseline', 'permit-expired', 'destination-exists', 'placement-failed', 'payload-too-large',
   'wrong-draft', 'invalid-draft-frames', 'invalid-order', 'draft-changed', 'reference-changed',
   'stale-target', 'locked-target', 'unsafe-target', 'invalid-destination', 'destination-changed',
   'invalid-derivation', 'stale-source', 'placement-uncertain',
@@ -37,7 +40,9 @@ export const validStage = value => stages.has(value)
 // A diagnostic has no bearing on whether a write took effect.
 export function diagnosticFields(error) {
   const { stage, role } = error ?? {}
-  return { ...fontFields(error), ...(validStage(stage) ? { stage } : {}),
+  return { ...fontFields(error),
+    ...((error?.reason ?? error?.message) === 'copy-layer-mismatch' && copyFields(error.copyMismatch)),
+    ...(validStage(stage) ? { stage } : {}),
     ...(role === 'writer' || role === 'observer' ? { role } : {}) }
 }
 const encode = job => JSON.stringify(job).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
@@ -63,7 +68,7 @@ export function bundle(job, source, browser = false) {
       : '(f,j,s,p,c) => (' + capture + ')(f,j,c,' + observe + ',' + inspectDrafts + ')'
   }
   return '(' + oneShot + ')(figma,JSON.parse(' + encode(encode(job)) + '),' + observe + ',' + task +
-    ',' + encode(blockedReasons) + ',' + roundStamps + (browser ? ',transport' : '') + ')\n'
+    ',' + encode(blockedReasons) + ',' + roundStamps + ',' + transfer + (browser ? ',transport' : '') + ')\n'
 }
 
 async function readBody(req) {
@@ -77,8 +82,27 @@ async function readBody(req) {
   return JSON.parse(Buffer.concat(parts).toString('utf8'))
 }
 
-function checkState(ctx, state, newPage, destination) {
+// Page labels outside the dependency set may change between sessions.
+// Keep page IDs, order, pinned names and *all* titles during a write exact.
+export function checkedIndex(ctx, actual) {
+  const { index, plan } = ctx
+  if ((!ctx.documentHash && !plan.binding) || !Array.isArray(actual?.pages)) return actual
+  const ids = new Set([index.pageId, plan.pageId, plan.destination?.id,
+    ...(plan.sources ?? []).map(pin => pin.path[0].id), ...(ctx.registered ?? []).map(p => p.id)])
+  const names = new Set([plan.page, plan.destination?.name, ...index.pages.filter(p => ids.has(p.id)).map(p => p.name),
+    ...(ctx.registered ?? []).map(p => p.name)])
+  const pages = actual.pages.map((page, i) => {
+    const saved = index.pages[i]
+    if (!saved || saved.id !== page?.id || ids.has(page.id) || names.has(page.name) || names.has(saved.name) ||
+        typeof page.name !== 'string' || !page.name.length) return page
+    return { ...page, name: saved.name }
+  })
+  return { ...actual, pages }
+}
+
+function checkState(ctx, state, newPage, destination, reviewRequest) {
   check(equal(state?.reference, ctx.reference), 'reference-changed')
+  state = { ...state, index: checkedIndex(ctx, state.index) }
   const expected = structuredClone(ctx.index)
   if (newPage) expected.pages.push({ id: newPage, name: ctx.plan.page })
   if (newPage && ctx.registered) expected.pages.push(...ctx.registered)
@@ -88,7 +112,7 @@ function checkState(ctx, state, newPage, destination) {
     expected.pages.push({ id: destination.id, name: destination.name })
   }
   if (newPage && state.index?.pages?.length > expected.pages.length) {
-    extendRounds(ctx, state, expected, newPage)
+    extendRounds(ctx, state, expected, newPage, reviewRequest)
   } else if (ctx.plan.derive && ctx.plan.parentOperation) {
     checkDerivedParent(ctx, state)
   }
@@ -133,12 +157,13 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
     check(ctx.instance, 'browser-target-required')
   }
   const privateProof = !!(plan.binding && write && !revision)
-  let proofHash
+  let proofHash, refusal, writerPages
   const deferred = write && typeof grant === 'function'
   const split = link?.resident && !write && plan.action === 'explore' && request?.frameIds?.length > 2
   const images = []
   let transferred = 0, discarded = 0
   check(!write || deferred === !link, 'invalid-task')
+  let runner, turn = 0, finished = false
   let staged, detached = false, baseline, decision, poll = 0, waiting = false
   const approval = new AbortController()
   if (link) check(!driver && (source ? link.recipeHash === plan.recipeHash && link.stagedSource === source : request), 'invalid-task')
@@ -172,6 +197,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
     check(phase === expected, 'unexpected-bridge-message')
   }
   step('listen')
+  const assemble = evidenceTransfer()
   const receive = async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Creative-Figma')
@@ -184,7 +210,8 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
       if (!res.writableEnded) fail(new Error('bridge-disconnected'))
     })
     try {
-      const data = await readBody(req)
+      const { body: data, received } = assemble(req.url, await readBody(req), phase)
+      if (received) return reply({ received })
       if (link?.resident && !write && req.url === '/view-moved') {
         active('bound')
         check(equal(data, {}), 'unexpected-bridge-message')
@@ -213,6 +240,13 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         images.push(png)
         link.progress(images.length, request.frameIds.length)
         return reply({ accepted:id })
+      }
+      if (write && req.url === '/refuse') {
+        active('issued')
+        check(refusal && equal(data, { operation: plan.operation, refusal }), 'unexpected-bridge-message')
+        phase = 'refused'
+        once(dir, 'refusal.json', { operation: plan.operation, digest: ctx.digest, refusal, at: stamp() })
+        return reply({ refused: true })
       }
       if (req.url === '/blocked') {
         // The host owns the role. Ignore any unrecognized label and preserve
@@ -297,6 +331,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         step('authorize')
         checkState(ctx, data, request?.pageId)
         if (deferred) check(baseline === digest(JSON.stringify(data)), 'stale-baseline')
+        writerPages = data.index.pages
         const before = prepare ? prepare(data.before) : undefined
         if (link) link.check(ctx)
         else if (!detached) await desktop.checkContext()
@@ -306,12 +341,31 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         // Persist before replying. After this point a lost response cannot
         // prove the absence of a write, even if a later read sees no page.
         const checkpoint = source || privateProof ? randomUUID() : undefined
+        refusal = randomUUID()
         once(dir, 'issued.json', { at: stamp(), operation: plan.operation, deadline: until, before, checkpoint,
+          refusal,
+          ...(link?.documentResident === true && !plan.binding && (revision || promotion) && { documentResident: true }),
           ...(plan.binding && { binding: plan.binding, instance: ctx.instance }) })
         phase = 'issued'
         step('wait-for-result')
-        return reply({ operation: plan.operation, deadline: until, checkpoint })
+        return reply({ operation: plan.operation, deadline: until, checkpoint, refusal })
       }
+      // This channel exists only after a single-use permit and only for
+      // the exact drawing. A duplicate or crossed batch can never be replayed.
+      if (runner && req.url === '/recipe') {
+        active('issued')
+        check(!finished && data?.seq === turn && Object.keys(data).length === 2 &&
+          (turn === 0 ? data.response === null : data.response && typeof data.response === 'object'), 'invalid-task')
+        phase = 'executing'
+        link.check(ctx)
+        const batch = await runner.turn(data.response)
+        active('executing')
+        link.check(ctx)
+        finished = !!batch.frames
+        phase = 'issued'
+        return reply({ seq:turn++, ...batch })
+      }
+      if (runner) check(finished, 'invalid-task')
       const witnessing = privateProof && req.url === '/checkpoint'
       active(!write ? 'bound' : privateProof && !witnessing ? 'witnessed' : 'issued')
       check(witnessing || req.url === '/complete', 'unexpected-bridge-message')
@@ -342,10 +396,13 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
           copies.every(c => /^\d+:\d+$/.test(c.copy)) && new Set(copies.map(c => c.copy)).size === copies.length,
         'promotion-unconfirmed')
       }
+      if (write) check(equal(data.state?.index?.pages?.slice(0, writerPages.length), writerPages), 'index-changed')
       if (link && !write && request?.observe) {
         check(data.state === null && plan.action === 'explore', 'invalid-task')
       } else checkState(ctx, data.state, source || discovery ? data.result.pageId : request.pageId,
-        promotion ? data.result.destination : undefined)
+        promotion ? data.result.destination : undefined,
+        !write && plan.action === 'explore' ? (discovery && !data.result.missing
+          ? { pageId: data.result.pageId, frameIds: data.result.frameIds } : request) : undefined)
       if (revision || promotion) {
         const view = write ? data.view : promotion ? data.result.source.view : data.result.view
         check(data.state.index.pages.some(page => page.id === view?.page), 'invalid-view')
@@ -362,6 +419,14 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
       if (privateProof) check(proofHash === digest(JSON.stringify(data)), 'draft-checkpoint-invalid')
       if (write && (revision || promotion)) recordWriterView(ctx, data.result, data.view)
       if (write) once(dir, promotion ? 'promoted.json' : revision ? 'changed.json' : 'created.json', data.result)
+      if (discovery && data.result.missing && request.checkpoint) {
+        // Only this host-checked read can supply a negative witness. A writer
+        // reply, a timeout and a missing marker can never create it.
+        const index = checkedIndex(ctx, data.state.index)
+        ctx.absence = { missing: true, checkpoint: request.checkpoint,
+          index: digest(JSON.stringify(index)),
+          reference: data.state.reference === null ? null : digest(JSON.stringify(data.state.reference)) }
+      }
       if (link) link.complete()
       phase = 'complete'
       reply({})
@@ -389,6 +454,12 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
     signal?.throwIfAborted()
     if (link) {
       link.check(ctx)
+      if (source && link.documentResident) {
+        const { createRuntime } = await import('./recipe-runtime.mjs')
+        runner = await createRuntime(source, plan.options,
+          plan.sources?.map(pin => pin.target) ?? (plan.referenceId ? [plan.referenceId] : []), !!plan.derive)
+        signal?.throwIfAborted()
+      }
       phase = 'bound'
       step(write ? 'wait-for-task' : 'observe')
       deadline(split ? 180000 : 90000)
@@ -408,6 +479,10 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         phase = 'armed'
         step('wait-for-claim')
         deadline(35000)
+        if (!write && staged.assertCurrent) return () => {
+          active('armed')
+          staged.assertCurrent()
+        }
       }
     })
     started.resolve()
@@ -419,6 +494,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
     throw error ?? e
   } finally {
     clearTimeout(timer)
+    runner?.close()
     if (phase === 'complete') step('cleanup')
     phase = 'closed'
     signal?.removeEventListener('abort', abort)

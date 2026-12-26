@@ -27,6 +27,20 @@ test('only fixed diagnostic labels reach operation summaries', () => {
     { stage: 'load-page', role: 'writer' })
 })
 
+test('copy diagnostics accept only bounded IDs, layer index and a known field', () => {
+  const detail = { source: 'I1:2;3:4', copy: 'I9:2;3:4', index: 2, property: 'segments' }
+  const sanitize = (overrides, reason = 'copy-layer-mismatch') => diagnosticFields({
+    reason, copyMismatch: { ...detail, value: 'private', ...overrides }
+  })
+  assert.deepEqual(sanitize({}), { copyMismatch: detail })
+  assert.deepEqual(sanitize({}, 'plugin-task-failed'), {})
+  for (const invalid of [
+    { source: 'private' }, { copy: detail.source }, { copy: '1:2;private' },
+    { copy: '1'.repeat(512) + ':2' }, { index: -1 }, { index: 10000 }, { index: 0.5 },
+    { property: 'constructor' }, { property: 'segments.private' }, { property: ['name'] }
+  ]) assert.deepEqual(sanitize(invalid), {})
+})
+
 function unavailable() { throw Error('sensitive-error-detail') }
 for (const stage of ['create-page', 'initialize-page', 'load-page', 'run-recipe',
   'validate-draft', 'finalizing-draft']) {

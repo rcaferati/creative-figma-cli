@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { backgroundBinding, check } from './commands.mjs'
-import { privateDir } from './local.mjs'
-import { inspect, viewportBaseline } from './journal.mjs'
+import { digest, privateDir } from './local.mjs'
+import { inspect, needsAttention, viewportBaseline } from './journal.mjs'
 import { kinds, failureFields } from './outcomes.mjs'
 import { once, stamp } from './plan.mjs'
 import { retryingObserver } from './session.mjs'
@@ -31,6 +31,8 @@ async function observe(root, operation, { driver, number, codeFromEditor, signal
   check(row.action && row.status !== 'damaged', row.reason)
   if (expected) check(row.action === expected, 'wrong-operation-kind')
   check(row.issued, 'operation-not-issued')
+  if (row.status === 'not-executed') return { operation, action: row.action, status: row.status,
+    execution: row.execution, replayed: false, next: row.next }
   const { action, acknowledged } = row
   // Do not compare today's editor with an obsolete target or record a
   // fictitious verification. The operator can explicitly read the successor.
@@ -57,11 +59,23 @@ async function observe(root, operation, { driver, number, codeFromEditor, signal
       error.operationFailure = record
       throw error
     }
+    if (row.status === 'verified') {
+      const current = inspect(root, operation)
+      if (current.observation === 'unavailable' && !needsAttention(current)) {
+        return { ...record, action, acknowledged, status: 'observation-unavailable', previouslyVerified: true,
+          verifiedAt: current.verifiedAt, next: current.next }
+      }
+    }
     return { ...record, action, acknowledged, previouslyVerified: row.status === 'verified',
       next: 'creative-figma inspect --operation ' + operation }
   }
+  if (report.status === 'not-executed') return report
+  // A successful recheck must point to its own independently verified
+  // observation, even when a promotion retains an earlier durable receipt.
   once(dir, attempt, { operation, at: stamp(), status: 'verified',
+    receipt: basename(report.directory), receiptHash: digest(JSON.stringify(report)),
     ...(report.pageChangedSinceWrite && { pageChangedSinceWrite: true }),
+    ...(report.selectionChangedSinceWrite && { selectionChangedSinceWrite: true }),
     ...(report.viewportChangedSinceWrite && { viewportChangedSinceWrite: true }) })
   return report
 }

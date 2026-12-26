@@ -7,6 +7,7 @@ import { receiver } from './receiver.mjs'
 import { openSocket, reason } from './socket.mjs'
 import { readiness } from './browser-home.mjs'
 import { verify } from './verify.mjs'
+import { canAttemptPairing, pairingBudget, pairingBusy, waitForPairing } from './pair-readiness.mjs'
 
 const limit = 4
 const idleMs = 15000
@@ -14,26 +15,51 @@ const pairMs = 60000
 const transient = new Set(['editor-not-ready', 'menu-busy', 'figma-foreground'])
 const wrapped = new WeakSet()
 
-// Keep one listener and one task. Until onReady, the native helper has not
-// armed the plugin. After that boundary even a lost launch reply is final.
+// One listener, one staged entry. A positive refusal BEFORE the final native
+// Pair action can reuse that entry only while it remains intact and unclaimed.
+// A lost reply or any uncertainty about the press is terminal.
 export function retryingObserver(driver) {
   if (!driver || driver.instance || wrapped.has(driver)) return driver
   const observer = { ...driver, async launch(options) {
     const { backgroundKey, write, command, signal, onReady } = options
     if (!backgroundKey || write !== false || command !== 'Pair') return driver.launch(options)
     const waits = [400, 1200]
-    let armed = false
-    const request = { ...options, onReady(info) {
-      armed = true
-      return onReady(info)
-    } }
+    let armed = false, budget, checkStage, identity
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted()
+      let ready = false
+      const request = { ...options, onReady(info) {
+        check(!ready, 'unexpected-helper-message')
+        ready = true
+        if (armed) {
+          check(identity && identity === info?.documentKey, 'document-mismatch')
+          checkStage()
+          return checkStage
+        }
+        armed = true
+        identity = info?.documentKey
+        checkStage = onReady(info)
+        return checkStage
+      } }
       try { return await driver.launch(request) }
       catch (error) {
-        if (armed || attempt === waits.length || !transient.has(reason(error))) throw error
-        await delay(waits[attempt], undefined, { signal })
-        if (armed) throw error
+        const code = reason(error)
+        const unsent = code === 'pair-start-interrupted'
+        if (!unsent && (armed || !transient.has(code))) throw error
+        if (unsent) {
+          if (!driver.health || (armed && typeof checkStage !== 'function')) throw error
+          if (armed) checkStage()
+        }
+        if ((unsent || pairingBusy(code)) && driver.health) {
+          if (attempt === waits.length) throw Error('pairing-deferred')
+          budget ??= pairingBudget()
+          const health = await waitForPairing(driver, options, { reason:code }, budget)
+          check(canAttemptPairing(health), health.reason || 'editor-not-ready')
+        } else {
+          if (attempt === waits.length) throw error
+          await delay(waits[attempt], undefined, { signal })
+        }
+        if (armed) checkStage()
       }
     }
   } }
@@ -234,7 +260,7 @@ async function session(job, {
       ...(autoReader ? {title:job.target.title} : job.target), ...(paths.binding && { reader: true }),
       ...(backgroundKey && { backgroundKey, write: false }),
       command: wire.action === 'pair' ? 'Pair' : 'Read only', signal: controller.signal,
-      onReady: ({ documentKey }) => { active(); channel.arm(documentKey) }
+      onReady: ({ documentKey }) => { active(); return channel.arm(documentKey) }
     })
     desktop.closed.then(() => {
       if (!closing && !releasing) interrupt(new Error('desktop-context-lost'))

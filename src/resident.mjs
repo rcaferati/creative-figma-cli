@@ -11,19 +11,20 @@ import { reuse } from './socket.mjs'
 
 function request([action, ...args]) {
   const flags = {
-    start: ['from', 'background-key'], status: [], attach: ['resident', 'from'], stop: ['resident']
+    start: ['from', 'background-key', 'document'], status: [], attach: ['resident', 'from'], stop: ['resident'],
+    hold: ['resident'], release: ['resident']
   }
   check(Object.hasOwn(flags, action), 'invalid-resident-command')
   const { values, tokens } = parseArgs({ args, tokens: true, allowPositionals: false,
-    options: Object.fromEntries(flags[action].map(name => [name, { type: 'string' }])) })
+    options: Object.fromEntries(flags[action].map(name => [name, { type:name === 'document' ? 'boolean' : 'string' }])) })
   check(tokens.every(t => t.kind === 'option') && Object.keys(values).length === tokens.length, 'unexpected-options')
   const { from, resident } = values
   if (action === 'status') return { action }
   if (action !== 'start') check(uuid(resident), 'invalid-resident')
-  if (action === 'stop') return { action, resident }
+  if (['stop','hold','release'].includes(action)) return { action, resident }
   check(uuid(from), 'invalid-operation')
   if (action === 'attach') return { action, resident, from }
-  return { action, from, ...backgroundBinding(values['background-key']) }
+  return { action, from, ...(values.document && {document:true}), ...backgroundBinding(values['background-key']) }
 }
 
 // Only start can fork. Keep the target and the optional one-time challenge
@@ -91,9 +92,16 @@ export async function residentCommand(args) {
   const job = request(args)
   if (job.action === 'start' && browserHome(home())) {
     check(!job.backgroundKey, 'unexpected-options')
-    return browserRequest(home(), { action: 'resident', from: job.from })
+    return browserRequest(home(), { action:job.document ? 'document' : 'resident', from:job.from })
   }
-  if (job.action === 'start') return start(job)
+  if (job.action === 'start') {
+    if (job.document) {
+      check(job.backgroundKey, 'pairing-required')
+      delete job.document
+      job.managed = true
+    }
+    return start(job)
+  }
   let socket
   try { socket = paths(home()).socket + '.r' } catch (error) {
     if (error.code !== 'ENOENT') throw error

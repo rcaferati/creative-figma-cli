@@ -94,7 +94,7 @@ function vectorFrame(prefix, x = 0) {
   return result
 }
 
-test('only promotion with matching PNG bytes can account for rounded vector ink', () => {
+test('only promotion with matching decoded pixels can account for rounded vector ink', () => {
   const source = vectorFrame(1)
   const copy = vectorFrame(2)
   const mapping = verifyCopy(source, copy, origin)
@@ -114,6 +114,8 @@ test('only promotion with matching PNG bytes can account for rounded vector ink'
   assert.deepEqual([source, copy], initial)
   assert.throws(() => verifyCopy(source, copy, origin), /copy-/)
   assert.throws(() => verifyCopiedTree(source, copy, { ...origin, parent: null }), /copy-/)
+  assert.deepEqual(verifyRenderedCopy(source, copy, origin, png, annotated), { mapping, rounded: ['1:3'], pixels })
+  annotated[annotated.length - 18] ^= 1
   assert.throws(() => verifyRenderedCopy(source, copy, origin, png, annotated), /copy-/)
   copy.layers[1].mainComponentId = '9:4'
   assert.throws(() => verifyRenderedCopy(source, copy, origin, png, png), /copy-/)

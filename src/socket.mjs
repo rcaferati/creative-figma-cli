@@ -182,5 +182,12 @@ export async function reuse(path, job, limits) {
     }
     check(reply.result && typeof reply.result === 'object', 'invalid-reader-response')
     return reply.result
+  } catch (error) {
+    // The listener can unlink between connect and write. Only a passive
+    // status query can treat a confirmed missing Unix socket as absent.
+    if (!secure && job.action === 'status' &&
+        (['EPIPE','ECONNRESET'].includes(error.code) || error.message === 'reader-disconnected') &&
+        !stat(path)) return null
+    throw error
   } finally { socket.destroy() }
 }

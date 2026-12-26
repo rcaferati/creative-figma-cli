@@ -6,6 +6,8 @@ import { check } from './commands.mjs'
 import { digest } from './local.mjs'
 import { derivationReview } from './derivation-history.mjs'
 import { checkClaims, derivationSummary } from './derive-proof.mjs'
+import { resolveReturned } from './non-execution.mjs'
+import { recordInkReview } from './ink-review.mjs'
 import { dispatch } from './one-shot.mjs'
 import { loadPlan, once, read, sourceSummary, stamp, uuid } from './plan.mjs'
 import { verifyDrafts } from './verify-drafts.mjs'
@@ -35,7 +37,18 @@ function saveReview(ctx, draft, result, recovered) {
   const { operation } = ctx.plan
   const { data, pngs } = verifyDrafts({ pageId, frameIds }, result)
   check(data.pageName === ctx.plan.page && equal(data.order, order), 'draft-changed')
-  const { proof, derivedAfter } = ctx.plan.derive ? derivationReview(ctx, draft, data, { find: true }) : {}
+  let proof, derivedAfter
+  if (ctx.plan.derive) {
+    try {
+      ({ proof, derivedAfter } = derivationReview(ctx, draft, data, { find: true }))
+    } catch (error) {
+      if (error.message === 'copy-bounds-mismatch' && existsSync(join(ctx.dir, 'created.json'))) {
+        try { error.inkCapture = recordInkReview(ctx, draft, result, data) }
+        catch { /* An incomplete or mixed failure retains the full hold. */ }
+      }
+      throw error
+    }
+  }
   const directory = join(ctx.dir, 'review-' + randomUUID())
   mkdirSync(directory, { mode: 0o700 })
   const files = {}
@@ -69,6 +82,20 @@ function observe(ctx, runtime, request) {
 }
 
 export async function review(root, operation, runtime) {
+  try { return await observeDraft(root, operation, runtime) }
+  catch (first) {
+    if (!first.inkCapture) throw first
+    // A second independent observer only. No recipe, grant or retry of the writer.
+    try { return await observeDraft(root, operation, runtime) }
+    catch (second) {
+      if (second.inkCapture) second.inkReview = [first.inkCapture, second.inkCapture]
+      else throw first
+      throw second
+    }
+  }
+}
+
+async function observeDraft(root, operation, runtime) {
   const ctx = loadPlan(root, operation)
   const draft = creation(ctx)
   if (draft.checkpoint || ctx.plan.binding) return discover(ctx, runtime, draft)
@@ -77,7 +104,7 @@ export async function review(root, operation, runtime) {
     const permit = read(join(ctx.dir, 'issued.json'))
     check(permit.operation === operation && uuid(permit.checkpoint) && result.checkpoint === permit.checkpoint &&
       equal(draft.derivations, result.derivations), 'draft-checkpoint-invalid')
-    return saveReview(ctx, draft, result.draft)
+    return saveReview(ctx, { ...draft, checkpoint: permit.checkpoint }, result.draft)
   }
   return saveReview(ctx, draft, result)
 }
@@ -93,11 +120,24 @@ export async function reconcileDraft(root, operation, runtime) {
 async function discover(ctx, runtime, prior) {
   const { operation } = ctx.plan
   const { checkpoint } = read(join(ctx.dir, 'issued.json'))
-  if (ctx.plan.binding) check(existsSync(join(ctx.dir, 'browser-proof.json')), 'draft-checkpoint-missing')
+  const returned = !prior && existsSync(join(ctx.dir, 'refusal.json'))
+  if (ctx.plan.binding && !returned) check(existsSync(join(ctx.dir, 'browser-proof.json')), 'draft-checkpoint-missing')
   // Old permits can support a negative observation, never automatic adoption
   // of a page that merely looks like a completed draft.
   const result = await observe(ctx, runtime, { discover: true, checkpoint,
     reverse: Boolean(ctx.plan.options.reverse) })
+  if (returned) {
+    check(equal(result, { missing: true }), 'conflicting-creation')
+    check(equal(ctx.absence, { missing: true, checkpoint, index: ctx.plan.indexHash,
+      reference: ctx.plan.referenceHash }), 'stale-baseline')
+    const path = join(ctx.dir, 'absence.json')
+    if (!existsSync(path)) once(ctx.dir, 'absence.json', {
+      operation, at: stamp(), observation: ctx.absence, binding: ctx.plan.binding,
+      instance: ctx.plan.binding ? ctx.instance : null,
+      permit: digest(JSON.stringify(read(join(ctx.dir, 'issued.json'))))
+    })
+    return resolveReturned(ctx, ctx.absence)
+  }
   check(!result.missing, 'draft-not-found')
   check(uuid(checkpoint) && result.checkpoint === checkpoint, 'draft-checkpoint-invalid')
   const { pageId, frameIds, order, draft } = result

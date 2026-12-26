@@ -10,11 +10,32 @@ import { initialize, ready } from '../src/local.mjs'
 import { prepareExplore } from '../src/explore.mjs'
 import { context } from '../src/context.mjs'
 import { recheck } from '../src/recovery.mjs'
-import { guidedResult, onboarding, resolveRecipe } from '../src/onboarding.mjs'
+import { guidedResult, hint, onboarding, resolveRecipe } from '../src/onboarding.mjs'
 import { read } from '../src/plan.mjs'
 import { start } from '../src/session.mjs'
 import { run } from '../src/main.mjs'
 import { parse } from '../src/commands.mjs'
+
+test('the guide distinguishes a viewed draft from a conflicting edit', () => {
+  assert.match(onboarding().editing, /Never ask the user to switch pages/)
+  assert.match(hint('wrong-draft'), /draft ID and ownership/)
+  assert.match(hint('wrong-draft'), /Never ask the user to switch pages/)
+  assert.match(hint('stale-target'), /Preserve concurrent edits/)
+})
+
+test('the Desktop guide keeps recipe changes separate from cold pairing and authorization', () => {
+  const { desktop } = onboarding('darwin')
+  assert.match(desktop.rounds, /new recipe.*earlier rounds.*without another pairing/)
+  assert.match(desktop.rounds, /own proposal, permit and verification/)
+  assert.equal(desktop.hold, 'creative-figma resident hold --resident UUID')
+  assert.equal(desktop.release, 'creative-figma resident release --resident UUID')
+  assert.match(desktop.creativeSession, /creativeHoldUntil.*10 minutes.*no write authority/)
+  assert.match(hint('resident-hold-unsupported'), /managed Desktop resident/)
+  for (const error of ['failed', 'timeout', 'stalled', 'limit']) {
+    assert.match(hint('recipe-runtime-' + error), /read-only.*Never switch executors automatically or replay/)
+  }
+  assert.doesNotMatch(JSON.stringify(onboarding('win32')), /resident hold|resident release/)
+})
 
 test('the Windows guide starts on the browser path and uses the npm command shim', () => {
   const windows = onboarding('win32')

@@ -9,7 +9,7 @@ import { applyRevision, previewRevision } from '../src/revise.mjs'
 import { applyPromotion, previewPromotion, promotionStatus, reconcile } from '../src/promote.mjs'
 import { runReadyWrite } from '../src/ready-write.mjs'
 import { reconcileOperation } from '../src/recovery.mjs'
-import { inspect, status as journalStatus } from '../src/journal.mjs'
+import { inspect, pendingProposal, status as journalStatus } from '../src/journal.mjs'
 import { ready, stageEntry } from '../src/local.mjs'
 
 // A text-dependent pixel exercises the real revision and PNG comparison paths.
@@ -142,6 +142,56 @@ async function draft(t, { reverse = false, blank = false, multi = false } = {}) 
 const fresh = { newPage: 'New approvals' }
 const existing = { destination: '2:1' }
 
+test('rechecks pin copied text layer IDs at the original zoom and after navigation', async t => {
+  const d = await draft(t)
+  const op = await d.propose(existing)
+  const original = await op.apply()
+  const text = d.clones[0].children[0]
+  const id = text.id
+  text.id = '953:94156'
+  for (const zoom of [d.figma.viewport.zoom, d.figma.viewport.zoom + 1]) {
+    d.figma.viewport.zoom = zoom
+    const mismatch = await reconcileOperation(d.root, op.id, d.runtime)
+    assert.equal(mismatch.status, 'promoted-unverified')
+    assert.equal(mismatch.reason, 'protected-state-changed')
+    assert.equal(op.status().attention, true)
+  }
+  text.id = id
+  const restored = await reconcileOperation(d.root, op.id, d.runtime)
+  assert.equal(restored.status, 'verified')
+  assert.deepEqual(restored.copies, original.copies)
+  assert.equal(op.status().attention, false)
+  assert.equal(d.clones.length, 1)
+  assert.equal(d.permits(), 1)
+})
+
+for (const target of [fresh, existing]) {
+  test('only a verified duplicate promotion releases the hold for ' + (target.newPage || target.destination), async t => {
+    const d = await draft(t)
+    const old = await d.propose(target)
+    const newer = await d.propose(target)
+    const pending = () => pendingProposal(d.root, d.review.operation)
+    assert.equal(pending(), true)
+    assert.equal((await newer.apply()).status, 'verified')
+    assert.equal(pending(), false)
+    assert.equal(old.has('issued'), false)
+    assert.equal(d.permits(), 1)
+    assert.equal(d.clones.length, 1)
+  })
+}
+
+for (const difference of ['destination', 'source']) {
+  test('a different promotion ' + difference + ' remains protected', async t => {
+    const d = await draft(t)
+    if (difference === 'destination') await d.propose(fresh)
+    else await d.propose(existing, d.chart.id)
+    const replacement = await d.propose(existing)
+    await replacement.apply()
+    assert.equal(pendingProposal(d.root, d.review.operation), true)
+    assert.equal(d.permits(), 1)
+  })
+}
+
 test('a verified promotion can be read on the destination or the source draft without another copy', async t => {
   const d = await draft(t)
   const op = await d.propose(existing)
@@ -161,16 +211,65 @@ test('a verified promotion can be read on the destination or the source draft wi
   assert.equal(d.permits(), 1)
 })
 
-test('an existing visible destination is available for read-only review and refuses a write', async t => {
+for (const [view, target] of [['source', fresh], ['source', existing], ['destination', existing]]) {
+  test('promote to a ' + (target === fresh ? 'new' : 'reviewed') +
+    ' page while viewing the ' + view + ' without changing selection or camera', async t => {
+    const d = await draft(t)
+    const visible = view === 'source' ? d.page : d.approved
+    const selected = view === 'source' ? d.cover : d.previous
+    d.figma.currentPage = visible
+    visible.selection = [selected]
+    visible.loadAsync = async () => assert.fail('the visible page is already loaded')
+    d.figma.viewport.zoom = 1.5
+    const camera = structuredClone(d.figma.viewport)
+    const protectedContent = () => JSON.stringify([d.page.children, d.previous])
+    const before = protectedContent()
+    const op = await d.propose(target, d.chart.id + ',' + d.cover.id)
+    const receipt = await op.apply()
+    assert.equal(receipt.status, 'verified')
+    assert.equal(receipt.viewUnchanged, true)
+    assert.deepEqual(receipt.copies.map(c => c.source), [d.chart.id, d.cover.id])
+    assert.equal(receipt.previousEntries, target === fresh ? 0 : 1)
+    assert.deepEqual(d.roles.slice(-2), ['writer', 'observer'])
+    assert.equal(d.figma.currentPage, visible)
+    assert.deepEqual(visible.selection, [selected])
+    assert.deepEqual(d.figma.viewport, camera)
+    assert.equal(protectedContent(), before)
+    assert.equal(d.clones.length, 2)
+    assert.equal(d.permits(), 1)
+  })
+}
+
+test('promotion from the active draft never reparents an existing frame returned by clone', async t => {
+  const d = await draft(t)
+  d.figma.currentPage = d.page
+  d.page.selection = [d.chart]
+  d.cover.clone = () => d.chart
+  const before = d.protectedState()
+  const op = await d.propose(existing)
+  await assert.rejects(op.apply(), /write-unresolved/)
+  assert.equal(d.protectedState(), before)
+  assert.deepEqual(d.approved.children, [d.previous])
+  assert.equal(d.clones.length, 0)
+  assert.equal(d.permits(), 1)
+  await assert.rejects(op.apply(), /operation-already-used/)
+})
+
+test('a change of selection during placement stops the next copy without moving the view back', async t => {
   const d = await draft(t)
   d.figma.currentPage = d.approved
   d.approved.selection = [d.previous]
-  const before = d.protectedState()
-  const op = await d.propose(existing)
-  await assert.rejects(op.apply(), /invalid-destination/)
-  assert.equal(d.protectedState(), before)
-  assert.equal(d.clones.length, 0)
-  assert.equal(d.permits(), 0)
+  const op = await d.propose(existing, d.chart.id + ',' + d.cover.id)
+  d.approved.appendChild = function (copy) {
+    appendChild.call(this, copy)
+    this.selection = []
+  }
+  await assert.rejects(op.apply(), /write-unresolved/)
+  assert.deepEqual(d.approved.selection, [])
+  assert.deepEqual(d.approved.children, [d.previous, d.clones[0]])
+  await assert.rejects(op.apply(), /operation-already-used/)
+  assert.equal(d.clones.length, 1)
+  assert.equal(d.permits(), 1)
 })
 
 for (const target of [fresh, existing]) {
@@ -333,7 +432,7 @@ test('local promotion status flags the newest failed observation until a read co
   assert.equal(d.permits(), 1)
 })
 
-test('viewport drift does not excuse changed selection, observer movement or edits to an approved copy', async t => {
+test('selection between checks is independent of movement during observation or edits to a copy', async t => {
   const d = await draft(t)
   const op = await d.propose(existing)
   const original = await op.apply()
@@ -341,7 +440,10 @@ test('viewport drift does not excuse changed selection, observer movement or edi
   d.figma.viewport.center.y += 150
   const selection = d.figma.currentPage.selection
   d.figma.currentPage.selection = []
-  assert.equal((await check()).reason, 'context-changed')
+  const moved = await check()
+  assert.equal(moved.status, 'verified')
+  assert.equal(moved.selectionChangedSinceWrite, true)
+  assert.deepEqual(d.figma.currentPage.selection, [])
   d.figma.currentPage.selection = selection
   d.hooks.observer = () => { d.figma.viewport.zoom *= 2 }
   assert.equal((await check()).reason, 'context-changed')
@@ -557,8 +659,10 @@ for (const [name, target] of [['new', fresh], ['existing', existing]]) {
     assert.equal(d.clones[0].children[0].characters, '32 places')
   })
 
-  test(name + ' page rechecks the source after authorization and before cloning', async t => {
+  test(name + ' page rechecks the visible source after authorization and before cloning', async t => {
     const d = await draft(t)
+    d.figma.currentPage = d.page
+    d.page.selection = [d.cover]
     const op = await d.propose(target)
     d.hooks.fetch = url => {
       if (url.endsWith('/authorize')) d.cover.children[0].characters = 'Late edit'
@@ -680,9 +784,23 @@ test('locked source and conflicting destinations stop before a permit', async t 
   assert.equal(d.stats.pages, 1)
 })
 
-test('a full destination refuses a ninth entry without moving prior work', async t => {
+test('a 9th destination entry is verified without relaxing the individual draft limit', async t => {
   const d = await draft(t)
   while (d.approved.children.length < 8) {
+    const entry = d.cover.clone()
+    d.approved.appendChild(entry)
+    entry.x = 100 * d.approved.children.length
+  }
+  const op = await d.propose(existing)
+  const result = await op.apply()
+  assert.equal(result.previousEntries, 8)
+  assert.equal(result.status, 'verified')
+  assert.equal(d.permits(), 1)
+})
+
+test('a full destination refuses a 25th entry without moving prior work', async t => {
+  const d = await draft(t)
+  while (d.approved.children.length < 24) {
     const entry = d.cover.clone()
     d.approved.appendChild(entry)
     entry.x = 100 * d.approved.children.length
@@ -720,8 +838,10 @@ test('changing a previous entry invalidates the destination approval until revie
   assert.equal(d.previous.children[0].characters, 'Do not overwrite')
 })
 
-test('a destination race at authorization leaves all prior entries in place', async t => {
+test('a visible destination race at authorization leaves all prior entries in place', async t => {
   const d = await draft(t)
+  d.figma.currentPage = d.approved
+  d.approved.selection = [d.previous]
   const op = await d.propose(existing)
   d.hooks.fetch = url => {
     if (url.endsWith('/authorize')) d.previous.x++
@@ -806,4 +926,156 @@ test('a lost reply followed by an empty read stays unresolved until the same cop
   assert.deepEqual(d.approved.children, [d.previous, delayed])
   assert.equal(d.clones.length, 1)
   assert.equal(d.permits(), 1)
+})
+
+// Change only the copy's exported bytes on the first read. The second
+// observer must see the same native clone without a second write permit.
+async function observeDrift(t, second) {
+  const d = await draft(t)
+  const op = await d.propose(existing)
+  const start = d.roles.length
+  let original, observations = 0
+  d.hooks.observer = () => {
+    const copy = d.clones[0]
+    if (++observations === 1) {
+      original = copy.exportAsync
+      copy.exportAsync = d.figma.currentPage.children[0].exportAsync
+    } else {
+      assert.equal(observations, 2)
+      second?.({ d, op, copy, original })
+    }
+  }
+  t.after(() => {
+    assert.deepEqual(d.roles.slice(start), ['writer', 'observer', 'observer'])
+    assert.equal(d.permits(), 1)
+    assert.equal(d.clones.length, 1)
+    assert.deepEqual(d.approved.children, [d.previous, d.clones[0]])
+  })
+  return { d, op }
+}
+
+test('stable large render drift confirms execution while retaining a scoped visual review', async t => {
+  const { d, op } = await observeDrift(t)
+  await assert.rejects(op.apply(), /promoted-unverified/)
+  const row = inspect(d.root, op.id)
+  assert.equal(row.status, 'promoted-unverified')
+  assert.equal(row.reason, 'copy-pixels-mismatch')
+  assert.equal(row.acknowledged, true)
+  assert.equal(row.execution, 'confirmed')
+  assert.equal(row.rendering, 'review-required')
+  assert.equal(row.restriction, 'affected-designs')
+  assert.equal(op.has('verified'), false)
+  await assert.rejects(op.apply(), /operation-already-used/)
+})
+
+test('transient copy render drift recovers automatically through an exact second observation', async t => {
+  const { d, op } = await observeDrift(t, ({ copy, original }) => { copy.exportAsync = original })
+  const result = await op.apply()
+  assert.equal(result.status, 'verified')
+  assert.equal(result.execution, 'confirmed')
+  assert.equal(result.rendering, 'exact')
+  assert.deepEqual(result.recovery, { mode: 'read-only', observations: 2, replayed: false })
+  assert.equal(result.copies[0].copy, d.clones[0].id)
+  assert.equal(result.copies[0].pixelChanges, 0)
+  assert.equal(result.copies[0].identicalPng, true)
+  assert.equal(inspect(d.root, op.id).status, 'verified')
+  assert.equal(op.status().attention, false)
+})
+
+test('two different incorrect renders cannot establish a stable scoped discrepancy', async t => {
+  const { d, op } = await observeDrift(t, ({ copy, d }) => {
+    copy.exportAsync = options => d.chart.exportAsync(options)
+  })
+  await assert.rejects(op.apply(), /promoted-unverified/)
+  const row = inspect(d.root, op.id)
+  assert.equal(row.status, 'promoted-unverified')
+  assert.equal(row.reason, 'copy-pixels-mismatch')
+  assert.notEqual(row.restriction, 'affected-designs')
+  assert.equal(op.has('verified'), false)
+})
+
+test('a structural change on the second observation cannot be isolated as render drift', async t => {
+  const { d, op } = await observeDrift(t, ({ copy }) => { copy.children[0].characters = 'Changed' })
+  await assert.rejects(op.apply(), /promoted-unverified/)
+  const row = inspect(d.root, op.id)
+  assert.equal(row.status, 'promoted-unverified')
+  assert.equal(row.reason, 'copy-layer-mismatch')
+  assert.notEqual(row.restriction, 'affected-designs')
+  assert.equal(op.has('verified'), false)
+})
+
+test('an inconsistent writer acknowledgment prevents scoped render recovery', async t => {
+  const { d, op } = await observeDrift(t, ({ op }) => {
+    const ack = op.record('promoted')
+    ack.copies[0].copy = '4:9999'
+    writeFileSync(join(op.dir, 'promoted.json'), JSON.stringify(ack))
+  })
+  await assert.rejects(op.apply(), /promoted-unverified/)
+  assert.equal(op.record('interruption').reason, 'confirmation-mismatch')
+  assert.notEqual(inspect(d.root, op.id).restriction, 'affected-designs')
+  assert.equal(op.has('verified'), false)
+})
+
+test('tampered render observations cannot keep a promotion restricted to affected designs', async t => {
+  const { readdir } = await import('node:fs/promises')
+  const { d, op } = await observeDrift(t)
+  await assert.rejects(op.apply(), /promoted-unverified/)
+  assert.equal(inspect(d.root, op.id).restriction, 'affected-designs')
+  const captures = (await readdir(op.dir)).filter(name => name.startsWith('after-'))
+  assert.equal(captures.length, 2)
+  for (const name of captures) {
+    const file = join(op.dir, name, 'scope.json')
+    const original = readFileSync(file)
+    appendFileSync(file, ' ')
+    const row = inspect(d.root, op.id)
+    assert.notEqual(row.restriction, 'affected-designs')
+    assert.notEqual(row.status, 'verified')
+    writeFileSync(file, original)
+  }
+})
+
+test('only an explicitly returned permit plus unchanged independent evidence retires an unused promotion', async t => {
+  const d = await draft(t)
+  const op = await d.propose(existing)
+  d.hooks.fetch = url => {
+    if (url.endsWith('/authorize')) d.previous.x++
+    if (url.endsWith('/refuse')) d.previous.x--
+  }
+  await assert.rejects(op.apply(), /write-unresolved/)
+  assert.equal(d.clones.length, 0)
+  assert.equal(op.record('refusal').refusal, op.record('issued').refusal)
+  assert.equal(op.status().status, 'write-unresolved')
+  d.hooks.fetch = null
+  const result = await reconcileOperation(d.root, op.id, d.runtime)
+  assert.equal(result.status, 'not-executed')
+  assert.equal(result.replayed, false)
+  assert.equal(op.status().attention, false)
+  assert(!op.has('promoted') && !op.has('verified'))
+  const roles = d.roles.slice()
+  assert.equal((await reconcileOperation(d.root, op.id, d.runtime)).status, 'not-executed')
+  assert.deepEqual(d.roles, roles)
+  await assert.rejects(op.apply(), /operation-already-used/)
+  assert.equal(d.clones.length, 0)
+  assert.equal(d.permits(), 1)
+  const next = await d.propose(existing)
+  assert.equal((await next.apply()).status, 'verified')
+  assert.equal(d.clones.length, 1)
+  assert.equal(d.permits(), 2)
+  writeFileSync(join(op.dir, 'refusal.json'), JSON.stringify({ ...op.record('refusal'), refusal: randomUUID() }))
+  assert.equal(inspect(d.root, op.id).status, 'damaged')
+})
+
+test('a post-permit race that changes evidence cannot resolve the promotion as unused', async t => {
+  const d = await draft(t)
+  const op = await d.propose(existing)
+  d.hooks.fetch = url => {
+    if (url.endsWith('/authorize')) d.previous.x++
+  }
+  await assert.rejects(op.apply(), /write-unresolved/)
+  assert(op.has('refusal'))
+  d.hooks.fetch = null
+  assert.equal((await reconcileOperation(d.root, op.id, d.runtime)).status, 'write-unresolved')
+  assert(!op.has('not-executed'))
+  assert.equal(d.clones.length, 0)
+  await assert.rejects(d.propose(fresh), /pending-promotion/)
 })

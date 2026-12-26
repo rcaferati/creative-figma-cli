@@ -128,6 +128,11 @@ const fields = new Set((
   'explicitVariableModes componentProperties overrides segments'
 ).split(' '))
 
+// Diagnostics may name a known top-level field, never document-defined keys.
+export function isLayerField(key) {
+  return fields.has(key) || key === 'mainComponentId' || key === 'autoRename'
+}
+
 function property(value, depth = 0) {
   if (value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) return
   check(depth < 32 && (Array.isArray(value) || record(value)), 'Invalid layer property')

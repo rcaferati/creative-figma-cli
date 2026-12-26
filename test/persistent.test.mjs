@@ -63,6 +63,9 @@ test('persistent pairing and session flags are explicit and cannot mix bindings'
 test('the desktop helper closes after the first verified read and one paired plugin serves later reads', async t => {
   const { cli, driver, p, root } = setup(t)
   const launch = driver.launch
+  const panel = [], states = []
+  driver.document.showUI = (html, options) => panel.push(options.title)
+  driver.document.ui = { postMessage:state => states.push(state) }
   const releases = []
   driver.launch = async options => {
     const desktop = await launch(options)
@@ -72,6 +75,7 @@ test('the desktop helper closes after the first verified read and one paired plu
     } }
   }
   const pending = await cli(...pair)
+  assert.equal(panel.length, 0)
   assert.equal(pending.contentRead, false)
   assert.equal(pending.persistent, true)
   assert.deepEqual(releases, [])
@@ -87,6 +91,8 @@ test('the desktop helper closes after the first verified read and one paired plu
   const session = ['--session', first.session]
   for (let n = 2; n <= 6; n++) {
     const receipt = await cli('read', '1:2', ...title, ...session, '--scope', 'text')
+    assert.deepEqual(panel, ['Bridge'])
+    assert.ok(states.includes('Reading'))
     assert.equal(receipt.session, first.session)
     assert.equal(receipt.reader, 'persistent')
     assert.equal(receipt.binding, 'paired-instance')

@@ -101,11 +101,12 @@ func canPress(_ item: AXUIElement) -> Bool {
 
 signal(SIGPIPE, SIG_IGN)
 guard CommandLine.arguments.count == 2, let command = CommandLine.arguments.last,
-  ["Health", "Import", "SetupTitle"].contains(command) || commands.contains(command),
+  ["Health", "RestartHealth", "Import", "SetupTitle"].contains(command) || commands.contains(command),
   let line = readLine(), let request = try? JSONDecoder().decode(Target.self, from: Data(line.utf8)),
   (request.manifest != nil) == (command == "Import"),
+  command != "RestartHealth" || request.backgroundKey != nil,
   request.backgroundKey.map({ key in
-    ["Health", "Pair"].contains(command) && request.fileKey == nil && !request.title.isEmpty &&
+    ["Health", "RestartHealth", "Pair"].contains(command) && request.fileKey == nil && !request.title.isEmpty &&
       key.range(of: "\\A[A-Za-z0-9]{1,128}\\z", options: .regularExpression) != nil
   }) ?? true,
   !request.title.isEmpty || (!commands.contains(command) && request.fileKey == nil)
@@ -369,6 +370,7 @@ func arm(_ current: () -> Bool) -> Bool {
 // Never reacquire a menu after a close, replacement or ambiguous observation.
 struct EditorMenu {
   var popup: AXUIElement?
+  var commandAttempted = false
   private(set) var expanded = false
   private var plugins: AXUIElement?
 
@@ -424,7 +426,7 @@ func press(_ label: String, _ menu: inout EditorMenu) -> Bool {
     return .ready
   }
   guard ready, let item = chosen, registered(), validTarget() else { return false }
-  if label == command {
+  if label == command && request.backgroundKey == nil {
     // A user can dismiss the menu while the host is staging. Observing
     // even one close or loss of context forfeits ownership permanently.
     guard arm({
@@ -452,7 +454,10 @@ func press(_ label: String, _ menu: inout EditorMenu) -> Bool {
     return true
   }
   // Even an AX transport error can mean the command reached the plugin.
-  if label == command { menu.popup = nil }
+  if label == command {
+    menu.popup = nil
+    menu.commandAttempted = true
+  }
   return performPress(item)
 }
 func performPress(_ item: AXUIElement) -> Bool {
@@ -461,10 +466,22 @@ func performPress(_ item: AXUIElement) -> Bool {
 
 func run(_ initial: TabState) -> String? {
   guard prepare(initial) else { return "editor-not-ready" }
+  let keyedPair = command == "Pair" && request.backgroundKey != nil
+  if keyedPair {
+    // Let the staged plugin settle while the editor is still idle. Never
+    // leave an expanded menu waiting on the host or acquire a user's menu.
+    func idleTarget() -> Bool {
+      validTarget() && registered() && idleEditor(controls(window)) && !incompleteAX
+    }
+    guard idleTarget(), arm(idleTarget), idleTarget(), let pin = coldPin,
+      notifications(pin.editor)?.isEmpty == true, idleTarget() else { return "pair-start-interrupted" }
+  }
   var menu = EditorMenu()
   defer { closeIfOwned(&menu) }
   for label in ["Main menu", "Plugins", "Development", bridge, command] {
-    guard press(label, &menu) else { return "dispatch-interrupted" }
+    guard press(label, &menu) else {
+      return keyedPair && !menu.commandAttempted ? "pair-start-interrupted" : "dispatch-interrupted"
+    }
   }
   emit("SENT")
   return watchSession()
@@ -625,6 +642,9 @@ func coldHealth() {
 }
 func coldDispatch() -> String? {
   guard command == "Pair", request.backgroundKey != nil else { return "invalid-request" }
+  return withColdReporting(sendColdPair)
+}
+func withColdReporting(_ perform: () -> String?) -> String? {
   let context = coldContext()
   // The editor can expose the correct URL and labels before its actions.
   // Use the same scoped reporting path. Never dispatch until prepare()
@@ -638,7 +658,7 @@ func coldDispatch() -> String? {
       if let blocked = clearForPairing(settle: true) { return blocked }
     }
     guard reason == "tab-unavailable" || needsPopup, !incompleteAX, background(), registered(),
-      offSpaceState() != nil, attribute(root, reporting) as? Bool == false,
+      let off = offSpaceState(), !off || command == "Pair", attribute(root, reporting) as? Bool == false,
       pipeStatus() == 0 else { return reason }
     // Never enable reporting to switch documents. Wait only for the exact
     // editor that was already selected, and release reporting on every exit.
@@ -651,12 +671,12 @@ func coldDispatch() -> String? {
       default: return .refused
       }
     }
-    let outcome = ready ? sendColdPair() : "editor-not-ready"
+    let outcome = ready ? perform() : "editor-not-ready"
     guard AXUIElementSetAttributeValue(root, reporting as CFString, kCFBooleanFalse) == .success,
       attribute(root, reporting) as? Bool == false else { return "reporting-restore-failed" }
     return outcome
   }
-  return sendColdPair()
+  return perform()
 }
 func sendColdPair() -> String? {
   guard let item = nativePairItem() else { return "background-bridge-unavailable" }
@@ -665,8 +685,10 @@ func sendColdPair() -> String? {
   // the same key and editor pin throughout. Never fall back after dispatch.
   if coldPin?.offSpace == false { return run(.selected) }
   guard arm(), clearForPairing() == nil, let current = nativePairItem(), CFEqual(current, item),
-    registered(), validTarget(), canPress(current), !incompleteAX, pipeStatus() == 0, performPress(current)
-    else { return "dispatch-interrupted" }
+    registered(), validTarget(), canPress(current), !incompleteAX, pipeStatus() == 0
+    else { return "pair-start-interrupted" }
+  // AX can report failure after delivering Pair. No automatic second press.
+  guard performPress(current) else { return "dispatch-interrupted" }
   emit("SENT")
   return watchSession()
 }
@@ -701,11 +723,6 @@ func watchSession() -> String? {
 }
 
 func dispatch() -> String? {
-  let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-  let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-  guard fd >= 0 else { return "cache-unavailable" }
-  defer { close(fd) }
-  guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return "desktop-busy" }
   if request.backgroundKey != nil { return coldDispatch() }
   let importing = command == "Import"
   let required = importing ? "missing" : "ready"
@@ -733,6 +750,43 @@ func dispatch() -> String? {
   guard AXUIElementSetAttributeValue(root, reporting as CFString, kCFBooleanFalse) == .success,
     attribute(root, reporting) as? Bool == false else { return "reporting-restore-failed" }
   return result
+}
+
+// Serialize all temporary reporting changes with the native launcher.
+func withDesktopLock(_ perform: () -> String?) -> String? {
+  let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+  let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+  guard fd >= 0 else { return "cache-unavailable" }
+  defer { close(fd) }
+  guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return "desktop-busy" }
+  return perform()
+}
+
+// A warm bridge may be the only route to a document in a different Space.
+// Require the same editor and two actionable popup observations on this
+// Space. Stop before any press, arming handshake, or plugin dispatch.
+func restartReadiness() -> String? {
+  guard command == "RestartHealth", let key = request.backgroundKey else { return "invalid-request" }
+  if let issue = windowIssue() { return issue }
+  guard let elsewhere = offSpaceState() else { return "desktop-unconfirmed" }
+  guard !elsewhere else { return "other-desktop" }
+  guard title(window) == target.title else { return "target-ambiguous-or-unselected" }
+  guard !incompleteAX else { return "accessibility-incomplete" }
+  guard identity() != "mismatch", pinned == nil || pinned == key else { return "document-mismatch" }
+  guard nativePairItem() != nil, !incompleteAX else { return "background-bridge-unavailable" }
+  guard idleEditor(controls(window)) else { return "menu-busy" }
+  guard let initial = attribute(root, reporting) as? Bool, !incompleteAX else { return "reporting-unknown" }
+  let result = withColdReporting {
+    guard coldPin?.offSpace == false else { return "inactive-target-required" }
+    if let issue = clearForPairing() { return issue }
+    guard prepare(.selected), nativePairItem() != nil, !incompleteAX else { return "editor-not-ready" }
+    return clearForPairing()
+  }
+  if let result { return result }
+  guard attribute(root, reporting) as? Bool == initial else { return "reporting-restore-failed" }
+  if let issue = coldContext() { return issue }
+  guard !incompleteAX, coldPin?.offSpace == false, pipeStatus() == 0 else { return "desktop-context-lost" }
+  return nil
 }
 
 // This is the sole activation boundary. No probe, session, read or
@@ -1083,13 +1137,21 @@ func chooseManifest(_ sheet: AXUIElement, _ path: String, _ manifest: Data) -> S
 
 if command == "Health" {
   if request.backgroundKey != nil { coldHealth() } else { health() }
+} else if command == "RestartHealth" {
+  if let issue = withDesktopLock(restartReadiness) { fail(issue) }
+  let result: [String: Any] = ["ready": true, "inactive": true, "accessibility": true,
+    "registered": true, "registrationState": "ready", "selected": true,
+    "menuAvailable": true, "menuBusy": false, "documentKey": "matching",
+    "backgroundPairing": true, "launchVerified": false, "reportingRequired": false, "offSpace": false]
+  guard let data = try? JSONSerialization.data(withJSONObject: result) else { fail("probe-failed") }
+  emit("HEALTH " + String(decoding: data, as: UTF8.self))
 } else if command == "SetupTitle" {
   if let issue = windowIssue() { fail(issue) }
   guard !originalTitle.isEmpty, validTarget(), pipeStatus() == 0,
     let name = try? JSONEncoder().encode(originalTitle) else { fail("target-required") }
   emit("SETUP_TARGET " + String(decoding: name, as: UTF8.self))
 } else {
-  if let failure = dispatch() { fail(failure) }
+  if let failure = withDesktopLock(dispatch) { fail(failure) }
   emit(command == "Import" ? "IMPORTED" : "CLOSED")
 }
 ws.notificationCenter.removeObserver(watcher)

@@ -2,7 +2,7 @@
 
 [Desktop setup](local.md) · [Chrome setup](browser.md) · [Last Light brief](../examples/last-light.md) · [Example recipe](../examples/last-light/posters.mjs)
 
-Use a disposable design and trusted local code. The drawing command creates a new page. It leaves the reference page selected. An independent observer reads the new page without selecting it. The CLI supports one local operator and one operation at a time.
+Use a disposable design and trusted local code. The drawing command creates a new page. An independent observer reads the new page without selecting it. The CLI supports one local operator and one operation at a time.
 
 ## Prepare a proposal
 
@@ -31,7 +31,7 @@ The output includes a fresh operation ID, target title, proposed page, hashes of
 
 Use `creative-figma apply --operation "$OPERATION_ID" --recipe last-light` for the bundled example. For a custom recipe supply the same trusted file. Autonomous is the default. A file scope also permits new drawings in that file. Page and session scopes exclude new pages drawn by a recipe. In Manual, the operator uses [`approve` in a private terminal](first-session.md#authorize-one-change).
 
-Desktop checks the recipe without running it. The [resident](local.md#resident-bridge) pins that code at launch, pairs once and verifies the document, reference and destination. The host checks the digest again before it grants a short-lived permit. A fresh observer task on the same connection verifies the result without access to the grant. Use `--background-key "$KEY"` for the live proposal and its follow-ups to pair without entering a code. A different recipe requires a new pairing. Chrome handles pairing in its dedicated owner.
+Desktop checks the recipe without running it. Use `--background-key "$KEY"` on the live proposal and its follow-ups. A matching [managed resident](local.md#resident-bridge) accepts successive recipes in the same document without opening the plugin menu again. The host checks the recipe hash, live target, reference and destination before issuing a short-lived permit. A fresh observer task on that connection verifies the result without access to the grant. Chrome handles pairing through its dedicated owner.
 
 ### Trusted hosts
 
@@ -74,7 +74,13 @@ Keep the decision outside the proposing agent's control. Never turn preview or r
 
 ## Write a recipe
 
-Export one self-contained async function from a UTF-8 JavaScript file up to 1 MiB. Put helper functions inside the recipe. It runs in the editor environment and has no npm loader. Use the native node handles for editable typography, effects, vectors, SVG, image fills, auto layout, component instances and layout constraints.
+Export one self-contained async function from a UTF-8 JavaScript file up to 1 MiB. Put helper functions inside the recipe. There is no npm loader. Use the supplied API to work with editable native layers.
+
+On managed Desktop with a file key and in [Chrome document mode](browser.md#several-recipes-in-the-same-editor), the private host runs each draw in a fresh QuickJS WebAssembly environment. The paired Figma editor receives typed commands. It creates the actual layers and returns measurements to the recipe. For example, you can set a title, read `heading.width` and use that value to position another element. The design remains editable in Figma. Use only the supplied API and the handles for this draw. Avoid globals, direct document access and assumptions about the current selection.
+
+Use `api.loadFontAsync` before editing text. You can create frames, components, text, vector paths, shapes, SVG nodes, images and native groups. Use `api.getNodeByIdAsync` for pinned sources and [`api.cloneIn`](derive.md) for native copies in a derivation. Property assignments are batched. Reading properties such as `width` asks Figma for a native value, so store measurements you reuse. Keep calculations and helpers inside the recipe.
+
+An unsupported capability stops execution. The CLI never silently substitutes a different renderer or retries the write. If a permit was issued, check for partial changes with [read-only recovery](recovery.md) before considering another proposal. Standalone execution and Chrome outside document mode retain their existing paths.
 
 ```js
 export async function draw(api, page, options, check) {

@@ -181,7 +181,7 @@ function install(t, fontTimeoutMs) {
   // run() supplies neither a TTY nor fd 3. The installed CLI has to derive
   // authority from its own private home, including after a process restart.
   const apply = proposal => run('apply', '--operation', proposal.plan.operation, ...writeFlags(proposal))
-  return { setup, run, trace, reload, propose, attempt, apply, issued, proof, root }
+  return { setup, run, trace, reload, propose, attempt, apply, issued, proof, root, recipe, cwd }
 }
 
 test('autonomous Chrome writes verify the draft, linked revision and promoted copy without operator input', t => {
@@ -716,3 +716,81 @@ test('browser resident reattaches without authority, corrects both drafts and re
   assert.equal(trace().filter(event => event === 'create').length, 2)
   assert.equal(trace().filter(event => event === 'owned://checkpoint').length, 2)
 })
+
+
+test('a document resident executes newly written recipes in one bound Chrome editor and revisits earlier drafts', t => {
+  const { setup, run, propose, apply, trace, proof, recipe, cwd } = install(t)
+  for (const part of ['quickjs-emscripten-core','@jitl/quickjs-ffi-types','@jitl/quickjs-wasmfile-release-sync']) {
+    cpSync(new URL('../node_modules/' + part, import.meta.url), join(cwd,'node_modules',part), {recursive:true})
+  }
+  setup()
+  const first = apply(propose())
+  const prior = trace().length
+  const owner = run('resident','start','--document','--from',first.operation)
+  try {
+    assert.equal(owner.documentResident, true)
+    assert.equal(owner.writeAuthority, false)
+    const index = run('read', ...target, '--once')
+    assert.equal(index.documentWrites, 0)
+    assert.equal(index.data.pages.length, 2)
+    assert.equal(index.browser.fileKey, 'A')
+    for (const name of ['Meridian','Conjunction']) {
+      writeFileSync(recipe,'export async function draw(api){ const frame = api.createFrame(); frame.name = "'+name+'"; const t = api.createText(); t.characters = frame.name; t.x = frame.width / 4; frame.appendChild(t); return [frame] }')
+      const next = run('explore',...title,'--recipe',recipe,'--page',name,'--sources',first.frames[0].id)
+      assert.equal(apply(next).status, 'verified')
+      proof(next)
+      assert.equal(run('resident','status').resident,owner.resident)
+    }
+    const last = run('review','--operation',first.operation)
+    assert.equal(last.status,'verified')
+    assert.deepEqual(last.files,first.files)
+    assert.equal(run('resident','status').from,first.operation)
+    const events = trace().slice(prior)
+    assert.equal(events.filter(e=>e.endsWith('/claim')).length,1)
+    assert.equal(events.filter(e=>e.endsWith('/authorize')).length,2)
+    assert.equal(events.filter(e=>e.endsWith('/checkpoint')).length,2)
+    assert.equal(events.filter(e=>e.endsWith('/recipe')).length,8)
+    assert.equal(events.filter(e=>e==='release').length,0)
+  } finally {
+    try { run('resident','stop','--resident',owner.resident) } catch {}
+  }
+})
+
+for (const mode of ['direct','document']) {
+  test('a lost '+mode+' Chrome client reply triggers reconciliation and never a second grant', t => {
+    const {run, setup, trace, root, cwd, recipe, propose, apply, proof} = install(t)
+    setup()
+    let resident, next
+    if (mode==='document') {
+      for (const part of ['quickjs-emscripten-core','@jitl/quickjs-ffi-types','@jitl/quickjs-wasmfile-release-sync']) {
+        cpSync(new URL('../node_modules/'+part,import.meta.url),join(cwd,'node_modules',part),{recursive:true})
+      }
+      const a=apply(propose())
+      resident=run('resident','start','--document','--from',a.operation).resident
+      writeFileSync(recipe,'export async function poster(api){ const f=api.createFrame(); f.name="New print"; const t=api.createText(); t.characters=f.name; f.appendChild(t); return [f] }')
+      next=run('explore', ...title,'--page','Next','--sources',a.frames[0].id,'--recipe',recipe)
+    } else next=propose()
+    try {
+      const start=trace().length
+      const operation=next.plan.operation
+      const log=join(root,'lost-reply.log')
+      const report=JSON.parse(execFileSync(process.execPath,[
+        '--import',new URL('./support/drop-client-reply.mjs',import.meta.url).href,join(cwd,'bin','creative-figma'),
+        'apply','--operation',operation,'--recipe',recipe
+      ],{cwd,env:{...process.env,CREATIVE_FIGMA_HOME:join(root,'private'),TEST_LOST_OPERATION:operation,
+        TEST_LOST_EVENTS:log},stdio:'pipe',timeout:30000,windowsHide:true}))
+      assert.equal(report.status,'verified')
+      assert.deepEqual(report.recovery,{mode:'read-only',replayed:false})
+      assert.deepEqual(readFileSync(log,'utf8').trim().split('\n'),
+        ['preflight',resident?'explore':'decide','reply-dropped','reconcile'])
+      assert.equal(proof(next).result.pageId,report.pageId)
+      const events=trace().slice(start)
+      assert.equal(events.filter(e=>e.endsWith('/authorize')).length,1)
+      assert.equal(events.filter(e=>e.endsWith('/checkpoint')).length,1)
+      assert.equal(events.filter(e=>e==='create').length,1)
+      assert.equal(run('inspect','--operation',operation).attempts.at(-1).status,'verified')
+    } finally {
+      if(resident)try { run('resident','stop','--resident',resident) } catch (e) { assert.match(String(e.stderr),/resident-unavailable/) }
+    }
+  })
+}

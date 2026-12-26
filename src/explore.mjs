@@ -12,7 +12,7 @@ import { captureBaseline } from './session.mjs'
 import { context } from './context.mjs'
 import { focus } from './focus.mjs'
 import { focusReceipt } from './focus-receipt.mjs'
-import { prepareDocument, observeDocument, targetFor } from './document.mjs'
+import { browserDocument, prepareDocument, observeDocument, targetFor } from './document.mjs'
 import { review } from './drafts.mjs'
 import { recheck, reconcileOperation } from './recovery.mjs'
 import { history, inspect, status } from './journal.mjs'
@@ -72,9 +72,10 @@ export async function prepareExplore(root, values, runtime) {
   // Check syntax before asking for a pairing code. Don't execute a recipe here.
   const expected = recipe(input.recipe).sha256
   const set = sources === undefined ? undefined : sourceRequest(sources, {}, values.derive)
-  if (!browserHome(root) && (runtime.driver === desktop || runtime.launchResident)) {
+  const paired = browserHome(root) && await browserDocument(root)
+  if (paired || (!browserHome(root) && (runtime.driver === desktop || runtime.launchResident))) {
     const request = set ?? (node === undefined ? undefined : { kind:'layers', target:node })
-    return prepareDocument(root, { ...input, expectedRecipeHash:expected }, request, runtime)
+    return prepareDocument(root, { ...input, expectedRecipeHash:expected }, request, paired ? {...runtime,backgroundKey:paired} : runtime)
   }
   const evidence = browserHome(root)
     ? await browserRequest(root, { action: 'capture', title, node, sources: set })
@@ -218,7 +219,9 @@ export async function exploreCommand([action, ...args]) {
   try {
     const runtime = { driver: desktop, codeFromEditor, signal: controller.signal, backgroundKey }
     if (action === 'explore' && values.apply === undefined) return await prepareExplore(root, values, runtime)
-    if (browserHome(root)) {
+    const paired = browserHome(root) && await browserDocument(root)
+    if (paired) runtime.backgroundKey = paired
+    if (browserHome(root) && !paired) {
       if (reviewing || reconciling) return await browserRequest(root, { action, operation: values.operation })
       if (revising) {
         check(count === 1, 'unexpected-options')
@@ -228,7 +231,7 @@ export async function exploreCommand([action, ...args]) {
         return await browserRequest(root, { action: 'destination', input: values })
       }
     }
-    if (!browserHome(root) && !values.status) {
+    if ((paired || !browserHome(root)) && !values.status) {
       const operation = values.operation ?? values.verify ?? values.from
       if (revising) check(count === 1, 'unexpected-options')
       const target = targetFor(root, operation)

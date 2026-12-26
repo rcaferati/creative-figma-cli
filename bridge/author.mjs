@@ -1,7 +1,10 @@
+import { transfer } from './transfer.mjs'
+import { nativeRecipe } from './native-recipe.mjs'
 import { roundStamps } from './rounds.mjs'
 import { derivationTools } from './derive.mjs'
 import { draw, inspect } from './once.mjs'
 import { idleRequests } from './idle.mjs'
+import { statusPanel } from './panel.mjs'
 import { readers } from './readers.mjs'
 import { capture, revise } from './revise.mjs'
 import { inspectPromotion, readPromotion, promote } from './promote.mjs'
@@ -9,15 +12,18 @@ import { inspectPromotion, readPromotion, promote } from './promote.mjs'
 // Only the fixed functions below are staged. The host can send data for a
 // single task at a time, never a recipe or the implementation of a task.
 async function author(figma, config, validate, observe, inspectDrafts, inspect, capture, revise,
-  inspectPromotion, readPromotion, promote, idleRequests, roundStamps, create, transport) {
+  inspectPromotion, readPromotion, promote, idleRequests, roundStamps, create, panel, transfer, transport) {
   let stage = 'context'
   let notice, task
   const step = name => { stage = name }
   const used = new Set([config.ticket, config.proof])
   const writes = new Set()
-  async function post(channel, route, body) {
+  function post(channel, route, value) {
+    return transfer(route, value, (path, body) => send(channel, path, body))
+  }
+  async function send(channel, route, body) {
     const response = await fetch(channel.url + '/' + route, {
-      method: 'POST', cache: 'no-store', body: JSON.stringify(body),
+      method: 'POST', cache: 'no-store', body,
       headers: { 'Content-Type': 'application/json', 'X-Creative-Figma': channel.ticket }
     })
     if (!response.ok) throw Error('refused')
@@ -35,32 +41,46 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
     // Never inherit a camera or selection from a previous task. Keep the
     // editor identity pinned even during long idle intervals.
     const identity = JSON.stringify([key(), figma.root.id])
-    let initial = view()
+    // A document resident targets explicit IDs. A user's ongoing navigation
+    // is not a change to those IDs. Enable this only in the paired Desktop
+    // runtime, never via a job field or the browser transport.
+    const binding = config
+    const multiRound = config.resident && config.documentResident === true
+    const documentResident = !transport && multiRound
+    if (documentResident) {
+      check.documentResident = true
+      const read = observe, inspectFrames = inspectDrafts
+      observe = (f, request, fonts, guard) => read(f, request, fonts, guard, true)
+      inspectDrafts = (f, request, guard, fonts, frame) => inspectFrames(f, request, guard, fonts, frame, true)
+    }
+    let initial = documentResident ? null : view()
     function check() {
       if ((transport ? !transport.valid() : figma.command !== 'pair') || figma.editorType !== 'figma' || figma.root.name !== config.title ||
           JSON.stringify([key(), figma.root.id]) !== identity ||
           (initial !== null && view() !== initial)) throw Error('context-changed')
+      if (multiRound && !task) return
       if (!config.pageId && (config.fresh || config.discovery)) return
       const draft = figma.root.children.find(p => p.id === config.pageId)
       if (!draft || draft.removed || draft.type !== 'PAGE' || draft.name !== config.page ||
           draft.id === config.basePageId ||
           (check?.tags ? check.tags.read(draft, 'creative-figma-operation') : draft.getPluginData('creative-figma-operation')) !== config.parentOperation) throw Error('wrong-draft')
     }
-    async function snapshot() {
+    async function snapshot(onGuard) {
       check()
       const request = config.sourceIds ? { kind: 'sources', targets: config.sourceIds }
         : { kind: 'layers', target: config.referenceId }
       if (config.derive) request.native = true
       const guards = []
       const pin = fn => guards.push(fn)
-      const laterLoad = task.roundBaseIds || config.basePageId !== figma.currentPage.id
+      const laterLoad = onGuard || documentResident || task.roundBaseIds || config.basePageId !== figma.currentPage.id
       const reference = config.referenceId === null ? null : await observe(figma, request, undefined, laterLoad && pin)
       check()
-      const index = await observe(figma, { kind: 'index', basePageId: config.basePageId }, undefined, task.roundBaseIds && pin)
+      const index = await observe(figma, { kind: 'index', basePageId: config.basePageId }, undefined, (onGuard || task.roundBaseIds) && pin)
       check()
-      const rounds = await roundStamps(figma, check, task.roundBaseIds)
+      const rounds = await roundStamps(figma, check, task.roundBaseIds, onGuard)
       check()
       for (const guard of guards) guard()
+      if (onGuard) for (const guard of guards) onGuard(guard)
       if (check.afterRead) {
         check.afterRead()
         delete check.afterRead
@@ -69,7 +89,10 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
     }
     async function run(job) {
       const kind = validate(config, job)
+      if (transport && kind === 'draw') job.browser = true
       check()
+      display(['draw','revise','promote'].includes(kind) ? 'Editing' :
+        ['review','capture','readPromotion'].includes(kind) ? 'Verifying' : 'Reading')
       // Readers receive only scope, with fresh captures and no write callback.
       if (kind === 'observe') {
         const data = await observe(figma, job.request.observe)
@@ -116,16 +139,19 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
       if (writes.has(job.operation)) throw Error('invalid-task')
       writes.add(job.operation)
       async function authorize(route, data) {
+        if (route === 'refuse') return post(task, route, data)
         check()
         if (route !== 'authorize') throw Error('invalid-task')
         const permit = await post(task, route, data)
-        check()
+        // The writer checks context inside the pre-mutation refusal boundary.
         if (permit.operation !== job.operation || !Number.isFinite(permit.deadline)) throw Error('stale-baseline')
         return permit
       }
       if (kind === 'draw') {
         if (!create) throw Error('invalid-task')
-        const result = await create(figma, job, snapshot, authorize, check, step)
+        const args = [figma, job, snapshot, authorize, check, step]
+        if (multiRound) args.push(data => post(task, 'recipe', data))
+        const result = await create(...args)
         config.pageId = result.pageId
         config.frameIds = result.frameIds
         check()
@@ -151,10 +177,13 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
     if (!transport) notice = figma.notify('Creative Figma Bridge · ' + claim.code, { timeout: 60000 })
     const bound = await post(config, 'bind', {})
     if (bound.accept !== true) throw Error('refused')
-    const receive = idleRequests(config, bound.continuation, check)
     if (notice) notice.cancel()
     notice = null
+    const display = panel ? panel(figma) : () => {}
+    const receive = idleRequests(config, bound.continuation, check, display)
     serve: for (;;) {
+      if (multiRound) config = binding
+      display('Idle')
       if (config.resident) initial = null
       step('wait-for-task')
       check()
@@ -181,9 +210,21 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
       // Authenticate the task channel before sending even a failure to it.
       if (!job || job.url !== config.url + '/task' || job.ticket === job.proof ||
           [job.ticket, job.proof].some(s => typeof s !== 'string' || !s || used.has(s))) throw Error('invalid-task')
+      if (multiRound) {
+        // Each authenticated task carries its own immutable journal scope.
+        // Never merge caller data into the paired transport credentials.
+        const round = job.round
+        if (!round || typeof round.parentOperation !== 'string' || typeof round.page !== 'string' ||
+            (round.pageId && (!Array.isArray(round.frameIds) || round.fresh))) throw Error('invalid-task')
+        const { parentOperation, page, basePageId, pageId, frameIds, referenceId, sourceIds,
+          options, derive, fresh, bootstrap, discovery } = round
+        config = { ...binding, parentOperation, page, basePageId, pageId, frameIds, referenceId,
+          sourceIds, options, derive, fresh, bootstrap, discovery }
+        delete job.round
+      }
       used.add(job.ticket)
       used.add(job.proof)
-      initial = view()
+      initial = documentResident ? null : view()
       task = { url: job.url, ticket: job.ticket, proof: job.proof, roundBaseIds: job.roundBaseIds }
       let result, state
       for (let attempt = 0; ; attempt++) {
@@ -198,7 +239,7 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
           // Retry only a read that lost a stable view. Revalidate the editor
           // and discard the entire previous observation, including streamed
           // PNGs. Never repeat a recipe, an assignment or a promotion.
-          if (!config.resident || transport || !['review','capture','readPromotion','observe'].includes(validate(config, job)) ||
+          if (documentResident || !config.resident || transport || !['review','capture','readPromotion','observe'].includes(validate(config, job)) ||
               !['context-changed','Operator view changed during draft inspection',
                 'Document or view changed during read'].includes(error.message) || view() === initial) throw error
           initial = null
@@ -229,7 +270,7 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
         payload.view = { page: figma.currentPage.id, selection: figma.currentPage.selection.map(n => n.id),
           center: v.center, zoom: v.zoom, bounds: v.bounds }
       }
-      if (transport && job.picks) {
+      if (transport && (job.picks || job.options)) {
         await post(task, 'checkpoint', payload)
         check()
       }
@@ -237,7 +278,7 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
       task = null
     }
   } catch (error) {
-    const reasons = ['index-changed', 'invalid-order', 'invalid-draft-frames', 'protected-reference', 'invalid-derivation', 'stale-source', 'placement-uncertain', 'browser-font-unavailable', 'context-changed', 'wrong-draft', 'draft-changed', 'stale-baseline', 'payload-too-large',
+    const reasons = ['index-changed', 'invalid-order', 'invalid-draft-frames', 'protected-reference', 'invalid-derivation', 'stale-source', 'placement-uncertain', 'browser-font-unavailable', 'context-changed', 'wrong-draft', 'draft-changed', 'stale-baseline', 'permit-expired', 'payload-too-large',
       'stale-target', 'locked-target', 'unsafe-target', 'invalid-destination', 'destination-changed', 'reference-changed',
       'destination-exists', 'placement-failed', 'draft-ambiguous', 'draft-checkpoint-missing', 'draft-checkpoint-invalid']
     let reason = 'plugin-task-failed'
@@ -359,12 +400,17 @@ function validate(config, job) {
   return 'revise'
 }
 
-export function authorBundle({ url, ticket, proof, title, page, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId, resident, bootstrap, discovery, options }, browser = false, source) {
-  const config = { url, ticket, proof, title, page, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId, resident, bootstrap, discovery, options, fresh: !!source }
+export function authorBundle({ url, ticket, proof, title, page, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId, resident, bootstrap, discovery, options, documentResident }, browser = false, source) {
+  const dynamic = resident && documentResident === true
+  const config = dynamic ? { url, ticket, proof, title, resident, documentResident:true } : { url, ticket, proof, title, page, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId, resident, bootstrap, discovery, options, fresh: !!source }
   const data = JSON.stringify(JSON.stringify(config)).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
   const { observe, inspectDrafts } = readers(browser)
-  const create = source ? '(...args) => (' + draw + ')(...args, (...values) => {const fn = (' +
+  const create = dynamic
+    ? '(f,j,s,a,c,t,exchange) => (' + draw + ')(f,j,s,a,c,t,(...args) => (' + nativeRecipe +
+      ')(...args,exchange),' + derivationTools + ')'
+    : source ? '(...args) => (' + draw + ')(...args, (...values) => {const fn = (' +
     source + '\n);return fn(...values)},' + (derive ? derivationTools : 'undefined') + ')' : 'undefined'
-  const functions = [validate, observe, inspectDrafts, inspect, capture, revise, inspectPromotion, readPromotion, promote, idleRequests, roundStamps, create]
+  const functions = [validate, observe, inspectDrafts, inspect, capture, revise, inspectPromotion, readPromotion, promote, idleRequests, roundStamps, create,
+    browser ? 'undefined' : statusPanel, transfer]
   return '(' + author + ')(figma,JSON.parse(' + data + '),' + functions.join(',') + (browser ? ',transport' : '') + ')\n'
 }

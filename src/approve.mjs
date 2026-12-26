@@ -57,7 +57,7 @@ function summary({ plan, hash, file }, verifiedAt, session, backgroundKey) {
     'Preflight  Verified at ' + quote(verifiedAt) + (browser ? '. Browser target checked.' : '. Desktop released.') +
       ' No write authorized yet.',
     'Document   ' + quote(plan.title), 'Effect     ' + plan.effect.replaceAll('-', ' ')]
-  lines.push('Collaborators with file access may see this change. Keep the active page, selection and viewport unchanged.')
+  lines.push('Collaborators with file access may see this change. The CLI preserves the current view. Navigation during a write can interrupt it.')
   if (plan.action === 'explore') {
     lines.push('New page   ' + quote(plan.page), 'Index      ' + quote(plan.index),
       plan.sources ? 'Sources    ' + plan.sources.length + ' / receipt ' + quote(plan.reference)

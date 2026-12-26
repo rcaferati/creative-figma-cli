@@ -7,13 +7,19 @@ import { isDeepStrictEqual as equal } from 'node:util'
 import { check } from './commands.mjs'
 import { privateDir, digest } from './local.mjs'
 import { uuid, promotionReceipt, read, sourcePins, sourceSummary, verifiedRead } from './plan.mjs'
+import { inkReceipts, inspectInkReview, independentOfDraft } from './ink-review.mjs'
 import { derivationReview } from './derivation-history.mjs'
 import { checkClaims, derivationSummary } from './derive-proof.mjs'
 import { comparisonHTML, expectedRevision } from './layout-report.mjs'
-import { compare, compareObservation, loadSample, restore, referenceFile, validView, verifiedWriterView } from './revision-evidence.mjs'
+import { compare, compareObservation, documentViews, loadSample, restore, referenceFile, validView, verifiedWriterView, viewChanges } from './revision-evidence.mjs'
 import { diagnosticFields } from './one-shot.mjs'
 import { proof as browserProof } from './browser-proof.mjs'
+import { sameDestination, checkDestination, destinationFrames } from './destination.mjs'
+import { sameRaster } from './pixel-diff.mjs'
+import { renderProof, independentOfPromotion } from './promotion-evidence.mjs'
+import { unavailableRead } from './observation.mjs'
 import { kinds } from './outcomes.mjs'
+import { nonExecution, validateRefusal } from './non-execution.mjs'
 
 const hash = data => digest(JSON.stringify(data))
 const stat = path => lstatSync(path, { throwIfNoEntry: false })
@@ -26,22 +32,23 @@ const valid = condition => check(condition, 'invalid-journal')
 // lack a stage. An issued permission alone cannot identify which API failed.
 const reasons = new Set(`
   plugin-task-failed verification-failed local-operation-failed local-permission-denied
-  operation-cancelled approval-expired pairing-cancelled pairing-failed payload-too-large
+  operation-cancelled approval-expired pairing-cancelled pairing-deferred pairing-failed payload-too-large
   authorization-expired authorization-changed authorization-busy invalid-authorization outside-authorization-scope manual-approval-required
   bridge-timeout bridge-disconnected bridge-busy bridge-changed bridge-not-idle
   desktop-context-lost desktop-timeout desktop-check-timeout desktop-closed
-  document-mismatch context-changed dispatch-interrupted editor-not-ready menu-busy
+  document-mismatch context-changed dispatch-interrupted pair-start-interrupted editor-not-ready menu-busy
   browser-disconnected browser-context-changed browser-target-required browser-duplicate-tab
   browser-api-unavailable browser-editor-active browser-file-missing browser-sign-in-required
   browser-command-refused browser-markers-unavailable browser-capability-missing browser-timeout
-  browser-font-unavailable backend-target-mismatch browser-busy browser-owner-stopped
+  browser-font-unavailable backend-target-mismatch browser-busy browser-owner-stopped browser-owner-outdated
   inactive-window-required inactive-target-required figma-foreground figma-hidden window-minimized
   ambiguous-window target-ambiguous-or-unselected tab-unavailable editor-key-unavailable
   pairing-notification-unavailable background-pairing-unavailable background-plugin-unconfirmed
   accessibility-required expected-one-figma swift-helper-unavailable
   swift-toolchain-unavailable swift-build-failed swift-build-timeout swift-cache-unsafe
+  recipe-runtime-failed recipe-runtime-timeout recipe-runtime-stalled recipe-runtime-limit invalid-recipe-turn
   helper-unavailable helper-interrupted helper-disconnected unexpected-bridge-message
-  stale-baseline reference-changed reference-render-changed index-changed scope-changed
+  stale-baseline permit-expired reference-changed reference-render-changed index-changed scope-changed
   wrong-draft draft-changed draft-not-found draft-ambiguous draft-checkpoint-missing
   draft-checkpoint-invalid invalid-draft-frames invalid-order placement-failed invalid-creation
   creation-unconfirmed destination-exists destination-changed invalid-destination destination-full
@@ -66,14 +73,46 @@ const reasons = new Set(`
 function outcome(record, plan, allowed) {
   valid(record.operation === plan.operation && stamp(record.at) && allowed.includes(record.status))
   const event = { status: record.status, at: record.at }
+  if (record.receipt !== undefined || record.receiptHash !== undefined) {
+    const prefix = plan.action === 'explore' ? 'review-' : 'after-'
+    valid(record.status === 'verified' && typeof record.receipt === 'string' &&
+      record.receipt.startsWith(prefix) && uuid(record.receipt.slice(prefix.length)) &&
+      typeof record.receiptHash === 'string' && /^[a-f0-9]{64}$/.test(record.receiptHash))
+    event.receipt = record.receipt
+    event.receiptHash = record.receiptHash
+  }
   if (record.status === 'verified' && record.viewportChangedSinceWrite === true) {
     event.viewportChangedSinceWrite = true
   }
   if (record.status === 'verified' && record.pageChangedSinceWrite === true) event.pageChangedSinceWrite = true
+  if (record.status === 'verified' && record.selectionChangedSinceWrite === true) event.selectionChangedSinceWrite = true
   if (record.status !== 'verified') {
     event.reason = reasons.has(record.reason) ? record.reason : 'unknown-failure'
     event.stage = null
     Object.assign(event, diagnosticFields(record))
+    if (record.inkReview !== undefined) {
+      valid(plan.action === 'explore' && plan.derive && record.status === 'created-unverified' &&
+        event.reason === 'copy-bounds-mismatch' && event.role === 'observer' && event.stage === 'verify')
+      event.inkReview = inkReceipts(record.inkReview)
+    }
+    if (record.recheckCapture !== undefined) {
+      const { receipt, afterHash } = record.recheckCapture
+      valid(plan.action === 'revise' && event.role === 'observer' && event.stage === 'verify' &&
+        ['edit-mismatch', 'unexpected-layer-change', 'unexpected-pixel-change', 'no-visible-change'].includes(event.reason) &&
+        typeof receipt === 'string' && receipt.startsWith('after-') && uuid(receipt.slice(6)) &&
+        typeof afterHash === 'string' && /^[a-f0-9]{64}$/.test(afterHash))
+      event.recheckCapture = { receipt, afterHash }
+    }
+    if (record.renderCheck !== undefined) {
+      valid(plan.action === 'promote' && event.reason === 'copy-pixels-mismatch' &&
+        event.stage === 'verify' && event.role === 'observer' && Array.isArray(record.renderCheck) &&
+        record.renderCheck.length === 2)
+      event.renderCheck = record.renderCheck.map(({ receipt, afterHash }) => {
+        valid(typeof receipt === 'string' && receipt.startsWith('after-') && uuid(receipt.slice(6)) &&
+          typeof afterHash === 'string' && /^[a-f0-9]{64}$/.test(afterHash))
+        return { receipt, afterHash }
+      })
+    }
     if (record.assignments !== undefined) {
       valid(plan.action === 'revise' && Array.isArray(plan.edit) && Array.isArray(record.assignments) &&
         record.assignments.length === plan.edit.length)
@@ -92,7 +131,7 @@ function outcome(record, plan, allowed) {
 // journal has been copied to a different owner-only archive.
 function checkFile(dir, name, sha, size) {
   const path = join(dir, name)
-  const bytes = readPrivate(path, 'invalid-journal', 32 * 1024 * 1024)
+  const bytes = readPrivate(path, 'invalid-journal', (name === 'scope.json' ? 96 : 32) * 1024 * 1024)
   valid((size === undefined || size === bytes.length) && digest(bytes) === sha)
   return bytes
 }
@@ -150,25 +189,36 @@ function checkReview(dir, report, plan, creation) {
   }
 }
 
-// Reconstruct the view claim from both pinned captures. A change of page
+// Reconstruct the view claim from both pinned captures. A change of view
 // before the first observation requires independent evidence from the writer.
 // Later rechecks may refer directly to that first receipt, never to each other.
-function checkView(ctx, report, before, after) {
+function checkView(ctx, report, before, after, documentResident) {
+  if (documentResident) {
+    const expected = documentViews(ctx, before, after, report.acknowledged)
+    for (const field of ['viewUnchanged', 'writerViewHash', 'viewChangedDuringWrite', 'viewDuringWriteUnknown',
+      'pageChangedSinceWrite', 'selectionChangedSinceWrite', 'viewportChangedSinceWrite']) {
+      valid(report[field] === expected[field])
+    }
+    return
+  }
+  valid(report.viewChangedDuringWrite === undefined && report.viewDuringWriteUnknown === undefined)
   const changed = !equal(before, after)
   if (changed) valid(validView(before) && validView(after) && (!before.bounds || after.bounds))
-  const switched = changed && before.page !== after.page
-  valid(report.pageChangedSinceWrite === (switched ? true : undefined))
-  if (report.viewportChangedSinceWrite !== undefined || report.viewportBaseline !== undefined) {
-    valid(changed && (switched || equal(before.selection, after.selection)) &&
-      report.viewUnchanged === false && report.viewportChangedSinceWrite === true &&
+  const delta = viewChanges(before, after)
+  valid(report.pageChangedSinceWrite === delta.pageChangedSinceWrite &&
+    report.selectionChangedSinceWrite === delta.selectionChangedSinceWrite)
+  const later = report.viewportBaseline !== undefined
+  valid(report.viewportChangedSinceWrite === (later && delta.pageChangedSinceWrite ? true : delta.viewportChangedSinceWrite))
+  if (later) {
+    valid(changed && report.viewUnchanged === false &&
       typeof report.viewportBaseline === 'string' && report.writerViewHash === undefined)
   } else if (changed) {
-    valid(switched && report.acknowledged && report.viewUnchanged === false &&
+    valid(report.acknowledged && report.viewUnchanged === false &&
       report.writerViewHash === verifiedWriterView(ctx, before))
   } else valid(report.writerViewHash === undefined && report.viewUnchanged !== false)
 }
 
-function verification(dir, entries, proposal, issued, ack, recovered) {
+function verification(dir, entries, proposal, issued, ack, recovered, receipts) {
   const { plan } = proposal
   const drawing = plan.action === 'explore'
   const promotion = plan.action === 'promote'
@@ -190,19 +240,32 @@ function verification(dir, entries, proposal, issued, ack, recovered) {
       typeof report.instance === 'string' && report.instance.length > 0)
     valid(issued && report.operation === plan.operation && report.status === 'verified' &&
       stamp(report.at) && win32.basename(report.directory) === name && report.referenceUnchanged === true)
+    // All receipts must pass the checks below before the caller uses this map.
+    receipts.set(name, { at: report.at, hash: hash(report) })
     if (drawing) {
       valid(report.acknowledged === undefined ? ack : report.acknowledged === Boolean(ack))
       checkReview(folder, report, plan, ack ?? recovered)
     } else {
       valid(report.parentOperation === plan.parentOperation && report.acknowledged === Boolean(ack))
       const afterScope = capture(folder, report.afterHash, plan)
-      checkView({ dir, plan }, report, beforeScope.view, afterScope.view)
+      checkView({ dir, plan }, report, beforeScope.view, afterScope.view, issued.documentResident === true)
       if (report.viewportBaseline !== undefined) baselines.add(report.viewportBaseline)
-      else if (report.viewUnchanged === true || report.writerViewHash) strictViews.add(name)
+      else if (issued.documentResident || report.viewUnchanged === true || report.writerViewHash) strictViews.add(name)
       if (promotion) {
         valid(report.digest === proposal.digest && equal(report.copies.map(c => c.source), plan.picks.map(p => p.source)))
         if (ack) valid(equal(ack, { destination: report.destination,
           copies: report.copies.map(({ source, copy }) => ({ source, copy })) }))
+        if (report.renderCheck || report.roundedSourceInk || report.copies.some(c => c.pixelChanges || c.renderEvidence)) {
+          const checked = renderProof(dir, plan, ack, beforeScope, report.renderCheck, report.viewportBaseline)
+          valid(report.rendering === (checked.copies.some(c => c.pixelChanges) ? 'bounded-edge' : 'exact') &&
+            equal(checked.roundedSourceInk, report.roundedSourceInk) && report.execution === 'confirmed' &&
+            equal(report.renderCheck[1], { receipt: name, afterHash: report.afterHash }) &&
+            checked.copies.every(({ mapping, ...copy }, i) => {
+              const { map, png, ...saved } = report.copies[i]
+              return copy.renderEvidence?.classification !== 'mismatch' && equal(copy, saved) &&
+                equal(mapping, read(join(folder, 'mapping-' + (i + 1) + '.json')))
+            }))
+        } else valid(report.rendering === undefined || report.rendering === 'exact')
         for (const [i, c] of report.copies.entries()) checkFile(folder, 'copy-' + (i + 1) + '.png', c.pngHash)
         if (equal(report.destination, durable.destination) && equal(report.copies, durable.copies) &&
             (!observedAt || report.at > observedAt)) observedAt = report.at
@@ -226,8 +289,25 @@ function verification(dir, entries, proposal, issued, ack, recovered) {
           report.property === change.property && report.before === change.before && report.after === change.value)
       }
     }
+    if (!promotion && !drawing && report.rendering !== undefined) {
+      const counts = report.comparisons?.map(c => c.pixels.changedPixels) ?? [report.pixels.changedPixels]
+      valid(report.rendering === (counts.every(Boolean) ? 'changed' : counts.some(Boolean) ? 'partly-unchanged' : 'unchanged'))
+      if (!Array.isArray(plan.edit)) {
+        const { index, reference } = beforeScope
+        const ctx = { dir, plan, index, reference, request: { frameIds: plan.order } }
+        const recalculated = compareObservation(ctx, restore(ctx), loadSample(ctx, name, report.afterHash),
+          report.viewportBaseline, (a, b) => compare(plan.edit, a, b))
+        valid(Object.keys(recalculated).every(key => equal(recalculated[key], report[key])))
+      }
+    }
     reports.push({ at: report.at, receipt: name,
+      ...(plan.action === 'revise' && report.rendering && { rendering: report.rendering }),
+      ...(promotion && { rendering: report.rendering ?? 'exact' }),
+      ...(!drawing && report.viewChangedDuringWrite && { viewChangedDuringWrite: true }),
+      ...(!drawing && report.viewDuringWriteUnknown && { viewDuringWriteUnknown: true }),
       ...(!drawing && report.pageChangedSinceWrite && { pageChangedSinceWrite: true }),
+      ...(!drawing && report.selectionChangedSinceWrite && { selectionChangedSinceWrite: true }),
+      ...(!drawing && report.viewportChangedSinceWrite && { viewportChangedSinceWrite: true }),
       ...(!drawing && report.viewportBaseline && { viewportBaseline: report.viewportBaseline }) })
   }
   for (const name of baselines) valid(strictViews.has(name))
@@ -245,13 +325,40 @@ function validateAcknowledgment(plan, ack) {
     equal(ack.copies.map(c => c.source), plan.picks.map(p => p.source)) && ack.copies.every(c => node(c.copy)))
 }
 
+function checkAttempts(attempts, receipts) {
+  let failure
+  for (const event of attempts) {
+    if (event.status !== 'verified') {
+      if (!unavailableRead(event)) failure = event.at
+      continue
+    }
+    // Legacy successes had no pointer. They can only clear an earlier
+    // failure with evidence captured after it and before the success.
+    const fresh = proof => proof.at <= event.at && (!failure || proof.at > failure)
+    if (event.receipt) {
+      const proof = receipts.get(event.receipt)
+      valid(proof && proof.hash === event.receiptHash && fresh(proof))
+    } else valid([...receipts.values()].some(fresh))
+  }
+}
+
 function failedRecheck(row) {
-  return row.latestAttempt && row.latestAttempt.status !== 'verified' &&
-    (!row.verifiedAt || row.latestAttempt.at >= row.verifiedAt)
+  const event = row.lastConflict ?? row.latestAttempt
+  return event && event.status !== 'verified' && !unavailableRead(event) &&
+    (!row.verifiedAt || event.at >= row.verifiedAt)
 }
 
 function guidance(row) {
+  if (row.status === 'not-executed') return 'The unused permit is spent. A fresh proposal can proceed. Never replay the original.'
+  if (row.restriction === 'affected-designs') {
+    if (row.action === 'explore') return 'Two observations isolate painted bounds on the derived page. Keep that draft and its inputs on hold. Reconcile read-only. Never repeat creation.'
+    if (row.action === 'revise') return 'A later read differs on this draft. Check the affected design before dependent edits. Never repeat the write.'
+    return 'Copy confirmed. Review the render before dependent edits. Independent work may continue. Never repeat the promotion.'
+  }
   if (row.status === 'verified' && !failedRecheck(row)) {
+    if (row.observation === 'unavailable') {
+      return 'The latest read was unavailable. The earlier verification still stands. Check live state before dependent edits.'
+    }
     return 'Keep the verified receipt. No write is needed.'
   }
   if (row.issued) return 'creative-figma reconcile --operation ' + row.operation
@@ -260,7 +367,19 @@ function guidance(row) {
   return 'Check creative-figma auth status and the proposal expiry before applying. Manual mode needs operator approval.'
 }
 
-function inspectEntry({ dir, operation, action }) {
+// 'before' can be saved before a permit is issued. No acknowledgement,
+// checkpoint, recovery attempt or observation can exist at that point.
+function postPermitEvidence(dir, files = readdirSync(dir)) {
+  for (const name of files) {
+    if (['created.json', 'changed.json', 'promoted.json', 'browser-proof.json',
+      'writer-view.json', 'recovered.json', 'verified.json', 'refusal.json', 'absence.json', 'not-executed.json'].includes(name) ||
+      /^(?:review|after|reconcile)-/.test(name)) return true
+    if (name === 'interruption.json' && read(join(dir, name)).status !== 'refused') return true
+  }
+  return false
+}
+
+function inspectEntry({ dir, operation, action }, target) {
   const { receipt, pending } = kinds[action]
   privateDir(dir)
   const entries = new Set(readdirSync(dir))
@@ -298,10 +417,18 @@ function inspectEntry({ dir, operation, action }) {
   if (started?.authorizationMode !== undefined) valid(['manual', 'scoped', 'autonomous'].includes(started.authorizationMode))
   if (started) valid(equal(started.binding, plan.binding) && started.operation === operation && started.digest === proposal.digest && stamp(started.at))
   const issued = get('issued')
+  valid(issued || !postPermitEvidence(dir, entries))
   if (issued) valid(equal(issued.binding, plan.binding) && started && issued.operation === operation && stamp(issued.at) &&
+    (issued.documentResident === undefined || issued.documentResident === true && !plan.binding && action !== 'explore') &&
     Number.isSafeInteger(issued.deadline) && (!Object.hasOwn(issued, 'checkpoint') ||
       (action === 'explore' || (plan.binding && action === 'promote')) && uuid(issued.checkpoint)))
   const ack = get(receipt)
+  if (issued?.refusal !== undefined) valid(uuid(issued.refusal))
+  if (entries.has('refusal.json')) {
+    valid(issued && !ack && !entries.has('writer-view.json') && !entries.has('browser-proof.json') &&
+      !entries.has('verified.json'))
+    validateRefusal(dir, plan, issued)
+  }
   if (plan.binding && action !== 'revise' && (ack || entries.has('browser-proof.json'))) {
     browserProof(dir, plan, issued, ack)
   }
@@ -327,11 +454,17 @@ function inspectEntry({ dir, operation, action }) {
     // writer acknowledged. Its earlier uncertainty remains part of history.
     attempts.push(outcome(read(join(dir, file)), plan, ['verified', 'write-unresolved', interrupted]))
   }
-  const latestAttempt = attempts.sort(later).at(-1)
-  const proof = verification(dir, entries, proposal, issued, ack, recovered)
+  // A contradiction wins same-millisecond ties over a success or outage.
+  const priority = a => unavailableRead(a) ? 0 : a.status === 'verified' ? 1 : 2
+  const latestAttempt = attempts.sort((a,b) => later(a,b) || priority(a) - priority(b)).at(-1)
+  const receipts = new Map()
+  const proof = verification(dir, entries, proposal, issued, ack, recovered, receipts)
   valid(proof || !attempts.some(a => a.status === 'verified'))
+  checkAttempts(attempts, receipts)
   if (plan.binding && proof && action !== 'revise') valid(entries.has('browser-proof.json'))
-  const state = proof ? 'verified' : incident || issued ? interrupted : started ? 'started' : 'prepared'
+  const stopped = entries.has('not-executed.json') && nonExecution(dir, plan)
+  if (stopped) valid(!proof && !ack && !recovered)
+  const state = stopped ? 'not-executed' : proof ? 'verified' : incident || issued ? interrupted : started ? 'started' : 'prepared'
   const milestones = [{ event: 'prepared', expiresAt: plan.expiresAt }]
   if (started) milestones.push({ event: 'started', at: started.at })
   if (issued) milestones.push({ event: 'issued', at: issued.at })
@@ -339,15 +472,119 @@ function inspectEntry({ dir, operation, action }) {
   if (interruption) milestones.push({ event: 'interrupted', at: interruption.at })
   if (recovered) milestones.push({ event: 'recovered' })
   if (proof) milestones.push({ event: 'verified', at: proof.at })
+  if (stopped) milestones.push({ event: 'not-executed', at: stopped.at })
   const at = [...milestones, ...attempts].filter(e => e.at).sort(later).at(-1)?.at ??
     stat(join(dir, 'plan.json')).mtime.toISOString()
   const summary = { operation, action, status: state, at, issued: !!issued, acknowledged: !!ack,
     ...(started?.authorizationMode && { authorizationMode: started.authorizationMode }),
     ...(proof && { verifiedAt: proof.at }),
-    ...(interruption && { reason: interruption.reason, stage: interruption.stage, role: interruption.role }),
+    ...(!proof && !stopped && interruption && { reason: interruption.reason, stage: interruption.stage, role: interruption.role }),
     ...(latestAttempt && { latestAttempt }) }
+  if (entries.has('refusal.json')) summary.permitReturned = true
+  if (stopped) {
+    summary.execution = 'not-executed'
+    summary.resolution = stopped.basis.kind
+    summary.replayed = false
+  }
+  if (proof && unavailableRead(latestAttempt) && latestAttempt.at >= proof.at) {
+    summary.observation = 'unavailable'
+    const last = attempts.findLast(event => !unavailableRead(event))
+    if (last && last.status !== 'verified' && last.at >= proof.at) summary.lastConflict = last
+  }
+  if (proof && action === 'promote') {
+    summary.execution = 'confirmed'
+    summary.rendering = failedRecheck(summary) ? 'recheck-failed' : proof.rendering
+  }
+  const last = attempts.findLast(event => !unavailableRead(event)) ?? interruption
+  if (!proof && last?.inkReview) {
+    valid(issued && ack && last.at >= issued.at && (!interruption || last.at >= interruption.at))
+    const evidence = inspectInkReview(dir, plan, issued, ack, last.inkReview)
+    if (evidence) {
+      summary.execution = 'confirmed'
+      summary.rendering = 'review-required'
+      summary.restriction = 'affected-designs'
+      summary.disputedBounds = evidence.differences.length
+      if (target) summary.independent = independentOfDraft(plan, ack, evidence, target)
+    }
+  }
+  if (!proof && last?.renderCheck) {
+    valid(issued && ack && last.status === 'promoted-unverified' &&
+      (!interruption || last.at >= interruption.at))
+    const scope = capture(privateDir(join(dir, 'before')), issued.before, plan)
+    const { copies } = renderProof(dir, plan, ack, scope, last.renderCheck, null)
+    valid(copies.some(c => c.renderEvidence?.classification === 'mismatch'))
+    summary.execution = 'confirmed'
+    if (unavailableRead(latestAttempt)) {
+      summary.observation = 'unavailable'
+      summary.lastConflict = last
+    }
+    summary.rendering = 'review-required'
+    summary.restriction = 'affected-designs'
+    summary.differences = copies.filter(c => c.renderEvidence).map(c => c.renderEvidence)
+    if (target) summary.independent = independentOfPromotion(plan, ack, copies, target)
+  }
+  const conflict = summary.lastConflict ?? latestAttempt
+  if (proof && ack && failedRecheck(summary) && conflict?.recheckCapture &&
+      isolatedRevision(dir, plan, proof, conflict)) {
+    summary.restriction = 'affected-designs'
+    if (target) summary.independent = independentOfRevision(plan, target)
+  }
   summary.next = guidance(summary)
   return { ...summary, milestones, interruption, verification: proof, attempts }
+}
+
+// A failed first observation cannot enter this path. Only a later, pinned
+// recheck of a previously verified edit can establish localized draft drift.
+function isolatedRevision(dir, plan, proof, conflict) {
+  const { receipt, afterHash } = conflict.recheckCapture
+  const { index, reference } = read(join(dir, 'before', 'scope.json'))
+  const ctx = { dir, plan, index, reference, request: { frameIds: plan.order } }
+  const baseline = read(join(dir, proof.receipt, 'verified.json'))
+  const original = loadSample(ctx, proof.receipt, baseline.afterHash)
+  const current = loadSample(ctx, receipt, afterHash)
+  const { view, ...scope } = current.scope
+  const { view: oldView, ...protectedScope } = original.scope
+  if (!validView(view) || !validView(oldView) || !equal(scope, protectedScope) ||
+      !sameRaster(original.reference, current.reference)) return false
+  const affected = new Set([plan.edit].flat().map(e => e.frame))
+  const identity = sample => ({ ...sample.data, frames: sample.data.frames.map((f, i) => {
+    if (!affected.has(f.id)) return { ...f, png: digest(sample.pngs[i]) }
+    return { ...f, layers: f.layers.map(({ id, parentId, type }) => ({ id, parentId, type })) }
+  }) })
+  if (!equal(identity(original), identity(current))) return false
+  const before = restore(ctx)
+  try { compare(plan.edit, before, { ...current, scope: { ...scope, view: before.scope.view } }) }
+  catch (error) { return error.message === conflict.reason }
+  return false
+}
+
+function independentOfRevision(plan, target) {
+  if (plan.title !== target.title || plan.parentOperation === target.parentOperation ||
+      plan.parentOperation === target.operation || plan.page === target.page || plan.pageId === target.pageId ||
+      target.destination?.id === plan.pageId || target.destination?.name === plan.page) return false
+  // Require a positive path for every reference, or the same pinned direct
+  // reference outside this draft. Do not guess ancestry from a node name.
+  if (target.sources) return target.sources.length > 0 &&
+    target.sources.every(s => s.path.length >= 2 && s.path[0].id && s.path[0].id !== plan.pageId &&
+      s.path.at(-1).id === s.target && !s.path.some(n => plan.order.includes(n.id)))
+  return !!target.referenceId && target.referenceId === plan.referenceId && !plan.sources
+}
+
+function assessment(row) {
+  const conflict = failedRecheck(row) && !row.resolvedBy && !row.disputedBounds
+  const confirmed = row.status === 'verified' || row.execution === 'confirmed'
+  const held = needsAttention(row)
+  const idle = !row.issued || row.status === 'not-executed'
+  return {
+    execution: confirmed ? 'confirmed' : idle ? (row.status === 'not-executed' ? 'not-executed' : 'not-issued') :
+      row.acknowledged ? 'acknowledged' : 'unknown',
+    structure: conflict ? 'recheck-required' : confirmed ? 'verified' : 'unverified',
+    rendering: conflict ? 'recheck-required' : row.verification?.rendering ?? row.rendering ??
+      (confirmed ? 'exported' : 'unverified'),
+    protection: conflict ? 'recheck-required' : confirmed ? 'verified' : 'unverified',
+    observation: row.observation ?? (row.disputedBounds ? 'conflict' : conflict ? 'conflict' : confirmed ? 'verified' : 'unverified'),
+    restriction: !held ? 'none' : row.restriction ?? 'document'
+  }
 }
 
 function catalog(root) {
@@ -365,15 +602,16 @@ function catalog(root) {
   return map
 }
 
-function describe(entry, entries, rechecking = false) {
+function describe(entry, entries, rechecking = false, target) {
   const { operation, action } = entry
   if (action) {
     try {
-      const row = inspectEntry(entry)
+      const row = inspectEntry(entry, target)
       if (entries && action !== 'explore' && row.status === 'verified' &&
           (rechecking || failedRecheck(row))) {
         try { linkSuccessor(entries, entry, row) } catch { /* No inference from incomplete evidence. */ }
       }
+      row.outcomes = assessment(row)
       return row
     } catch { /* Isolate a damaged entry from the rest of the journal. */ }
   }
@@ -384,19 +622,53 @@ function describe(entry, entries, rechecking = false) {
 
 // Both captures have already passed inspectEntry's integrity checks. Compare
 // every layer, native render and protected scope, including any prior copies.
-// The active page and camera can differ between independently verified
-// operations. On the same page keep requiring the same selection.
+// The user's view is local to each independently verified operation.
 function snapshot(entry, folder) {
   const dir = privateDir(join(entry.dir, folder))
   const { ['scope.json']: scopeHash, ...files } = read(join(dir, 'files.json'))
   const { view, ...scope } = JSON.parse(checkFile(dir, 'scope.json', scopeHash))
   valid(validView(view))
-  return { files, view, scope }
+  return { dir, files, scope }
 }
 
 function sameSnapshot(a, b) {
-  return equal(a.files, b.files) && equal(a.scope, b.scope) &&
-    (a.view.page !== b.view.page || equal(a.view.selection, b.view.selection))
+  if (!equal(a.scope, b.scope) || !equal(Object.keys(a.files).sort(), Object.keys(b.files).sort())) return false
+  return Object.entries(a.files).every(([name, sha]) => sha === b.files[name] ||
+    (/^(?:frame-[1-9]\d*|reference(?:-[1-9]\d*)?)\.png$/.test(name) &&
+      sameRaster(checkFile(a.dir, name, sha), checkFile(b.dir, name, b.files[name]))))
+}
+
+// Only the same pinned file can join separate draft histories. Legacy
+// unkeyed operations cannot establish this from a page title or ID alone.
+function sameDocument(entries, a, b) {
+  function parent(p) {
+    const entry = entries.get(p.parentOperation)
+    valid(entry?.action === 'explore')
+    const owner = read(join(privateDir(entry.dir), 'plan.json'))
+    valid(owner.plan.operation === p.parentOperation && owner.digest === p.parentDigest &&
+      hash(owner.plan) === p.parentDigest && equal(owner.plan.binding, p.binding))
+    return owner.plan
+  }
+  const left = parent(a), right = parent(b)
+  return a.binding ? a.binding.backend === 'browser' && !!a.binding.workspace && !!a.binding.fileKey &&
+    equal(a.binding, b.binding) : /^[a-f0-9]{64}$/.test(left.documentHash) && left.documentHash === right.documentHash
+}
+
+function verifyAppend({ dir }, previous, before, after) {
+  const { plan } = read(join(dir, 'plan.json'))
+  const receipt = read(join(dir, 'verified.json'))
+  checkDestination({ plan, dir }, before)
+  valid(sameDestination(previous, before) && after.id === before.id && after.name === before.name &&
+    after.stamp === before.stamp && receipt.destination.id === after.id)
+  const prior = destinationFrames(before), next = destinationFrames(after)
+  const count = prior.frames.length
+  valid(next.frames.length === count + plan.picks.length && equal(before.tags, after.tags.slice(0, count)) &&
+    equal(prior.frames, next.frames.slice(0, count)) && sameRaster(prior.pngs, next.pngs.slice(0, count)))
+  for (const [i, pick] of plan.picks.entries()) {
+    const copy = receipt.copies[i], tag = after.tags[count + i]
+    valid(tag.operation === plan.operation && tag.source === pick.source && tag.id === copy.copy &&
+      copy.pngHash === digest(next.pngs[count + i]))
+  }
 }
 
 // A later receipt alone says nothing about an older one. Follow every
@@ -404,9 +676,10 @@ function sameSnapshot(a, b) {
 // in order, requiring the exact result of each as the next starting point.
 function linkSuccessor(entries, entry, row) {
   const failed = failedRecheck(row)
+  const conflict = row.lastConflict ?? row.latestAttempt
   if (failed && !(row.action === 'revise'
-    ? ['edit-mismatch', 'unexpected-layer-change'].includes(row.latestAttempt.reason)
-    : row.latestAttempt.reason === 'unexpected-copy-count')) return
+    ? ['edit-mismatch', 'unexpected-layer-change'].includes(conflict.reason)
+    : conflict.reason === 'unexpected-copy-count')) return
   const { plan } = read(join(entry.dir, 'plan.json'))
   const issued = read(join(entry.dir, 'issued.json'))
   const destination = row.action === 'promote' && read(join(entry.dir, 'verified.json')).destination.id
@@ -414,28 +687,36 @@ function linkSuccessor(entries, entry, row) {
   for (const candidate of entries.values()) {
     if (candidate.action !== row.action || candidate.operation === row.operation) continue
     const dir = privateDir(candidate.dir)
-    if (!stat(join(dir, 'issued.json'))) continue
+    if (!stat(join(dir, 'issued.json')) && !postPermitEvidence(dir)) continue
     const { plan: next } = read(join(dir, 'plan.json'))
-    if (next.parentOperation !== plan.parentOperation || !equal(next.binding, plan.binding) ||
-        (destination && next.destination.id !== destination)) continue
+    const different = next.parentOperation !== plan.parentOperation
+    if (!equal(next.binding, plan.binding) || (destination ? next.destination.id !== destination : different)) continue
+    if (different && !sameDocument(entries, plan, next)) continue
     const { at } = read(join(dir, 'issued.json'))
     if (at < issued.at) continue
-    valid(at > issued.at && next.parentDigest === plan.parentDigest && next.pageId === plan.pageId &&
-      equal(next.order, plan.order))
+    if (nonExecution(dir, next)) continue
+    valid(at > issued.at && (different || (next.parentDigest === plan.parentDigest && next.pageId === plan.pageId &&
+      equal(next.order, plan.order))))
     later.push({ candidate, at })
   }
   if (!later.length) return
   let current = row, resolvedBy
   for (const { candidate, at } of later.sort((a, b) => a.at.localeCompare(b.at))) {
     const next = inspectEntry(candidate)
-    valid(current.verifiedAt < at && next.status === 'verified' && next.verifiedAt >= at &&
-      sameSnapshot(snapshot(entry, current.verification.receipt), snapshot(candidate, 'before')))
+    valid(current.verifiedAt < at && next.status === 'verified' && next.verifiedAt >= at && !failedRecheck(next))
+    const previous = snapshot(entry, current.verification.receipt)
+    const before = snapshot(candidate, 'before')
+    if (destination) {
+      const after = snapshot(candidate, next.verification.receipt)
+      verifyAppend(candidate, previous.scope.destination, before.scope.destination, after.scope.destination)
+    } else valid(sameSnapshot(previous, before))
     // Older clients recorded a mismatch even for a proven successor.
     // Require a later explicit read AND its verified capture. A subsequent
     // approved edit can extend the chain without reopening that old hold.
     const observedAt = next.verification.observedAt ?? next.verifiedAt
-    if (failed && next.latestAttempt?.status === 'verified' &&
-        next.latestAttempt.at >= observedAt && observedAt > row.latestAttempt.at) resolvedBy = next.operation
+    const observation = next.attempts.findLast(event => !unavailableRead(event))
+    if (failed && observation?.status === 'verified' &&
+        observation.at >= observedAt && observedAt > conflict.at) resolvedBy = next.operation
     current = next
     entry = candidate
   }
@@ -462,35 +743,125 @@ export function viewportBaseline(row) {
 // the barrier from the matching draft's journal when a new owner pairs.
 // An earlier, unacknowledged exploration may still be creating its page.
 // A new parent or a first negative read cannot clear the file-wide hold.
-export function checkBrowserWrites(root, binding) {
+export function checkBrowserWrites(root, binding, target) {
   if (!binding) return
+  if (target) check(equal(target.binding, binding), 'write-unresolved')
   const entries = catalog(root)
   for (const entry of entries.values()) {
     check(entry.action, 'write-unresolved')
     const dir = privateDir(entry.dir)
-    if (!stat(join(dir, 'issued.json'))) continue
+    const issued = stat(join(dir, 'issued.json'))
+    if (!issued && !postPermitEvidence(dir)) continue
     const { plan, digest } = read(join(dir, 'plan.json'))
-    const permit = read(join(dir, 'issued.json'))
-    check(hash(plan) === digest && equal(permit.binding, plan.binding), 'write-unresolved')
+    check(hash(plan) === digest && plan.operation === entry.operation && plan.action === entry.action &&
+      (!issued || equal(read(join(dir, 'issued.json')).binding, plan.binding)), 'write-unresolved')
     if (!equal(plan.binding, binding)) continue
-    const row = describe(entry, entries)
-    check(row.issued && row.status === 'verified' && !needsAttention(row), 'write-unresolved')
+    check(issued, 'write-unresolved')
+    checkPriorWrite(entry, entries, target)
   }
 }
 
-export function unresolvedWrites(root, parent) {
-  const pending = new Set()
+function checkPriorWrite(entry, entries, target) {
+  const row = describe(entry, entries, false, target)
+  check(row.issued && (row.status === 'not-executed' || (row.status === 'verified' && !needsAttention(row)) ||
+    (row.restriction === 'affected-designs' && row.independent === true)), 'write-unresolved')
+}
+
+// A managed worker can disappear after issuing a permit. Reconstruct the
+// same-file barrier for a later writer, even when it targets another round.
+// Legacy receipts have no file-key evidence. Never infer it from a title.
+export function checkDesktopWrites(root, target) {
+  if (target.binding) return
+  const parents = new Map()
+  function fileOf(plan) {
+    if (plan.action === 'explore') return plan.documentHash
+    const id = plan.parentOperation
+    check(uuid(id), 'write-unresolved')
+    if (!parents.has(id)) {
+      const group = privateDir(join(privateDir(root), 'operations'))
+      const parent = read(join(privateDir(join(group, id)), 'plan.json'))
+      check(parent.plan.action === 'explore' && parent.plan.operation === id &&
+        !parent.plan.binding && hash(parent.plan) === parent.digest, 'write-unresolved')
+      parents.set(id, parent)
+    }
+    const parent = parents.get(id)
+    check(parent.digest === plan.parentDigest, 'write-unresolved')
+    return parent.plan.documentHash
+  }
+  const documentHash = fileOf(target)
+  if (documentHash === undefined) return
+  check(/^[a-f0-9]{64}$/.test(documentHash), 'document-mismatch')
+  const entries = catalog(root)
+  for (const entry of entries.values()) {
+    check(entry.action, 'write-unresolved')
+    const dir = privateDir(entry.dir)
+    const issued = stat(join(dir, 'issued.json'))
+    if (!issued && !postPermitEvidence(dir)) continue
+    const { plan, digest } = read(join(dir, 'plan.json'))
+    check(plan.operation === entry.operation && plan.action === entry.action &&
+      hash(plan) === digest, 'write-unresolved')
+    if (plan.binding || fileOf(plan) !== documentHash) continue
+    check(issued, 'write-unresolved')
+    checkPriorWrite(entry, entries, target)
+  }
+}
+
+// Only for connection lifetime. A fresh review can describe the same work.
+// Retain every effect and constraint (including dependencies, ordering,
+// binding and destination). Never transfer a grant or rewrite either plan.
+function intent({ operation, baseline, reviewHash, expiresAt, ...work }) {
+  return work
+}
+
+// Share the expensive independent receipt checks between both idle guards.
+// A later recheck of an older write cannot satisfy a newly prepared request.
+function childWork(root, parent, includeProposals) {
+  const unresolved = new Set(), prepared = [], verified = []
+  let protectedPlan = false
   for (const entry of catalog(root).values()) {
     if (entry.action !== 'revise' && entry.action !== 'promote') continue
     const dir = privateDir(entry.dir)
-    if (!stat(join(dir, 'issued.json'))) continue
+    const issued = stat(join(dir, 'issued.json'))
+    const missing = !issued && postPermitEvidence(dir)
+    if (!issued && !missing && (!includeProposals || stat(join(dir, 'interruption.json')))) continue
     const { plan } = read(join(dir, 'plan.json'))
     if (plan.parentOperation !== parent) continue
+    valid(!missing)
+    if (!issued) {
+      if (Date.parse(plan.expiresAt) <= Date.now()) continue
+      const row = describe(entry)
+      if (row.status !== 'prepared') protectedPlan = true
+      else prepared.push({ at:row.at, expiresAt:plan.expiresAt, work:intent(plan) })
+      continue
+    }
     const row = describe(entry)
     valid(row.issued)
-    if (row.status !== 'verified') pending.add(entry.operation)
+    if (row.status === 'not-executed') continue
+    // A render review needn't pin an idle connection. The source round's
+    // own writer must still see the hold, including legacy unkeyed plans.
+    if (row.status !== 'verified' && !(includeProposals && row.restriction === 'affected-designs')) unresolved.add(entry.operation)
+    else if (includeProposals && !needsAttention(row)) {
+      const at = row.milestones.find(m => m.event === 'issued').at
+      if (at <= row.verifiedAt) verified.push({ at, expiresAt:plan.expiresAt, work:intent(plan) })
+    }
   }
-  return pending
+  // Version 1 uses a fixed 15-minute lifetime. Require a replacement
+  // prepared no earlier and actually issued after the original proposal.
+  const proposal = protectedPlan || prepared.some(p => !verified.some(v =>
+    v.expiresAt >= p.expiresAt && v.at > p.at && equal(v.work, p.work)))
+  return { unresolved, proposal }
+}
+
+export function residentWork(root, parent) {
+  return childWork(root, parent, true)
+}
+
+export function pendingProposal(root, parent) {
+  return residentWork(root, parent).proposal
+}
+
+export function unresolvedWrites(root, parent) {
+  return childWork(root, parent, false).unresolved
 }
 
 // Only an explicit, unambiguous ID may reveal design data. A failed
@@ -536,7 +907,8 @@ export function history(root) {
 }
 
 export function needsAttention(row) {
-  return !['verified', 'prepared', 'refused'].includes(row.status) || Boolean(failedRecheck(row) && !row.resolvedBy)
+  return row.status !== 'not-executed' &&
+    (!['verified', 'prepared', 'refused'].includes(row.status) || Boolean(failedRecheck(row) && !row.resolvedBy))
 }
 
 export function status(root) {

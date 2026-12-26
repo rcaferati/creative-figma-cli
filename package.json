@@ -1,6 +1,6 @@
 {
   "name": "creative-figma",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "A CLI for AI agents to create and revise editable Figma designs with independent verification of every write.",
   "author": "Rafael Caferati",
   "license": "MIT",
@@ -9,14 +9,44 @@
     "type": "git",
     "url": "git+https://github.com/rcaferati/creative-figma-cli.git"
   },
-  "bugs": { "url": "https://github.com/rcaferati/creative-figma-cli/issues" },
-  "keywords": ["figma", "cli", "ai-agents", "design-automation", "cape"],
+  "bugs": {
+    "url": "https://github.com/rcaferati/creative-figma-cli/issues"
+  },
+  "keywords": [
+    "figma",
+    "cli",
+    "ai-agents",
+    "design-automation",
+    "cape"
+  ],
   "type": "module",
-  "bin": { "creative-figma": "bin/creative-figma" },
-  "files": ["bin", "src", "bridge", "desktop", "docs", "examples", "AGENTS.md", "LICENSE", "skills"],
-  "engines": { "node": ">=22.13.0" },
+  "bin": {
+    "creative-figma": "bin/creative-figma"
+  },
+  "files": [
+    "bin",
+    "src",
+    "bridge",
+    "desktop",
+    "docs",
+    "examples",
+    "AGENTS.md",
+    "LICENSE",
+    "skills"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",
     "test:package": "node --test test/package-smoke.mjs"
-  }
+  },
+  "dependencies": {
+    "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+    "quickjs-emscripten-core": "0.32.0"
+  },
+  "bundleDependencies": [
+    "@jitl/quickjs-wasmfile-release-sync",
+    "quickjs-emscripten-core"
+  ]
 }

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { verifyDerivation } from '../src/derive-proof.mjs'
+import { verifyCopy } from '../src/verify-copy.mjs'
 
 function layer(id, type, parentId, x, y, ox, oy, width, height) {
   return { id, parentId, type, name: 'Entry', width, height, x, y,
@@ -66,6 +67,86 @@ test('different nested origins and recipe order retain exact native text, instan
   s.layers.push(heading('30:8', '30:2', 200, 50, 100, 200))
   s.claims.push({ ...s.claims[1], copy: '30:8', parent: '30:2' })
   assert.deepEqual(s.proof().at(-1).mapping, [{ source: '10:3', copy: '30:8' }])
+})
+
+test('copy errors identify only the first changed layer and top-level field', () => {
+  const s = sample()
+  s.layers[5].name = 'private name'
+  s.layers[5].characters = 'private text'
+  assert.throws(s.proof, {
+    message: 'copy-layer-mismatch',
+    copyMismatch: { source: 'I20:3;8:3', copy: 'I30:6;8:3', index: 2, property: 'name' }
+  })
+  s.layers[4].componentProperties.State.value = 'private value'
+  assert.throws(s.proof, {
+    message: 'copy-layer-mismatch',
+    copyMismatch: { source: '20:3', copy: '30:6', index: 1, property: 'componentProperties' }
+  })
+  const next = sample()
+  next.layers[2].segments[0].textStyleId = 'private style'
+  assert.throws(next.proof, {
+    message: 'copy-layer-mismatch',
+    copyMismatch: { source: '10:3', copy: '30:4', index: 0, property: 'segments' }
+  })
+})
+
+// The same section is placed in two shorter viewports. The mobile copy
+// also moves horizontally. Both retain the original editable geometry.
+function viewport({ mobile = true } = {}) {
+  const [x, width, height, y, sectionHeight] = mobile ? [1540, 390, 844, 753, 357] : [0, 1440, 900, 758, 160]
+  const from = mobile ? 1550 : 0
+  const visible = { visible: true, isMask: false, rotation: 0 }
+  const root = { ...layer('3:1', 'FRAME', null, x, 0, 0, 0, width, height), ...visible,
+    clipsContent: true, cornerRadius: 0, topLeftRadius: 0, topRightRadius: 0,
+    bottomLeftRadius: 0, bottomRightRadius: 0 }
+  function section(prefix, parentId, offset) {
+    const frame = { ...layer(prefix + ':2', 'FRAME', parentId, 0, y, offset, 0, width, sectionHeight), ...visible }
+    frame.absoluteRenderBounds = { ...frame.absoluteBoundingBox }
+    return [frame, heading(prefix + ':3', frame.id, 25, 24, offset, y),
+      layer(prefix + ':4', 'RECTANGLE', frame.id, 24, 106, offset, y, 100, 1)]
+  }
+  const original = section('2', null, from)
+  const copied = section('3', root.id, x)
+  copied[0].absoluteRenderBounds.height = height - y
+  if (mobile) copied[2].absoluteRenderBounds = null
+  const reference = { kind: 'sources', sources: [pin(original, '2:1', '2:9')] }
+  const data = { pageId: '3:0', frames: [{ id: root.id, layers: [root, ...copied] }] }
+  const claim = { source: original[0].id, copy: copied[0].id, parent: root.id, frame: root.id }
+  return { original, root, copied, proof: () => verifyDerivation(reference, data, [claim]) }
+}
+
+test('native copies preserve geometry when cropped by a shorter viewport', () => {
+  for (const mobile of [false, true]) {
+    const { proof, copied } = viewport({ mobile })
+    assert.equal(proof()[0].mapping.length, 3)
+    assert.equal(copied[0].height, mobile ? 357 : 160)
+    assert.equal(copied[0].absoluteRenderBounds.height, mobile ? 91 : 142)
+  }
+})
+
+test('clipping needs a proven frame edge and never excuses changed content or missing ink', () => {
+  for (const change of [
+    s => { s.root.clipsContent = false },
+    s => { s.root.isMask = true },
+    s => { s.root.bottomLeftRadius = 2 },
+    s => { s.root.absoluteBoundingBox.width++ },
+    s => { s.root.relativeTransform[0][2]++ },
+    s => { s.copied[0].absoluteRenderBounds.height-- },
+    s => { s.copied[0].absoluteRenderBounds = null },
+    s => { s.copied[0].absoluteBoundingBox.height-- },
+    s => { s.copied[0].height-- },
+    s => { s.copied[1].absoluteRenderBounds = null },
+    s => { s.copied[1].characters += '!' },
+    s => { delete s.copied[2].absoluteRenderBounds },
+    s => { s.copied[2].absoluteRenderBounds = { ...s.copied[2].absoluteBoundingBox } },
+    s => { s.copied[2].x++ },
+    s => { s.copied[2].visible = false },
+    s => { s.original[0].absoluteBoundingBox = null }
+  ]) {
+    const s = viewport()
+    change(s)
+    assert.throws(s.proof, /copy-/, String(change))
+  }
 })
 
 test('a full frame can be placed directly on the new page', () => {
@@ -134,6 +215,83 @@ test('rounding cannot explain edited local properties, displaced ink, an incorre
   }
 })
 
+// Two native readings of the same translated ink. Rounding the already
+// rounded right edge at its new origin misses by one float32 step.
+function translatedTitle() {
+  const tree = (prefix, x, left, width) => {
+    const panel = layer(prefix + ':1', 'FRAME', null, x, 0, 0, 0, 1440, 900)
+    const title = heading(prefix + ':2', panel.id, 88, 10, x, 0)
+    Object.assign(title.absoluteRenderBounds, { x: left, width })
+    return { id: panel.id, layers: [panel, title] }
+  }
+  const source = tree('5', 2600, 2689.198486328125, 84.488037109375)
+  const copy = tree('6', 16400, 16489.19921875, 84.486328125)
+  const proof = () => verifyDerivation({ kind: 'sources', sources: [pin(source.layers, '10:1')] },
+    { pageId: '30:1', frames: [copy] },
+    [{ source: source.id, copy: copy.id, parent: '30:1', frame: copy.id }])
+  return { source, copy, proof }
+}
+
+test('translated ink can share an underlying edge even when re-rounding the source would miss', () => {
+  const { source, copy, proof } = translatedTitle()
+  const a = source.layers[1].absoluteRenderBounds
+  const b = copy.layers[1].absoluteRenderBounds
+  assert.equal(Math.fround(a.x + a.width + 13800) - (b.x + b.width), 1 / 512)
+  assert.equal(proof()[0].mapping.length, 2)
+  assert.equal(verifyCopy(source, copy, copy.layers[0]).length, 2)
+  assert.equal(verifyCopy(copy, source, source.layers[0]).length, 2)
+})
+
+test('the placement delta stays independent of a child layout origin that also rounded', () => {
+  const { source, copy, proof } = translatedTitle()
+  for (const [tree, x, width] of [
+    [source, 3234.56591796875, 49.550048828125],
+    [copy, 17034.56640625, 49.548828125]
+  ]) {
+    const n = tree.layers[1]
+    n.x = n.relativeTransform[0][2] = 634.56591796875
+    n.absoluteBoundingBox.x = x
+    Object.assign(n.absoluteRenderBounds, { x, width })
+  }
+  assert.equal(proof()[0].mapping.length, 2)
+})
+
+test('at an exact midpoint both edges must round to even, with a position-dependent cap at larger scales', () => {
+  const step = 1 / 512
+  const tree = (prefix, origin, edge) => {
+    const frame = layer(prefix + ':1', 'FRAME', null, origin, 0, 0, 0, 1440, 900)
+    const title = heading(prefix + ':2', frame.id, 0, 10, origin, 0)
+    title.absoluteRenderBounds.x = edge
+    return { id: frame.id, layers: [frame, title] }
+  }
+  const source = tree(1, 16500, 16500)
+  const even = tree(2, 16600 + step, 16600)
+  assert.equal(verifyCopy(source, even, even.layers[0]).length, 2)
+  const odd = tree(2, 16600, 16600 + step)
+  assert.throws(() => verifyCopy(source, odd, odd.layers[0]), /copy-bounds-mismatch/)
+  const far = tree(3, 33600 + 2 * step, 33600)
+  assert.equal(verifyCopy(tree(1, 33500, 33500), far, far.layers[0]).length, 2)
+  far.layers[1].absoluteRenderBounds.x -= 2 * step
+  assert.throws(() => verifyCopy(tree(1, 33500, 33500), far, far.layers[0]), /copy-bounds-mismatch/)
+})
+
+test('ink rounding never excuses a disjoint edge, a fabricated origin or a native edit', () => {
+  for (const change of [
+    // Same width discrepancy as the real case, but both edges shift left.
+    n => { n.absoluteRenderBounds.x -= 1 / 512 },
+    n => { n.absoluteRenderBounds.width += 1e-8 },
+    n => { n.absoluteRenderBounds.y += 1e-8 },
+    n => { n.absoluteBoundingBox.x += 1 / 2048 },
+    n => { n.width += 1e-6 },
+    n => { n.characters += '!' },
+    n => { n.relativeTransform[0][2] += 1e-6 }
+  ]) {
+    const { copy, proof } = translatedTitle()
+    change(copy.layers[1])
+    assert.throws(proof, /copy-/, String(change))
+  }
+})
+
 test('independent proof rejects unknown, unplaced, incomplete and overlapping claims', () => {
   for (const change of [
     s => s.claims.pop(),
@@ -197,5 +355,45 @@ test('changed copy content, child positions or instance properties invalidate th
     const s = sample()
     change(s.layers)
     assert.throws(s.proof, /copy-/, String(change))
+  }
+})
+
+function strokedPath() {
+  function tree(prefix, origin, left, span) {
+    const frame = layer(prefix + ':1', 'FRAME', null, origin, 0, 0, 0, 1440, 900)
+    const panel = layer(prefix + ':2', 'FRAME', frame.id, Math.fround(670.2), 0, origin, 0, 740, 600)
+    const x = panel.absoluteBoundingBox.x = Math.fround(panel.absoluteBoundingBox.x)
+    panel.absoluteRenderBounds = { ...panel.absoluteBoundingBox }
+    const curve = layer(prefix + ':3', 'VECTOR', panel.id, 47.14689636230469, 160, x, 0, Math.fround(644.84), 230)
+    curve.absoluteBoundingBox.x = Math.fround(curve.absoluteBoundingBox.x)
+    Object.assign(curve.absoluteRenderBounds, { x: left, width: span })
+    Object.assign(curve, { strokes: [{ type: 'SOLID', visible: true }], strokeWeight: Math.fround(6.192),
+      vectorPaths: [{ data: 'M 0 0 L 12 12' }], effects: [] })
+    return { id: frame.id, layers: [frame, panel, curve] }
+  }
+  const a = tree(1, 0, 714.2509155273438, 651.0327758789062)
+  const b = tree(2, 18400, 19114.248046875, 651.033203125)
+  return { a, b, proof: () => verifyDerivation({ kind: 'sources', sources: [pin(a.layers, '10:1')] },
+    { pageId: '30:1', frames: [b] }, [{ source: a.id, copy: b.id, parent: '30:1', frame: b.id }]) }
+}
+
+test('stroked vector ink accounts for both nested float32 origins and both local edges', () => {
+  const { a, b, proof } = strokedPath()
+  assert.equal(proof()[0].mapping.length, 3)
+  assert.equal(verifyCopy(a, b, b.layers[0]).length, 3)
+  assert.equal(verifyCopy(b, a, a.layers[0]).length, 3)
+  for (const change of [
+    n => { n.vectorPaths[0].data += ' Z' },
+    n => { n.strokeWeight += 1e-5 },
+    n => { n.relativeTransform[0][2] += 1e-5 },
+    n => { n.absoluteBoundingBox.x -= 1 / 512 },
+    n => { n.absoluteRenderBounds.x -= 1 / 512 },
+    n => { n.absoluteRenderBounds.width -= 1 / 512 },
+    n => { n.absoluteRenderBounds.x += 1e-8 },
+    n => { n.absoluteRenderBounds.y += 1e-6 }
+  ]) {
+    const pair = strokedPath()
+    change(pair.b.layers[2])
+    assert.throws(pair.proof, /copy-/, String(change))
   }
 })

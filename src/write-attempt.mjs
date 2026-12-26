@@ -1,5 +1,5 @@
 import { check } from './commands.mjs'
-import { inspect, unresolvedWrites, checkBrowserWrites } from './journal.mjs'
+import { inspect, unresolvedWrites, checkBrowserWrites, checkDesktopWrites } from './journal.mjs'
 import { checkGrant, once, stamp } from './plan.mjs'
 import { readiness } from './browser-home.mjs'
 import { interrupt } from './outcomes.mjs'
@@ -7,7 +7,7 @@ import { interrupt } from './outcomes.mjs'
 export function checkPrepared(ctx) {
   const { operation, parentOperation, expiresAt } = ctx.plan
   check(inspect(ctx.paths.base, operation).status === 'prepared', 'operation-already-used')
-  checkBrowserWrites(ctx.paths.base, ctx.plan.binding)
+  checkBrowserWrites(ctx.paths.base, ctx.plan.binding, ctx.plan)
   if (parentOperation) check(!unresolvedWrites(ctx.paths.base, parentOperation).size, 'write-unresolved')
   check(Date.now() < Date.parse(expiresAt), 'approval-expired')
 }
@@ -18,6 +18,8 @@ export async function writeAttempt(ctx, grant, reload, execute, runtime) {
   const { operation, action } = ctx.plan
   let started = false
   function begin(answer, verifiedAt) {
+    checkDesktopWrites(ctx.paths.base, ctx.plan)
+    if (typeof grant !== 'function') checkBrowserWrites(ctx.paths.base, ctx.plan.binding, ctx.plan)
     const { mode } = checkGrant(ctx, answer, runtime)
     once(ctx.dir, 'started.json', { operation, digest: ctx.digest, at: stamp(), authorizationMode: mode,
       ...(ctx.plan.binding && { binding: ctx.plan.binding }), ...(verifiedAt && { verifiedAt }) })

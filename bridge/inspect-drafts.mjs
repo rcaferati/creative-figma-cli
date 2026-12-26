@@ -1,5 +1,5 @@
 // Serialized into a fresh observer. It receives IDs only, never drawing code.
-export async function inspectDrafts(figma, request, onGuard, fonts, onFrame) {
+export async function inspectDrafts(figma, request, onGuard, fonts, onFrame, documentResident) {
   function check(ok, message) {
     if (!ok) throw new Error(message)
   }
@@ -18,6 +18,7 @@ export async function inspectDrafts(figma, request, onGuard, fonts, onFrame) {
 
   const key = () => { try { return figma.fileKey || '' } catch { return '' } }
   function view() {
+    if (documentResident === true && pinned) return JSON.stringify([key(), figma.root.id, figma.root.name])
     const active = figma.currentPage
     const camera = figma.viewport
     return JSON.stringify([key(), figma.root.id, figma.root.name, active.id,
@@ -159,12 +160,19 @@ export async function inspectDrafts(figma, request, onGuard, fonts, onFrame) {
       frame.png = null
     }
   }
-  for (const node of instances) {
-    check(await component(node) === links.get(node.id), 'Draft component changed')
+  async function components() {
+    for (const node of instances) {
+      check(await component(node) === links.get(node.id), 'Draft component changed')
+    }
   }
+  if (instances.length) await components()
   // Check all frames together. Exporting the last can race an edit to the first.
   check(snapshot() === before, 'Draft changed during export')
-  if (onGuard) onGuard(() => check(snapshot() === before, 'draft-changed'))
+  if (onGuard) {
+    const unchanged = () => check(snapshot() === before, 'draft-changed')
+    if (instances.length) unchanged.components = components
+    onGuard(unchanged)
+  }
   checkView()
   return result
 }
