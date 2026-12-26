@@ -12,17 +12,14 @@
 
 ## Install and run the guide
 
-Use Node.js 22.13+ and npm. On Windows, follow the [PowerShell instructions](docs/browser.md#install-in-a-separate-home). On macOS, run `npm pack` in the repository root, then run the following commands in the same folder.
+Use Node.js 22.13 or later and npm. On Windows, follow the [PowerShell instructions](docs/browser.md#install-in-a-separate-home). On macOS, install [`creative-figma`](https://www.npmjs.com/package/creative-figma) and run the guide.
 
 ```sh
-APP="$HOME/.local/share/creative-figma"
-npm install --prefix "$APP" --offline --ignore-scripts --no-audit --no-fund \
-  ./creative-figma-0.1.0-dev.0.tgz
-export PATH="$APP/node_modules/.bin:$PATH"
+npm install -g creative-figma
 creative-figma guide
 ```
 
-The guide works offline. It returns JSON with the workflow, the example recipe path and its hash. The `PATH` change lasts for this shell.
+The guide works offline and leaves Figma closed. It returns JSON with the workflow, the example recipe path and its hash. Run `creative-figma --version` to check the installed version.
 
 ## Propose your first two posters
 
@@ -85,6 +82,8 @@ Use a [trusted custom recipe](docs/explore.md#write-a-recipe) for a different la
 
 [First session](docs/first-session.md) · [Desktop setup](docs/local.md) · [Chrome setup](docs/browser.md) · [Agent skill](skills/creative-figma/SKILL.md) · [Recovery](docs/recovery.md)
 
-Build the CLI from source. The npm package and Community plugin are unpublished. When using Chrome, work in a disposable file. The CLI verifies changes in the editor. Check cloud sync before closing a shared file.
+Desktop setup imports the bundled Creative Figma Bridge. When using Chrome, work in a disposable file. The CLI verifies changes in the editor. Check cloud sync before closing a shared file.
+
+To uninstall the command, run `npm uninstall -g creative-figma`. This leaves the local journal, browser profile and Desktop plugin registration in place.
 
 Licensed under the [MIT License](LICENSE). This project has no affiliation with or endorsement from Figma.

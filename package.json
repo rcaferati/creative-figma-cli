@@ -1,9 +1,16 @@
 {
   "name": "creative-figma",
-  "version": "0.1.0-dev.0",
-  "private": true,
+  "version": "0.1.0",
+  "description": "A CLI for AI agents to create, revise and verify editable Figma designs with your approval.",
+  "author": "Rafael Caferati",
   "license": "MIT",
-  "description": "Inspect, draw, revise, promote and verify editable Figma designs in the background",
+  "homepage": "https://github.com/rcaferati/creative-figma-cli#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rcaferati/creative-figma-cli.git"
+  },
+  "bugs": { "url": "https://github.com/rcaferati/creative-figma-cli/issues" },
+  "keywords": ["figma", "cli", "ai-agents", "design-automation", "cape"],
   "type": "module",
   "bin": { "creative-figma": "bin/creative-figma" },
   "files": ["bin", "src", "bridge", "desktop", "docs", "examples", "AGENTS.md", "LICENSE", "skills"],

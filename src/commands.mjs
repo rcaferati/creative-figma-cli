@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util'
 
 export const help = [
   'Creative Figma CLI',
+  '  creative-figma --version  (or -v)',
   '  creative-figma guide  (offline walkthrough and bundled recipe)',
   '  creative-figma skill [install --dir EXISTING_SKILL_ROOT]',
   '  creative-figma setup [--title NAME [--file-key KEY] | --config PATH] [--json] [--manual]',

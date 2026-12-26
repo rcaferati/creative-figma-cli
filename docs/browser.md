@@ -10,14 +10,12 @@ On macOS and Windows the dedicated profile requests background scheduling for ti
 
 ## Install in a separate home
 
-Use Node.js 22.13 or later, npm and Google Chrome. The browser path needs no Figma Desktop, Swift, Accessibility access or bridge import. Build the archive in the repository root with `npm pack` on macOS or `npm.cmd pack` in Windows PowerShell. Run the commands for your platform in the same directory.
+Use Node.js 22.13 or later, npm and Google Chrome. The browser path needs no Figma Desktop, Swift, Accessibility access or bridge import. Install the CLI once. Set `CREATIVE_FIGMA_HOME` in each terminal you use for Chrome so the profile and journal stay separate from Desktop.
 
 **macOS**
 
 ```sh
-APP="$HOME/.local/share/creative-figma"
-npm install --offline --ignore-scripts --no-fund --no-audit --prefix "$APP" ./creative-figma-0.1.0-dev.0.tgz
-export PATH="$APP/node_modules/.bin:$PATH"
+npm install -g creative-figma
 export CREATIVE_FIGMA_HOME="$HOME/.creative-figma-chrome"
 creative-figma guide
 ```
@@ -25,9 +23,7 @@ creative-figma guide
 **Native Windows PowerShell**
 
 ```powershell
-$app = Join-Path $env:LOCALAPPDATA 'Creative Figma CLI'
-npm.cmd install --offline --ignore-scripts --no-fund --no-audit --prefix "$app" .\creative-figma-0.1.0-dev.0.tgz
-$env:Path = "$app\node_modules\.bin;$env:Path"
+npm.cmd install -g creative-figma
 $env:CREATIVE_FIGMA_HOME = Join-Path $env:LOCALAPPDATA 'Creative Figma Chrome'
 creative-figma.cmd guide
 ```

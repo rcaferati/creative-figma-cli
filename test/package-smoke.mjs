@@ -44,9 +44,9 @@ test('packed executable, detached worker and follow-up processes work outside th
   // Keep dynamic args and the extra test-only pipe out of cmd.exe.
   const cli = windows ? process.execPath : shim
   const argv = windows ? [join(installed, 'bin', 'creative-figma')] : []
-  const viaCmd = (dir, command) => execFileSync(join(process.env.SystemRoot, 'System32', 'cmd.exe'),
+  const viaCmd = (dir, command, executable = shim) => execFileSync(join(process.env.SystemRoot, 'System32', 'cmd.exe'),
     ['/d', '/s', '/v:off', '/c', '""%CF_TEST_SHIM%" ' + command + '"'], {
-      cwd: dir, env: { ...env, CF_TEST_SHIM: shim, CREATIVE_FIGMA_HOME: join(dir, 'private') },
+      cwd: dir, env: { ...env, CF_TEST_SHIM: executable, CREATIVE_FIGMA_HOME: join(dir, 'private') },
       windowsVerbatimArguments: true, windowsHide: true, encoding: 'utf8', timeout: 45000,
       stdio: ['ignore', 'pipe', 'pipe']
     })
@@ -56,6 +56,21 @@ test('packed executable, detached worker and follow-up processes work outside th
   })
   const command = (...args) => invoke(root, ...args)
   const run = (...args) => JSON.parse(command(...args))
+  assert.equal(command('--version').trim(), pack.version)
+  assert.equal(command('-v').trim(), pack.version)
+  // Exercise the global installation in the README without touching the user's prefix.
+  const prefix = join(root, 'global install')
+  npm(root, 'install', '--global', '--no-audit', '--no-fund', '--prefix', prefix, archive)
+  const globalShim = windows ? join(prefix, 'creative-figma.cmd') : join(prefix, 'bin', 'creative-figma')
+  const globalCommand = arg => windows ? viaCmd(root, arg, globalShim) :
+    execFileSync(globalShim, [arg], { cwd: root, env, encoding: 'utf8', timeout: 15000 })
+  assert.equal(globalCommand('--version').trim(), pack.version)
+  const globalGuide = JSON.parse(globalCommand('guide'))
+  const globalPackage = join(prefix, ...(windows ? [] : ['lib']), 'node_modules', 'creative-figma')
+  assert.equal(globalGuide.example.path, join(realpathSync(globalPackage), 'examples', 'last-light', 'posters.mjs'))
+  assert.equal(JSON.parse(globalCommand('skill')).status, 'packaged')
+  assert.equal(JSON.parse(globalCommand('status')).total, 0)
+  assert.equal(existsSync(home), false)
   const help = command('--help')
   assert.match(help, /Creative Figma CLI/)
   assert.match(help, /creative-figma setup.*--manual/)

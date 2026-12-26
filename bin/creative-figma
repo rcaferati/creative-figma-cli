@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs'
 import { check, help, parse } from '../src/commands.mjs'
 import { guidedResult, hint, onboarding } from '../src/onboarding.mjs'
 import { run, present } from '../src/main.mjs'
@@ -10,7 +11,10 @@ import { guide, setupHint } from '../src/setup.mjs'
 
 try {
   const args = process.argv.slice(2)
-  if (args[0] === 'browser' || (args[0] === 'setup' && args.includes('--browser'))) {
+  if (args[0] === '--version' || args[0] === '-v') {
+    check(args.length === 1, 'unexpected-options')
+    console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version)
+  } else if (args[0] === 'browser' || (args[0] === 'setup' && args.includes('--browser'))) {
     const setup = args[0] === 'setup'
     check(setup || (args.length === 2 && ['status', 'stop'].includes(args[1])), 'unexpected-options')
     const report = setup ? await browserSetup(args.slice(1)) :
