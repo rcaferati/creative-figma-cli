@@ -1,0 +1,70 @@
+#!/usr/bin/env node
+import { check, help, parse } from '../src/commands.mjs'
+import { guidedResult, hint, onboarding } from '../src/onboarding.mjs'
+import { run, present } from '../src/main.mjs'
+import { reason } from '../src/socket.mjs'
+import { fontFields } from '../src/font-diagnostics.mjs'
+import { browserSetup, browserStatus, browserRequest, browserHints } from '../src/browser-client.mjs'
+import { home } from '../src/local.mjs'
+import { guide, setupHint } from '../src/setup.mjs'
+
+try {
+  const args = process.argv.slice(2)
+  if (args[0] === 'browser' || (args[0] === 'setup' && args.includes('--browser'))) {
+    const setup = args[0] === 'setup'
+    check(setup || (args.length === 2 && ['status', 'stop'].includes(args[1])), 'unexpected-options')
+    const report = setup ? await browserSetup(args.slice(1)) :
+      args[1] === 'status' ? await browserStatus(home()) : await browserRequest(home(), { action: 'stop' })
+    if (report.error) {
+      report.next = browserHints[report.error] ?? hint(report.error)
+      process.exitCode = 2
+    }
+    console.log(JSON.stringify(report, null, 2))
+  } else if (args[0] === 'guide') {
+    check(args.length === 1, 'unexpected-options')
+    console.log(JSON.stringify(onboarding(), null, 2))
+  } else if (args[0] === 'skill') {
+    const { skillCommand } = await import('../src/skill.mjs')
+    console.log(JSON.stringify(skillCommand(args.slice(1)), null, 2))
+  } else if (args[0] === 'approve') {
+    const { approveCommand } = await import('../src/approve.mjs')
+    const report = await approveCommand(args.slice(1))
+    console.log(JSON.stringify(guidedResult(report, args), null, 2))
+  } else if (args[0] === 'resident') {
+    const { residentCommand } = await import('../src/resident.mjs')
+    console.log(JSON.stringify(await residentCommand(args.slice(1)), null, 2))
+  } else if (['author', 'end-author', 'explore', 'review', 'revise', 'promote', 'status', 'history',
+    'inspect', 'context', 'focus', 'reconcile'].includes(args[0])) {
+    const { exploreCommand } = await import('../src/explore.mjs')
+    const report = await exploreCommand(args)
+    const result = guidedResult(report, args)
+    if (result.plan && result.digest && result.session) result.next += ' --session ' + result.session
+    console.log(JSON.stringify(result, null, args[0] === 'author' ? undefined : 2))
+    if ((args[0] === 'reconcile' && report.status !== 'verified') || report.status === 'superseded') process.exitCode = 2
+  } else {
+    const job = parse(args)
+    if (job.action === 'help') console.log(help)
+    else if (job.action === 'setup') {
+      const report = await guide(job, run)
+      if (!report.ready) process.exitCode = 2
+    }
+    else {
+      const result = await run(job)
+      console.log(JSON.stringify(present(result), null, 2))
+      if (job.action === 'health' && !result.ready) process.exitCode = 2
+    }
+  }
+} catch (error) {
+  const errorCode = reason(error)
+  if (process.argv[2] === 'setup' && !process.argv.slice(3).includes('--json')) {
+    console.error('Setup stopped (' + errorCode + '). ' + (browserHints[errorCode] ?? setupHint(errorCode)))
+  } else if (error.operationFailure) {
+    const details = error.operationFailure
+    console.error(JSON.stringify({ error: errorCode, ...details,
+      ...(details.reason === 'browser-font-unavailable' && { guidance: browserHints['browser-font-unavailable'] }),
+      next: 'creative-figma inspect --operation ' + details.operation }))
+  } else console.error(JSON.stringify({ error: errorCode, ...fontFields(error),
+    next: browserHints[errorCode] ?? (error.missingFonts || error.failedFontLoad ? browserHints['browser-font-unavailable'] :
+      process.argv[2] === 'setup' ? setupHint(errorCode) : hint(errorCode)) }))
+  process.exitCode = 1
+}

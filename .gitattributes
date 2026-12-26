@@ -1,0 +1,6 @@
+# Recipe hashes, the executable shebang and staged JavaScript depend on exact bytes.
+* text=auto eol=lf
+bin/creative-figma text eol=lf
+*.mjs text eol=lf
+*.png binary
+*.tgz binary

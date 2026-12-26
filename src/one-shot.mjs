@@ -1,0 +1,380 @@
+import { randomBytes, randomInt, randomUUID } from 'node:crypto'
+import { isDeepStrictEqual as equal } from 'node:util'
+import { check } from './commands.mjs'
+import { fontFields } from './font-diagnostics.mjs'
+import { digest, stageAuthor } from './local.mjs'
+import { checkpoint as retainCheckpoint } from './browser-proof.mjs'
+import { listen } from './receiver.mjs'
+import { checkGrant, once, stamp } from './plan.mjs'
+import { derivationTools } from '../bridge/derive.mjs'
+import { roundStamps } from '../bridge/rounds.mjs'
+import { checkDerivedParent, extendRounds } from './rounds.mjs'
+import { checkClaims } from './derive-proof.mjs'
+import { oneShot, draw, inspect } from '../bridge/once.mjs'
+import { readers as stagedReaders } from '../bridge/readers.mjs'
+import { expectedRevision } from './layout-report.mjs'
+import { capture, revise } from '../bridge/revise.mjs'
+import { promote, readPromotion, inspectPromotion } from '../bridge/promote.mjs'
+
+const secret = () => randomBytes(32).toString('hex')
+const blockedReasons = ['browser-font-unavailable', 'context-changed', 'stale-baseline', 'destination-exists', 'placement-failed', 'payload-too-large',
+  'wrong-draft', 'invalid-draft-frames', 'invalid-order', 'draft-changed',
+  'stale-target', 'locked-target', 'unsafe-target', 'invalid-destination', 'destination-changed',
+  'invalid-derivation', 'stale-source', 'placement-uncertain',
+  'protected-reference', 'draft-ambiguous', 'draft-checkpoint-missing', 'draft-checkpoint-invalid']
+
+const commonSteps = ['context', 'claim', 'pair', 'capture-result', 'confirm']
+const writerSteps = ['capture-baseline', 'authorize', 'recheck-baseline', 'create-page',
+  'initialize-page', 'load-page', 'run-recipe', 'validate-draft', 'finalizing-draft',
+  'validate-target', 'load-font', 'assign-property', 'validate-destination', 'clone-frame', 'place-copy']
+const hostSteps = ['prepare', 'listen', 'launch', 'stage-entry', 'wait-for-claim',
+  'wait-for-task', 'wait-for-result', 'cleanup', 'verify']
+const stages = new Set([...commonSteps, ...writerSteps, ...hostSteps, 'observe'])
+export const validStage = value => stages.has(value)
+
+// Use the same finite vocabulary for exceptions, journal entries and reports.
+// A diagnostic has no bearing on whether a write took effect.
+export function diagnosticFields(error) {
+  const { stage, role } = error ?? {}
+  return { ...fontFields(error), ...(validStage(stage) ? { stage } : {}),
+    ...(role === 'writer' || role === 'observer' ? { role } : {}) }
+}
+const encode = job => JSON.stringify(job).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+
+// In particular the review source does not include a copy of the recipe,
+// the authorization path, or any command provided over the reader socket.
+export function bundle(job, source, browser = false) {
+  const { observe, inspectDrafts } = stagedReaders(browser)
+  let task = source
+    ? '(...args) => (' + draw + ')(...args, (...values) => {const fn = (' + source + '\n);return fn(...values)},' +
+      (job.derive ? derivationTools : 'undefined') + ')'
+    : '(f,j,s,p,c) => (' + inspect + ')(f,j,s,p,c,' + inspectDrafts + ')'
+  if (job.destination) {
+    check(!source && !job.edit, 'invalid-task')
+    const readers = [inspectPromotion, capture, observe, inspectDrafts].join(',')
+    task = job.picks
+      ? '(...args) => (' + promote + ')(...args,' + readers + ')'
+      : '(f,j,s,p,c) => (' + readPromotion + ')(f,j,c,' + readers + ')'
+  } else if (job.parentOperation) {
+    check(!source, 'invalid-task')
+    task = job.edit
+      ? '(...args) => (' + revise + ')(...args,' + capture + ',' + observe + ',' + inspectDrafts + ')'
+      : '(f,j,s,p,c) => (' + capture + ')(f,j,c,' + observe + ',' + inspectDrafts + ')'
+  }
+  return '(' + oneShot + ')(figma,JSON.parse(' + encode(encode(job)) + '),' + observe + ',' + task +
+    ',' + encode(blockedReasons) + ',' + roundStamps + (browser ? ',transport' : '') + ')\n'
+}
+
+async function readBody(req) {
+  const parts = []
+  let size = 0
+  for await (const part of req) {
+    size += part.length
+    check(size <= 32 * 1024 * 1024, 'payload-too-large')
+    parts.push(part)
+  }
+  return JSON.parse(Buffer.concat(parts).toString('utf8'))
+}
+
+function checkState(ctx, state, newPage, destination) {
+  check(equal(state?.reference, ctx.reference), 'reference-changed')
+  const expected = structuredClone(ctx.index)
+  if (newPage) expected.pages.push({ id: newPage, name: ctx.plan.page })
+  if (newPage && ctx.registered) expected.pages.push(...ctx.registered)
+  if (ctx.plan.destination?.create && destination) {
+    check(/^\d+:\d+$/.test(destination.id) && !expected.pages.some(p => p.id === destination.id) &&
+      destination.name === ctx.plan.destination.name, 'invalid-destination')
+    expected.pages.push({ id: destination.id, name: destination.name })
+  }
+  if (newPage && state.index?.pages?.length > expected.pages.length) {
+    extendRounds(ctx, state, expected, newPage)
+  } else if (ctx.plan.derive && ctx.plan.parentOperation) {
+    checkDerivedParent(ctx, state)
+  }
+  check(equal(state.index, expected), 'index-changed')
+}
+
+function validateCreation(plan, result) {
+  const id = s => typeof s === 'string' && /^\d+:\d+$/.test(s)
+  check(id(result?.pageId) && Array.isArray(result.frameIds) && result.frameIds.length > 0 &&
+    result.frameIds.length <= 8 && result.frameIds.every(id) &&
+    new Set([result.pageId, ...result.frameIds]).size === result.frameIds.length + 1 &&
+    equal(result.order, plan.options.reverse ? result.frameIds.slice().reverse() : result.frameIds),
+  'invalid-creation')
+  checkClaims(plan, result)
+}
+
+// Every dispatch owns fresh credentials and at most one commit permission.
+// A bound author transport can replace launch, never the checks below.
+export async function dispatch(ctx, options) {
+  const role = options.source || options.prepare ? 'writer' : 'observer'
+  let stage = 'prepare'
+  try {
+    return await runOnce(ctx, options, name => { stage = name })
+  } catch (error) {
+    const failure = new Error(error?.message ?? 'local-operation-failed', { cause: error })
+    if (typeof error?.code === 'string') failure.code = error.code
+    throw Object.assign(failure, diagnosticFields({ stage, role }), fontFields(error))
+  }
+}
+
+async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, grant, request, prepare, link, backgroundKey }, step) {
+  const revision = ctx.plan.action === 'revise'
+  const promotion = ctx.plan.action === 'promote'
+  const write = Boolean(source || prepare)
+  const { plan, paths, dir } = ctx
+  if (plan.binding) {
+    ctx.instance = link?.instance ?? driver?.instance
+    check(ctx.instance, 'browser-target-required')
+  }
+  const privateProof = !!(plan.binding && write && !revision)
+  let proofHash
+  const deferred = write && typeof grant === 'function'
+  check(!write || deferred === !link, 'invalid-task')
+  let staged, detached = false, baseline, decision, poll = 0, waiting = false
+  const approval = new AbortController()
+  if (link) check(!source && request && !driver, 'invalid-task')
+  check(revision || promotion ? request && !source && plan.parentOperation && Boolean(prepare) === Boolean(grant)
+    : !prepare && write !== Boolean(request), 'invalid-task')
+  const ticket = secret()
+  const proof = secret()
+  const code = String(randomInt(100000000)).padStart(8, '0')
+  const started = Promise.withResolvers()
+  const outcome = Promise.withResolvers()
+  outcome.promise.catch(() => {})
+  started.promise.catch(() => {})
+  const cancel = new AbortController()
+  let phase = 'opening'
+  let desktop, timer, error
+  function fail(err) {
+    if (error || phase === 'closed') return
+    error = err
+    phase = 'failed'
+    approval.abort(err)
+    outcome.reject(err)
+    if (!desktop) cancel.abort()
+  }
+  const abort = () => fail(paths.binding && signal?.reason instanceof Error ? signal.reason : new Error('operation-cancelled'))
+  function deadline(ms) {
+    clearTimeout(timer)
+    timer = setTimeout(() => fail(new Error('bridge-timeout')), ms)
+  }
+  function active(expected) {
+    if (error) throw error
+    check(phase === expected, 'unexpected-bridge-message')
+  }
+  step('listen')
+  const receive = async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Creative-Figma')
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
+    res.setHeader('Cache-Control', 'no-store')
+    if (req.method === 'OPTIONS') return res.writeHead(204).end()
+    if (req.method !== 'POST' || req.headers['x-creative-figma'] !== ticket) return res.writeHead(403).end()
+    const reply = data => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ proof, ...data }))
+    res.once('close', () => {
+      if (!res.writableEnded) fail(new Error('bridge-disconnected'))
+    })
+    try {
+      const data = await readBody(req)
+      if (req.url === '/blocked') {
+        // The host owns the role. Ignore any unrecognized label and preserve
+        // the last observed host step when the plugin cannot report a cause.
+        if (!error && (commonSteps.includes(data?.stage) ||
+          (write ? writerSteps.includes(data?.stage) : data?.stage === 'observe'))) step(data.stage)
+        const refusal = new Error(blockedReasons.includes(data?.reason) ? data.reason : 'plugin-task-failed')
+        if (paths.binding && refusal.message === 'browser-font-unavailable') Object.assign(refusal, fontFields(data))
+        throw refusal
+      }
+      if (!link && req.url === '/claim') {
+        active('armed')
+        step('pair')
+        phase = 'claimed'
+        deadline(60000)
+        return reply({ code })
+      }
+      if (!link && req.url === '/bind') {
+        active('claimed')
+        phase = 'pairing'
+        await started.promise
+        await desktop.checkContext()
+        active('pairing')
+        const supplied = backgroundKey || paths.binding ? await desktop.readPairingCode() :
+          await codeFromEditor(write ? 'writer' : 'observer', cancel.signal)
+        active('pairing')
+        check(supplied === code, 'pairing-failed')
+        await desktop.checkContext()
+        active('pairing')
+        phase = 'bound'
+        step('wait-for-task')
+        deadline(90000)
+        return reply({ accept: true })
+      }
+      if (deferred && req.url === '/preflight') {
+        active('bound')
+        phase = 'checking'
+        step('capture-baseline')
+        checkState(ctx, data, request?.pageId)
+        prepare?.(data.before, false)
+        baseline = digest(JSON.stringify(data))
+        await desktop.checkContext()
+        active('checking')
+        // The document-bound plugin now guards the file, selection and view.
+        // Release macOS before asking. A desktop change during review is OK.
+        detached = true
+        desktop.close()
+        await desktop.closed
+        active('checking')
+        phase = 'reviewing'
+        deadline(35000)
+        return reply({ verified: true })
+      }
+      if (deferred && req.url === '/decision') {
+        active('reviewing')
+        check(!waiting && data.poll === ++poll, 'unexpected-bridge-message')
+        waiting = true
+        deadline(Math.max(1, Math.min(35000, Date.parse(plan.expiresAt) - Date.now())))
+        // Only the verified plugin polls for a decision. It never sees the
+        // grant. A short poll also lets it reject an editor change in flight.
+        if (!decision) {
+          decision = Promise.resolve().then(() => staged.run(() => grant(approval.signal)))
+            .then(answer => { grant = answer })
+          decision.catch(fail)
+        }
+        let hold
+        try {
+          await Promise.race([decision,
+            new Promise(resolve => { hold = setTimeout(resolve, 2200) })])
+        } finally { clearTimeout(hold) }
+        active('reviewing')
+        waiting = false
+        if (typeof grant === 'function') return reply({ wait: true })
+        checkGrant(ctx, grant)
+        phase = 'rechecking'
+        deadline(90000)
+        return reply({ recheck: true })
+      }
+      if (write && req.url === '/authorize') {
+        active(deferred ? 'rechecking' : 'bound')
+        phase = 'authorizing'
+        step('authorize')
+        checkState(ctx, data, request?.pageId)
+        if (deferred) check(baseline === digest(JSON.stringify(data)), 'stale-baseline')
+        const before = prepare ? prepare(data.before) : undefined
+        if (link) link.check(ctx)
+        else if (!detached) await desktop.checkContext()
+        active('authorizing')
+        checkGrant(ctx, grant)
+        const until = Math.min(Date.parse(plan.expiresAt), Date.now() + 10000)
+        // Persist before replying. After this point a lost response cannot
+        // prove the absence of a write, even if a later read sees no page.
+        const checkpoint = source || privateProof ? randomUUID() : undefined
+        once(dir, 'issued.json', { at: stamp(), operation: plan.operation, deadline: until, before, checkpoint,
+          ...(plan.binding && { binding: plan.binding, instance: ctx.instance }) })
+        phase = 'issued'
+        step('wait-for-result')
+        return reply({ operation: plan.operation, deadline: until, checkpoint })
+      }
+      const witnessing = privateProof && req.url === '/checkpoint'
+      active(!write ? 'bound' : privateProof && !witnessing ? 'witnessed' : 'issued')
+      check(witnessing || req.url === '/complete', 'unexpected-bridge-message')
+      phase = 'confirming'
+      step('confirm')
+      const discovery = !write && plan.action === 'explore' && request.discover === true
+      if (discovery && data.result?.missing !== undefined) {
+        check(equal(data.result, { missing: true }), 'invalid-creation')
+      } else if (source || discovery) validateCreation(plan, data.result)
+      if (revision && write) {
+        check(equal(data.result, expectedRevision(plan.edit)), 'edit-unconfirmed')
+      }
+      if (promotion && write) {
+        const { destination, copies } = data.result
+        check(destination?.name === plan.destination.name &&
+          (plan.destination.create || destination.id === plan.destination.id) && Array.isArray(copies) &&
+          equal(copies.map(c => c.source), plan.picks.map(p => p.source)) &&
+          copies.every(c => /^\d+:\d+$/.test(c.copy)) && new Set(copies.map(c => c.copy)).size === copies.length,
+        'promotion-unconfirmed')
+      }
+      checkState(ctx, data.state, source || discovery ? data.result.pageId : request.pageId,
+        promotion ? data.result.destination : undefined)
+      if (link) link.check(ctx)
+      else if (!detached) await desktop.checkContext()
+      active('confirming')
+      if (witnessing) {
+        retainCheckpoint(ctx, data.result)
+        proofHash = digest(JSON.stringify(data))
+        phase = 'witnessed'
+        return reply({ retained: true })
+      }
+      if (privateProof) check(proofHash === digest(JSON.stringify(data)), 'draft-checkpoint-invalid')
+      if (write) once(dir, promotion ? 'promoted.json' : revision ? 'changed.json' : 'created.json', data.result)
+      if (link) link.complete()
+      phase = 'complete'
+      reply({})
+      outcome.resolve(data.result)
+    } catch (e) {
+      if (!res.headersSent) res.writeHead(409).end()
+      fail(e)
+    }
+  }
+  const server = link ? link.listen(receive, fail) : await listen(receive, number)
+  function task() {
+    return { title: plan.title, page: plan.page, referenceId: plan.referenceId,
+      ...(plan.derive && { derive: true }),
+      ...(plan.sources && { sourceIds: plan.sources.map(pin => pin.target) }),
+      operation: plan.operation, url: server.url, ticket, proof,
+      ...(deferred && { preflight: true }),
+      ...(source ? { options: plan.options, ...(paths.binding && { browser: true }) } : { request }),
+      ...(revision ? { parentOperation: plan.parentOperation, ...(write ? { edit: plan.edit } : {}) } : {}),
+      ...(promotion ? { parentOperation: plan.parentOperation, destination: plan.destination,
+        ...(write ? { picks: plan.picks } : {}) } : {}) }
+  }
+  try {
+    signal?.addEventListener('abort', abort, { once: true })
+    signal?.throwIfAborted()
+    if (link) {
+      link.check(ctx)
+      phase = 'bound'
+      step(write ? 'wait-for-task' : 'observe')
+      deadline(90000)
+      await link.submit(task())
+      return await outcome.promise
+    }
+    step('launch')
+    desktop = await driver.launch({
+      title: plan.title, command: 'Pair', write, signal: cancel.signal,
+      ...(backgroundKey && { backgroundKey }),
+      onReady({ documentKey }) {
+        active('opening')
+        step('stage-entry')
+        check(['unavailable', 'unverified'].includes(documentKey), 'document-mismatch')
+        staged = stageAuthor(paths, bundle(task(), source, !!paths.binding))
+        phase = 'armed'
+        step('wait-for-claim')
+        deadline(35000)
+      }
+    })
+    started.resolve()
+    desktop.closed.then(() => {
+      if (!detached && phase !== 'closed') fail(new Error('desktop-context-lost'))
+    }, fail)
+    return await outcome.promise
+  } catch (e) {
+    throw error ?? e
+  } finally {
+    clearTimeout(timer)
+    if (phase === 'complete') step('cleanup')
+    phase = 'closed'
+    signal?.removeEventListener('abort', abort)
+    started.reject(new Error('not-launched'))
+    approval.abort()
+    try {
+      try { staged?.reset() } finally { await server.close() }
+    } finally {
+      if (desktop && !detached) {
+        desktop.close()
+        try { await desktop.closed } finally { cancel.abort() }
+      } else cancel.abort()
+    }
+  }
+}

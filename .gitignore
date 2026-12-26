@@ -1,0 +1,37 @@
+node_modules/
+*.tgz
+.DS_Store
+.local/
+.creative-figma/
+.creative-figma-chrome/
+.rehearsal/
+
+# Machine credentials and local configuration
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+
+# Keep CLI homes and browser profiles outside a checkout. These patterns
+# also protect common evidence folders if a home ends up in the project.
+chrome-profile/
+browser-profile/
+reads/
+operations/
+revisions/
+promotions/
+sessions/
+grants/
+*.sock
+*.sock.lock
+browser.json
+target.json
+**/bridge/manifest.json
+**/bridge/code.js
+browser-proof.json
+receipt.json

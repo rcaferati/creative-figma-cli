@@ -1,0 +1,39 @@
+name: Windows offline checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: ${{ matrix.os }} / Node ${{ matrix.node }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, arch: x64, node: '22.x' }
+          - { os: windows-2025, arch: x64, node: '24.x' }
+          - { os: windows-11-arm, arch: arm64, node: '24.x' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          architecture: ${{ matrix.arch }}
+          package-manager-cache: false
+      - name: Check isolation, headless Chrome, CLI and installed package as standard users
+        shell: powershell
+        env:
+          CF_CI_RUNNER: ${{ runner.environment }}
+          CF_CI_ARCH: ${{ matrix.arch }}
+        run: ./.github/scripts/windows.ps1

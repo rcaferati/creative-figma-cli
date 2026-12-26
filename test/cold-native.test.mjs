@@ -1,0 +1,303 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+
+const source = readFileSync(new URL('../desktop/background.swift', import.meta.url), 'utf8')
+function part(a, b, adapt = code => code) {
+  const code = adapt(source.slice(source.indexOf(a), source.indexOf(b, source.indexOf(a) + 1)))
+  assert.ok(code.startsWith(a) && code.length > a.length)
+  assert.doesNotMatch(code, /AXUIElement(?:PerformAction|SetAttributeValue)|NSWorkspace|AXIsProcessTrusted|import |CGWindowList/)
+  return code
+}
+
+test('only the keyed Pair item can be dispatched without the editor popup', () => {
+  const gate = source.slice(source.indexOf('func coldDispatch()'), source.indexOf('func sendColdPair()'))
+  assert.match(gate, /command == "Pair", request.backgroundKey != nil/)
+  assert.equal(gate.match(/AXUIElementSetAttributeValue\(root, reporting as CFString,/g)?.length, 2)
+  assert.doesNotMatch(gate, /performPress|AXUIElementPerformAction/)
+  const code = part('func sendColdPair()', 'func watchSession()')
+  assert.match(part('func clearForPairing()', 'func coldHealth()'), /notifications\(pin.editor\)\?\.isEmpty == true/)
+  assert.equal(code.match(/clearForPairing\(\)/g).length, 2)
+  assert.match(code, /arm\(\).*nativePairItem\(\).*CFEqual\(current, item\)/)
+  assert.match(code, /registered\(\), validTarget\(\), canPress\(current\), !incompleteAX, pipeStatus\(\) == 0, performPress\(current\)/)
+  assert.equal(code.match(/performPress/g).length, 1)
+  assert.doesNotMatch(source, /AXUIElementSetAttributeValue\([^\n]*(?:AXValue|AXSelected"|AXFocused|AXMain")/)
+})
+
+test('keyed health requires a pressable Main menu only on the current Space', {
+  skip: process.platform !== 'darwin'
+}, () => {
+  const swift = `
+    import Foundation
+    typealias AXUIElement = String
+    typealias CFArray = Any
+    enum Result { case success }
+    let root = "app", window = "window", reporting = "reporting"
+    var flag: Bool? = false
+    var incompleteAX = false, expanded = false, enabled = true, off = false
+    var registration = "ready", available = true
+    var actions = ["AXShowMenu", "AXScrollToVisible"]
+    var items = ["popup"]
+    func controls(_ node: String) -> [String] { items }
+    func children(_ node: String) -> [String] { [] }
+    func role(_ node: String) -> String { "AXPopUpButton" }
+    func attribute(_ node: String, _ key: String) -> Any? {
+      if node == root && key == reporting { return flag }
+      if key == "AXExpanded" { return expanded }
+      if key == "AXEnabled" { return enabled }
+      return nil
+    }
+    func AXUIElementCopyActionNames(_ node: String, _ names: inout CFArray?) -> Result {
+      precondition(!off && node == "popup")
+      names = actions
+      return .success
+    }
+    func background() -> Bool { true }
+    func offSpaceState() -> Bool? { off }
+    func registrationState() -> String { registration }
+    func nativePairItem() -> String? { available ? "pair" : nil }
+    func notifications(_ editor: String) -> Set<String>? { [] }
+    func coldContext() -> String? {
+      coldPin = ColdPin(offSpace: off, tab: "selected", editor: "matching")
+      return nil
+    }
+    var result: [String: Any] = [:]
+    func emit(_ line: String) {
+      precondition(line.hasPrefix("HEALTH "))
+      result = try! JSONSerialization.jsonObject(with: Data(line.dropFirst(7).utf8)) as! [String: Any]
+    }
+    func fail(_ reason: String) -> Never { fatalError(reason) }
+    ${part('func busy(', 'signal(SIGPIPE')}
+    ${part('enum Readiness', 'func waitFor(')}
+    ${part('func popupReadiness()', 'func prepare(')}
+    ${part('struct ColdPin', 'func offSpaceState()')}
+    ${part('func idleEditor()', 'func coldDispatch()')}
+    func check(_ reason: String?, reportingRequired: Bool = false) {
+      coldHealth()
+      precondition(result["ready"] as? Bool == (reason == nil))
+      precondition(result["reason"] as? String == reason)
+      precondition(result["launchVerified"] as? Bool == false)
+      precondition(result["reportingRequired"] as? Bool == reportingRequired)
+    }
+    check("editor-not-ready", reportingRequired: true)
+    flag = true
+    check("editor-not-ready")
+    flag = nil
+    check("editor-not-ready")
+    flag = false
+    incompleteAX = true
+    check("editor-not-ready")
+    incompleteAX = false
+    registration = "missing"
+    check("bridge-registration-required")
+    registration = "ready"
+    available = false
+    check("menu-unavailable")
+    available = true
+    actions.append("AXPress")
+    check(nil)
+    enabled = false
+    check("editor-not-ready", reportingRequired: true)
+    expanded = true
+    check("menu-busy")
+    expanded = false
+    items = []
+    check("editor-not-ready", reportingRequired: true)
+    off = true
+    check(nil)
+    items = ["popup"]
+    check(nil)
+    available = false
+    check("menu-unavailable")
+    registration = "missing"
+    check("bridge-registration-required")
+  `
+  execFileSync('/usr/bin/swift', ['-'], { input: swift, timeout: 120_000 })
+})
+
+test('keyed dispatch scopes reporting to pending actions and restores it without retrying Pair', {
+  skip: process.platform !== 'darwin'
+}, () => {
+  // Replace the two reporting writes before compiling. The synthetic editor
+  // records attempts, including failed restoration, without importing AX.
+  const dispatch = part('func coldDispatch()', 'func sendColdPair()', code =>
+    code.replaceAll('AXUIElementSetAttributeValue(root, reporting as CFString, ', 'setReporting('))
+  const swift = `
+    import Foundation
+    ${part('struct Target', 'let reporting =')}
+    ${part('enum Readiness', 'func waitFor(')}
+    typealias AXUIElement = String
+    ${part('struct ColdPin', 'func offSpaceState()')}
+    let command = "Pair", root = "app", reporting = "reporting"
+    let request = Target(title: "Poster", fileKey: nil, backgroundKey: "Expected123")
+    let kCFBooleanTrue = true, kCFBooleanFalse = false
+    enum Result { case success, failure }
+    var flag = false, incompleteAX = false, installed = true, busy = false, off = false
+    var popup = Readiness.pending
+    var events: [String] = []
+    var failure: String?, afterEnable: String?
+    var enableFails = false, restoreFails = false, stuck = false
+    func coldContext() -> String? {
+      coldPin = ColdPin(offSpace: off, tab: "selected", editor: "matching")
+      return flag ? afterEnable : nil
+    }
+    func popupReadiness() -> Readiness { popup }
+    func registered() -> Bool { installed }
+    func nativePairItem() -> String? { installed ? "pair" : nil }
+    func clearForPairing() -> String? { busy ? "menu-busy" : nil }
+    func offSpaceState() -> Bool? { off }
+    func background() -> Bool { true }
+    func pipeStatus() -> Int { 0 }
+    func attribute(_ node: String, _ key: String) -> Any? {
+      precondition(node == root && key == reporting)
+      return flag
+    }
+    func setReporting(_ value: Bool) -> Result {
+      events.append(value ? "enable" : "restore")
+      if value ? enableFails : restoreFails { return .failure }
+      if value || !stuck { flag = value }
+      return .success
+    }
+    func waitFor(_ timeout: Double, _ poll: () -> Readiness) -> Bool {
+      precondition(flag && timeout == 12)
+      return poll() == .ready
+    }
+    func sendColdPair() -> String? {
+      events.append("pair")
+      return failure
+    }
+    ${dispatch}
+    func check(_ reason: String?, _ expected: [String]) {
+      events = []
+      precondition(coldDispatch() == reason)
+      precondition(events == expected)
+      precondition(flag == (restoreFails || stuck))
+    }
+    installed = false
+    check("editor-not-ready", [])
+    installed = true
+    busy = true
+    check("editor-not-ready", [])
+    busy = false
+    popup = .ready
+    check(nil, ["pair"])
+    popup = .pending
+    off = true
+    check(nil, ["pair"])
+    off = false
+    check(nil, ["enable", "pair", "restore"])
+    failure = "dispatch-interrupted"
+    check("dispatch-interrupted", ["enable", "pair", "restore"])
+    failure = nil
+    afterEnable = "editor-key-unavailable"
+    check("editor-not-ready", ["enable", "restore"])
+    afterEnable = "document-mismatch"
+    check("editor-not-ready", ["enable", "restore"])
+    afterEnable = nil
+    enableFails = true
+    check("editor-not-ready", ["enable", "restore"])
+    enableFails = false
+    restoreFails = true
+    check("reporting-restore-failed", ["enable", "pair", "restore"])
+    flag = false
+    restoreFails = false
+    stuck = true
+    check("reporting-restore-failed", ["enable", "pair", "restore"])
+  `
+  execFileSync('/usr/bin/swift', ['-'], { input: swift, timeout: 120_000 })
+})
+
+test('cold pairing pins a selected tab, editor and Space, rejects embedded URLs and ambiguous codes', {
+  skip: process.platform !== 'darwin'
+}, () => {
+  const swift = `
+    import Foundation
+    ${part('struct Target', 'let reporting =')}
+    ${part('func documentKey', 'var incompleteAX')}
+    ${part('func unique', 'func submenu')}
+    typealias AXUIElement = String
+    let target = Target(title:"Poster",fileKey:nil,backgroundKey:"Expected123")
+    let request = target
+    let window = "main", originalMain = window
+    var pinned: String?
+    var inactive = true, off: Bool? = true
+    var incompleteAX = false
+    func uptime() -> Double { ProcessInfo.processInfo.systemUptime }
+    var all = ["a"], selected = ["a"]
+    var tree = ["main":["shell","editor"], "shell":["nested"], "editor":["notice","nested"]]
+    var urls = ["editor":"https://www.figma.com/design/Expected123/Title", "nested":"https://figma.com/file/Wrong"]
+    var text = ["nested":"Creative Figma Bridge · 12345678"]
+    func attribute(_ n:String,_ key:String) -> Any? {
+      if key == "AXURL" { return urls[n] }
+      if key == "AXSelected" { return selected.contains(n) }
+      return text[n]
+    }
+    func role(_ n:String) -> String {
+      ["editor","shell","nested","replacement"].contains(n) ? "AXWebArea" : "AXGroup"
+    }
+    func children(_ n:String) -> [String] { tree[n] ?? [] }
+    func title(_ n:String) -> String { "Poster" }
+    func matches(_ n:String,_ expected:String) -> Bool { title(n) == expected }
+    func background() -> Bool { inactive }
+    func tabs(_ n:String) -> [String] { all }
+    func tabGroup(_ n:String) -> String? { "group" }
+    func identity() -> String { "unavailable" }
+    func offSpaceState() -> Bool? { off }
+    func CFEqual(_ x:String,_ y:String) -> Bool { x == y }
+    ${part('struct ColdPin', 'func offSpaceState()')}
+    ${part('func editorRoots(', 'func nativePairItem()')}
+    ${part('func notifications(', 'func pairingNotification()')}
+    inactive = false
+    precondition(coldContext() != nil)
+    inactive = true
+    all = []
+    precondition(coldContext() == "tab-unavailable")
+    all = ["a","b"]
+    precondition(coldContext() != nil)
+    all = ["a"]
+    selected = []
+    precondition(coldContext() != nil)
+    selected = ["a"]
+    off = nil
+    precondition(coldContext() != nil)
+    off = true
+    tree["main"] = ["shell"]
+    urls["nested"] = urls["editor"]
+    precondition(coldContext() == "editor-key-unavailable")
+    tree["main"] = ["shell","editor"]
+    urls["shell"] = urls["editor"]
+    precondition(coldContext() == "document-mismatch")
+    urls["shell"] = nil
+    pinned = "Other"
+    precondition(coldContext() == "document-mismatch")
+    pinned = nil
+    precondition(coldContext() == nil)
+    off = false
+    precondition(coldContext() == "desktop-context-lost")
+    off = true
+    all = ["b"]
+    selected = ["b"]
+    precondition(coldContext() == "desktop-context-lost")
+    all = ["a"]
+    selected = ["a"]
+    urls["replacement"] = urls["editor"]
+    tree["main"] = ["replacement"]
+    precondition(coldContext() == "desktop-context-lost")
+    tree["main"] = ["editor"]
+    urls["editor"] = "https://figma.com/file/Other"
+    precondition(coldContext() == "document-mismatch")
+    precondition(notifications("editor")?.isEmpty == true)
+    text["notice"] = bridge + " · 01234567"
+    precondition(notifications("editor") == ["01234567"])
+    text["notice"] = bridge + " · 012345678"
+    precondition(notifications("editor") == nil)
+    text["notice"] = bridge + " · 11111111"
+    tree["editor"] = ["notice","duplicate"]
+    text["duplicate"] = bridge + " · 22222222"
+    precondition(notifications("editor")?.count == 2)
+    incompleteAX = true
+    precondition(notifications("editor") == nil)
+  `
+  execFileSync('/usr/bin/swift', ['-'], { input: swift, timeout: 120_000 })
+})

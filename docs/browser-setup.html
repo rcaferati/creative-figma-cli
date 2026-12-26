@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Creative Figma · Setup</title>
+<style>
+body{font:18px/1.55 system-ui,sans-serif;margin:10vh auto;padding:0 6vw;max-width:42rem;background:#fcf7ef;color:#30221e}
+header{padding-bottom:1em;border-bottom:1px solid;font-size:.85em;letter-spacing:.07em}
+h1{font:normal clamp(2.5rem,6vw,4.2rem)/1.05 Georgia,serif;margin:.7em 0}
+li{padding:.3em 0 .3em .2em}
+footer{margin-top:2em;border-top:1px solid;padding:1em 0;font-size:.9em}
+code{color:#9a3519;overflow-wrap:anywhere}
+</style>
+<header>CREATIVE FIGMA CLI &nbsp; / &nbsp; CHROME SETUP</header>
+<h1>This window belongs<br>to Creative Figma.</h1>
+<ol>
+<li>Sign in to Figma in the adjacent tab. Keep this separate profile for design work only.</li>
+<li>Open the Design file you want to work on. For a trial, choose <strong>Design</strong> to create a blank draft.</li>
+<li>Copy the file key from <code>figma.com/design/<strong>KEY</strong>/…</code> and return to your terminal. Leave the file open in the background.</li>
+</ol>
+<p><code>creative-figma setup --browser --file-key KEY</code></p>
+<footer>Setup permits no design edits. You approve each write separately. Close this profile with <code>creative-figma browser stop</code> after ending your sessions.</footer>
+</html>

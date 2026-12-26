@@ -1,0 +1,15 @@
+{
+  "name": "creative-figma",
+  "version": "0.1.0-dev.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Inspect, draw, revise, promote and verify editable Figma designs in the background",
+  "type": "module",
+  "bin": { "creative-figma": "bin/creative-figma" },
+  "files": ["bin", "src", "bridge", "desktop", "docs", "examples", "AGENTS.md", "LICENSE", "skills"],
+  "engines": { "node": ">=22.13.0" },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "test:package": "node --test test/package-smoke.mjs"
+  }
+}

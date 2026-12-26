@@ -1,0 +1,143 @@
+import { check } from './commands.mjs'
+import { verifyCopiedTree } from './verify-copy.mjs'
+
+const direct = id => typeof id === 'string' && id.length <= 512 && /^\d+:\d+$/.test(id)
+
+// The observer has verified frame membership and preorder. Compute each
+// subtree's exclusive end from that observation, never from the recipe's
+// claimed copy length. This also catches extra children on the last branch.
+function indexDraft(data, protectedIds) {
+  const nodes = new Map()
+  check(direct(data.pageId) && !protectedIds.has(data.pageId), 'copy-id-reused')
+  for (const { id: frame, layers } of data.frames) {
+    const stack = []
+    for (const [start, layer] of layers.entries()) {
+      check(layer.id !== data.pageId && !protectedIds.has(layer.id) && !nodes.has(layer.id), 'copy-id-reused')
+      while (stack.length && stack.at(-1).layer.id !== layer.parentId) stack.pop().end = start
+      check(start ? stack.length : layer.parentId === null && layer.id === frame, 'copy-parent-mismatch')
+      const entry = { layer, frame, layers, start, end: layers.length }
+      nodes.set(layer.id, entry)
+      stack.push(entry)
+    }
+  }
+  return nodes
+}
+
+function translation(pin, copy, nodes) {
+  const original = pin.layers[0]
+  let x = copy.x
+  let y = copy.y
+  // The new parent can itself be nested. Only a translation is justified
+  // by this proof. A parent transform that rotates or scales the copy needs
+  // a different comparison, even when the copy's local dimensions match.
+  for (let id = copy.parentId; id !== null;) {
+    const parent = nodes.get(id).layer
+    const m = parent.relativeTransform
+    check(!parent.rotation && (!m || (m[0]?.[0] === 1 && m[0]?.[1] === 0 &&
+      m[1]?.[0] === 0 && m[1]?.[1] === 1)), 'copy-transform-mismatch')
+    x += parent.x
+    y += parent.y
+    id = parent.parentId
+  }
+  // Page-level originals have a known origin. A nested source pin only
+  // encodes the ancestors' identity and position in their parent. Use its
+  // observed bounds to establish a common movement for the whole subtree.
+  if (pin.path.length === 2) return { dx: x - original.x, dy: y - original.y }
+  const a = original.absoluteBoundingBox ?? original.absoluteRenderBounds
+  const b = copy.absoluteBoundingBox ?? copy.absoluteRenderBounds
+  if (!a || !b) return
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  check(Number.isFinite(dx) && Number.isFinite(dy), 'copy-bounds-mismatch')
+  return { dx, dy }
+}
+
+export function derivationPins(reference) {
+  check(reference?.kind === 'sources' && Array.isArray(reference.sources) &&
+    reference.sources.length > 0 && reference.sources.length <= 16,
+  'invalid-derivation')
+  const pins = new Map()
+  const protectedIds = new Set()
+  for (const { target, path, layers } of reference.sources) {
+    check(direct(target) && !pins.has(target) && path.at(-1)?.id === target &&
+      layers[0]?.id === target && !path.slice(0, -1).some(step => step.type === 'INSTANCE'),
+    'invalid-derivation-source')
+    check(!layers[0].locked && !path.some(step => step.locked), 'locked-target')
+    pins.set(target, { path, layers })
+    for (const step of path) protectedIds.add(step.id)
+    const members = new Map(layers.map(layer => [layer.id, layer.type]))
+    for (const layer of layers) {
+      check([layer.x, layer.y, layer.width, layer.height].every(Number.isFinite), 'invalid-derivation-source')
+      if (!direct(layer.id)) {
+        const path = /^I(\d+:\d+)(?:;\d+:\d+)+$/.exec(layer.id)
+        check(path && members.get(path[1]) === 'INSTANCE', 'invalid-derivation-source')
+      }
+      protectedIds.add(layer.id)
+      if (layer.type === 'INSTANCE') {
+        check(direct(layer.mainComponentId) && Array.isArray(layer.overrides) &&
+          layer.overrides.every(o => members.has(o.id)), 'invalid-derivation-source')
+        protectedIds.add(layer.mainComponentId)
+      }
+    }
+  }
+  return { pins, protectedIds }
+}
+
+function checkClaim(claim) {
+  check(claim && Object.getPrototypeOf(claim) === Object.prototype &&
+    Object.keys(claim).length === 4 && ['source', 'copy', 'parent', 'frame'].every(key =>
+      Object.hasOwn(claim, key) && direct(claim[key])), 'invalid-derivation')
+}
+
+// Validate even a partial acknowledgement before writing it to the journal.
+export function checkClaims(plan, { frameIds, pageId, derivations }) {
+  if (!plan.derive) return check(derivations === undefined, 'invalid-derivation')
+  const pending = new Set(plan.sources.map(pin => pin.target))
+  const copies = new Set()
+  check(Array.isArray(derivations) && derivations.length > 0 && derivations.length <= 128, 'invalid-derivation')
+  for (const claim of derivations) {
+    checkClaim(claim)
+    const { source, copy, parent, frame } = claim
+    check(plan.sources.some(pin => pin.target === source) && frameIds.includes(frame) &&
+      !copies.has(copy) && copy !== source && copy !== parent && copy !== pageId &&
+      (parent === pageId) === (copy === frame), 'invalid-derivation')
+    pending.delete(source)
+    copies.add(copy)
+  }
+  check(!pending.size, 'incomplete-derivation')
+}
+
+export const derivationSummary = proofs =>
+  proofs.map(({ mapping, ...claim }) => ({ ...claim, layers: mapping.length }))
+
+// Both inputs are independently checked snapshots (sources and verifyDrafts).
+// Claims only identify candidate roots. Rebuild the complete mapping in order.
+export function verifyDerivation(reference, data, derivations) {
+  check(Array.isArray(derivations) && derivations.length > 0 && derivations.length <= 128, 'invalid-derivation')
+  const { pins, protectedIds } = derivationPins(reference)
+  const nodes = indexDraft(data, protectedIds)
+  const used = new Set()
+  const covered = new Set()
+  const proofs = Array.from(derivations, claim => {
+    checkClaim(claim)
+    const { source, copy, parent, frame } = claim
+    const entry = nodes.get(copy)
+    const pin = pins.get(source)
+    check(pin && entry && entry.frame === frame && (entry.layer.parentId ?? data.pageId) === parent,
+      'derivation-target-mismatch')
+    check(entry.end - entry.start === pin.layers.length, 'copy-scope-mismatch')
+    const layers = entry.layers.slice(entry.start, entry.end)
+    for (const layer of layers) {
+      check(!used.has(layer.id), 'derivation-overlap')
+      used.add(layer.id)
+    }
+    const { x, y, parentId } = entry.layer
+    const world = translation(pin, entry.layer, nodes)
+    const mapping = verifyCopiedTree({ id: source, layers: pin.layers }, { id: copy, layers },
+      { x, y, parent: parentId, world })
+    covered.add(source)
+    return { source, copy, parent, frame, mapping }
+  })
+  check(covered.size === pins.size, 'incomplete-derivation')
+  return proofs
+}

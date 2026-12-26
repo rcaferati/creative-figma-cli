@@ -1,0 +1,112 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { isDeepStrictEqual as equal } from 'node:util'
+import { check } from './commands.mjs'
+import { digest } from './local.mjs'
+import { derivationReview } from './derivation-history.mjs'
+import { checkClaims, derivationSummary } from './derive-proof.mjs'
+import { dispatch } from './one-shot.mjs'
+import { loadPlan, once, read, sourceSummary, stamp, uuid } from './plan.mjs'
+import { verifyDrafts } from './verify-drafts.mjs'
+import { browserObservation } from './browser-proof.mjs'
+
+// A recovered reference locates the draft. It never stands in for a writer
+// acknowledgement, approval, or verified review of its current contents.
+export function creation(ctx) {
+  const created = join(ctx.dir, 'created.json')
+  const recovered = join(ctx.dir, 'recovered.json')
+  if (existsSync(created)) {
+    check(!existsSync(recovered), 'conflicting-creation')
+    return read(created)
+  }
+  check(existsSync(recovered), 'creation-unconfirmed')
+  const record = read(recovered)
+  const permit = read(join(ctx.dir, 'issued.json'))
+  check(record.operation === ctx.plan.operation && record.digest === ctx.digest &&
+    permit.operation === ctx.plan.operation && uuid(permit.checkpoint) &&
+    record.checkpoint === permit.checkpoint, 'draft-checkpoint-invalid')
+  return record
+}
+
+function saveReview(ctx, draft, result, recovered) {
+  checkClaims(ctx.plan, draft)
+  const { pageId, frameIds, order } = draft
+  const { operation } = ctx.plan
+  const { data, pngs } = verifyDrafts({ pageId, frameIds }, result)
+  check(data.pageName === ctx.plan.page && equal(data.order, order), 'draft-changed')
+  const { proof, derivedAfter } = ctx.plan.derive ? derivationReview(ctx, draft, data, { find: true }) : {}
+  const directory = join(ctx.dir, 'review-' + randomUUID())
+  mkdirSync(directory, { mode: 0o700 })
+  const files = {}
+  function save(name, bytes) {
+    once(directory, name, bytes)
+    files[name] = { sha256: digest(bytes), bytes: Buffer.byteLength(bytes) }
+  }
+  save('layers.json', JSON.stringify(data) + '\n')
+  if (proof) save('derivation.json', JSON.stringify(proof) + '\n')
+  const frames = data.frames.map(({ id, name, width, height, layers }, i) => {
+    const png = 'frame-' + (i + 1) + '.png'
+    save(png, pngs[i])
+    return { id, name, width, height, count: layers.length, png }
+  })
+  if (recovered) once(ctx.dir, 'recovered.json', recovered)
+  const report = { status: 'verified', operation, at: stamp(), pageId, page: ctx.plan.page,
+    directory, order, frames, files, referenceUnchanged: true,
+    ...(ctx.plan.binding && { binding: ctx.plan.binding, instance: ctx.instance, checkpoint: draft.checkpoint,
+      browserObservation: browserObservation(ctx) }),
+    ...(derivedAfter && { derivedAfter }),
+    ...(proof && { derivations: derivationSummary(proof) }),
+    ...(ctx.plan.sources && { sources: sourceSummary(ctx.plan) }),
+    acknowledged: existsSync(join(ctx.dir, 'created.json')) }
+  once(directory, 'verified.json', report)
+  return report
+}
+
+function observe(ctx, runtime, request) {
+  const { driver, number, codeFromEditor, signal, link, backgroundKey } = runtime
+  return dispatch(ctx, { driver, number, codeFromEditor, signal, request, link, backgroundKey })
+}
+
+export async function review(root, operation, runtime) {
+  const ctx = loadPlan(root, operation)
+  const draft = creation(ctx)
+  if (draft.checkpoint || ctx.plan.binding) return discover(ctx, runtime, draft)
+  const result = await observe(ctx, runtime, { pageId: draft.pageId, frameIds: draft.frameIds })
+  if (ctx.plan.derive) {
+    const permit = read(join(ctx.dir, 'issued.json'))
+    check(permit.operation === operation && uuid(permit.checkpoint) && result.checkpoint === permit.checkpoint &&
+      equal(draft.derivations, result.derivations), 'draft-checkpoint-invalid')
+    return saveReview(ctx, draft, result.draft)
+  }
+  return saveReview(ctx, draft, result)
+}
+
+export async function reconcileDraft(root, operation, runtime) {
+  const ctx = loadPlan(root, operation)
+  if (['created.json', 'recovered.json'].some(name => existsSync(join(ctx.dir, name)))) {
+    return review(root, operation, runtime)
+  }
+  return discover(ctx, runtime)
+}
+
+async function discover(ctx, runtime, prior) {
+  const { operation } = ctx.plan
+  const { checkpoint } = read(join(ctx.dir, 'issued.json'))
+  if (ctx.plan.binding) check(existsSync(join(ctx.dir, 'browser-proof.json')), 'draft-checkpoint-missing')
+  // Old permits can support a negative observation, never automatic adoption
+  // of a page that merely looks like a completed draft.
+  const result = await observe(ctx, runtime, { discover: true, checkpoint,
+    reverse: Boolean(ctx.plan.options.reverse) })
+  check(!result.missing, 'draft-not-found')
+  check(uuid(checkpoint) && result.checkpoint === checkpoint, 'draft-checkpoint-invalid')
+  const { pageId, frameIds, order, draft } = result
+  const record = { operation, digest: ctx.digest, checkpoint, pageId, frameIds, order,
+    ...(ctx.plan.derive && { derivations: result.derivations }) }
+  // A crash can leave recovered.json without a finished review. Recheck the
+  // entire marker and membership even when that local pointer already exists.
+  if (prior?.checkpoint) check(equal(record, prior), 'draft-checkpoint-invalid')
+  else if (prior) check(pageId === prior.pageId && equal(frameIds, prior.frameIds) &&
+    equal(order, prior.order) && equal(record.derivations, prior.derivations), 'draft-checkpoint-invalid')
+  return saveReview(ctx, record, draft, prior ? undefined : record)
+}

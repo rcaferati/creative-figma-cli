@@ -1,0 +1,36 @@
+// Serialized into the bridge. Only correlate page IDs with operations.
+// Never load another page, walk its artwork or relay arbitrary
+// plugin data. A duplicate tag remains detectable even on a broken marker.
+export function roundStamps(figma, check) {
+  const stamps = []
+  const id = value => typeof value === 'string' && value.length <= 512 && /^\d+:\d+$/.test(value)
+  for (const page of figma.root.children) {
+    if (!check?.tags && typeof page.getPluginData !== 'function') continue
+    const promotion = (check?.tags ? check.tags.read(page, 'creative-figma-promotion') : page.getPluginData('creative-figma-promotion'))
+    if (typeof promotion === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(promotion)) {
+      stamps.push({ pageId: page.id, operation: promotion, promotion: true })
+    }
+    const operation = (check?.tags ? check.tags.read(page, 'creative-figma-operation') : page.getPluginData('creative-figma-operation'))
+    if (typeof operation !== 'string' || !operation || operation.length > 36) continue
+    const stamp = { pageId: page.id, operation }
+    stamps.push(stamp)
+    const raw = (check?.tags ? check.tags.read(page, 'creative-figma-completed') : page.getPluginData('creative-figma-completed'))
+    if (typeof raw !== 'string' || !raw || raw.length > 100000) continue
+    let marker
+    try { marker = JSON.parse(raw) } catch { continue }
+    if (!marker || marker.operation !== operation || marker.pageId !== page.id ||
+        typeof marker.checkpoint !== 'string' || marker.checkpoint.length !== 36 ||
+        !Array.isArray(marker.frameIds) || !marker.frameIds.length || marker.frameIds.length > 8 ||
+        !marker.frameIds.every(id) || Object.keys(marker).length !== (marker.derivations ? 5 : 4)) continue
+    const claims = marker.derivations
+    if (claims) {
+      if (!Array.isArray(claims) || !claims.length || claims.length > 128 ||
+          !claims.every(c => c && Object.keys(c).length === 4 &&
+            id(c.source) && id(c.copy) && id(c.parent) && id(c.frame))) continue
+      stamp.derivations = claims
+    }
+    stamp.checkpoint = marker.checkpoint
+    stamp.frameIds = marker.frameIds
+  }
+  return stamps
+}
