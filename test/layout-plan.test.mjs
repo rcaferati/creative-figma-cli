@@ -73,7 +73,8 @@ test('final bounds combine x, y and width in either order and preserve local coo
 
 test('movement of an intact nested frame permits no concurrent changes in its subtree', () => {
   const { base, panel, title, root, edit, eligibility } = draft()
-  assert.deepEqual(eligibility(panel), { editable: ['x', 'y'], blocked: { width: 'unsafe-width' } })
+  assert.deepEqual(eligibility(panel).editable, ['x', 'y', 'name'])
+  assert.equal(eligibility(panel).blocked.width, 'unsafe-width')
   assert.deepEqual(eligibility(root).editable, [])
   const group = edit(panel, 'y', 13)
   assert.equal(describeLayout(base, [group])[0].before, 10)
@@ -103,7 +104,7 @@ test('malformed, duplicate, stale and extra assignments are rejected before disp
   const { base, button, edit } = draft()
   const input = edit(button, 'x', 15)
   for (const bad of [null, {}, [], Array(65).fill(input), [null], [undefined], [{ ...input, before: 20 }],
-    [{ ...input, frame: 123 }], [{ ...input, property: 'height' }], [{ ...input, node: '9:9' }],
+    [{ ...input, frame: 123 }], [{ ...input, property: 'locked' }], [{ ...input, node: '9:9' }],
     [{ ...input, frame: '1:2' }], [input, { ...input, value: 16 }]]) {
     assert.throws(() => describeLayout(base, bad), /invalid-edit|unsupported-edit|wrong-frame|duplicate-edit/)
   }

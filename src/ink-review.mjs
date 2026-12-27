@@ -12,6 +12,8 @@ const hash = value => digest(JSON.stringify(value))
 
 // Never put a disputed observation in a review directory. These files can
 // prove the extent of a hold, never provide a verified baseline for a write.
+export const paintFailure = reason => ['copy-bounds-mismatch', 'render-limit', 'render-unavailable', 'render-difference'].includes(reason)
+
 export function recordInkReview(ctx, draft, result, data) {
   disputedPaint(ctx.reference, data, draft.derivations)
   const file = 'ink-' + randomUUID() + '.json'
@@ -50,13 +52,13 @@ export function inspectInkReview(dir, plan, issued, draft, pair) {
   }
   const { data } = verifyDrafts({ pageId, frameIds }, first)
   check(data.pageName === plan.page && equal(data.order, order), 'invalid-journal')
-  const differences = disputedPaint(reference, data, derivations)
+  const differences = disputedPaint(reference, data, derivations, { archived: true })
   return { differences, data, reference }
 }
 
 // The complete derived page and its inputs remain unavailable. Require a
 // known disjoint owner for every subsequent target, reference and output.
-export function independentOfDraft(plan, draft, evidence, target) {
+export function independentOfDraft(plan, draft, evidence, target, inputs = []) {
   if (!target || !['explore', 'revise', 'promote'].includes(target.action) ||
       target.operation === plan.operation || target.parentOperation === plan.operation ||
       target.title !== plan.title || !equal(target.binding, plan.binding)) return false
@@ -71,7 +73,11 @@ export function independentOfDraft(plan, draft, evidence, target) {
   }
   if (!target.page || target.page === plan.page) return false
   if (target.action === 'explore') {
-    if (target.effect !== 'create-one-new-draft-page') return false
+    if (target.effect === 'append-draft-frames') {
+      if (typeof target.appendTo !== 'string' || !/^\d+:\d+$/.test(target.appendTo) ||
+          affected.has(target.appendTo) || inputs.some(id => affected.has(id))) return false
+      if (!target.sources && target.referenceId === null) return target.reference === null && target.referenceHash === null
+    } else if (target.effect !== 'create-one-new-draft-page' || target.appendTo !== undefined) return false
   } else if (!target.parentOperation || !target.pageId || pages.has(target.pageId)) return false
   if (target.action === 'promote' && (!target.destination ||
       target.destination.name === plan.page || pages.has(target.destination.id))) return false

@@ -69,9 +69,10 @@ export function associations(root, binding) {
       const ack = join(dir, action === 'explore' ? 'created.json' : 'promoted.json')
       const { result, checkpoint } = proof(dir, plan, read(join(dir, 'issued.json')), exists(ack) && read(ack))
       if (action === 'explore') {
-        const { pageId, frameIds, derivations } = result
-        put(pageId, 'operation', operation)
-        put(pageId, 'completed', JSON.stringify({ operation, checkpoint, pageId, frameIds, derivations }))
+        const { pageId, frameIds, derivations, members } = result
+        const suffix = plan.appendTo ? '-' + operation : ''
+        put(pageId, 'operation' + suffix, operation)
+        put(pageId, 'completed' + suffix, JSON.stringify({ operation, checkpoint, pageId, frameIds, derivations, members }))
       } else {
         if (plan.destination.create) put(result.destination.id, 'promotion', operation)
         for (const { source, copy } of result.copies) {

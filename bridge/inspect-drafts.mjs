@@ -6,7 +6,8 @@ export async function inspectDrafts(figma, request, onGuard, fonts, onFrame, doc
   const directId = id => typeof id === 'string' && id.length <= 512 && /^\d+:\d+$/.test(id)
   const pinned = request && Object.prototype.hasOwnProperty.call(request, 'basePageId')
   check(request && typeof request === 'object' && !Array.isArray(request) &&
-    Object.keys(request).length === (pinned ? 3 : 2) && directId(request.pageId) &&
+    Object.keys(request).length === (pinned ? 3 : 2) + (request.appendTo ? 1 : 0) && directId(request.pageId) &&
+    (!request.appendTo || (pinned && request.appendTo === request.pageId)) &&
     (!pinned || directId(request.basePageId)) &&
     Array.isArray(request.frameIds) && request.frameIds.length && request.frameIds.length <= 8 &&
     request.frameIds.every(directId), 'Invalid draft request')
@@ -34,7 +35,7 @@ export async function inspectDrafts(figma, request, onGuard, fonts, onFrame, doc
     // Separation is a property of the original file and draft, independent
     // of the page the operator is viewing during this read.
     const base = figma.root.children.filter(node => node.id === basePageId)
-    check(basePageId !== pageId && base.length === 1 && base[0].type === 'PAGE' && !base[0].removed &&
+    check((basePageId !== pageId || request.appendTo === pageId) && base.length === 1 && base[0].type === 'PAGE' && !base[0].removed &&
       pages.length === 1 && pages[0].type === 'PAGE' && !pages[0].removed, 'Expected a separate draft page')
     return pages[0]
   }

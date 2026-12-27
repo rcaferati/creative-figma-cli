@@ -1,4 +1,5 @@
-import { translated, roundedChild } from './geometry.mjs'
+import { verifyPaintCrops } from './paint-proof.mjs'
+import { translated, roundedChild, ambiguousPaint, corroboratedSpan } from './geometry.mjs'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { check } from './commands.mjs'
 import { copyPixelDiff, sameRaster } from './pixel-diff.mjs'
@@ -48,69 +49,60 @@ export function verifyCopy(source, copy, { x, y }) {
   return verifyCopiedTree(source, copy, { x, y, parent: null })
 }
 
-// Reloading an editor can recompute the two edges of a shape's painted
-// bounds independently. Never relax its actual bounds, shape or transform.
-// The observer separately requires identical protected source pixels.
+// One rule for remeasured, stationary paint. Callers must verify all
+// non-paint fields, the immutable tree and independent native pixels.
+// A distant effect cannot increase the budget beyond the layout's scale.
+export function roundedInk(node, seen) {
+  const a = node?.absoluteRenderBounds, b = seen?.absoluteRenderBounds
+  if (!a || !b || equal(a, b) || node.type !== seen.type) return false
+  if (node.type === 'VECTOR') {
+    if (!Array.isArray(node.vectorPaths) || !node.vectorPaths.length || !equal(node.vectorPaths, seen.vectorPaths)) return false
+  } else if (!['RECTANGLE', 'ELLIPSE'].includes(node.type) || node.vectorPaths !== undefined) return false
+  for (const box of [a, b]) {
+    if (Object.keys(box).length !== 4 || !(box.width > 0 && box.height > 0) ||
+        !['x', 'y', 'width', 'height'].every(k => Number.isFinite(box[k]) && Math.fround(box[k]) === box[k])) return false
+  }
+  for (const [axis, size] of [['x', 'width'], ['y', 'height']]) {
+    const end = a[axis] + a[size], other = b[axis] + b[size]
+    const scale = Math.max(1, Math.abs(a[axis]), Math.abs(end), Math.abs(b[axis]), Math.abs(other))
+    const layout = node.absoluteBoundingBox
+    const anchor = layout && Math.max(Math.abs(layout[axis]), Math.abs(layout[axis] + layout[size]))
+    const cap = anchor >= 8192 ? Math.min(1 / 64, 2 ** (Math.floor(Math.log2(anchor)) - 23))
+      : anchor < 1024 ? 1 / 8192 : 1 / 2048
+    const step = Math.min(cap, 2 ** (Math.floor(Math.log2(scale)) - 23))
+    if (Math.abs(a[axis] - b[axis]) > step || Math.abs(end - other) > step ||
+        Math.abs(a[size] - b[size]) > Math.max(step, 1 / 2048)) return false
+  }
+  return true
+}
+
 export function roundedSourceInk(original, observed, picks) {
-  const requireSame = ok => check(ok, 'protected-state-changed')
   const rounded = []
   const frames = observed.frames.map((frame, k) => {
     const source = original.frames[k]
     if (!source || !picks.some(p => p.source === frame.id)) return frame
     const layers = frame.layers.map((node, i) => {
       const saved = source.layers[i]
-      const a = saved?.absoluteRenderBounds, b = node.absoluteRenderBounds
-      if (equal(a, b)) return node
-      requireSame(['VECTOR', 'RECTANGLE', 'ELLIPSE'].includes(node.type) &&
-        (node.type !== 'VECTOR' || (Array.isArray(node.vectorPaths) && node.vectorPaths.length > 0)))
-      for (const box of [a, b]) {
-        requireSame(box && Object.keys(box).length === 4 && box.width > 0 && box.height > 0 &&
-          ['x', 'y', 'width', 'height'].every(key => Number.isFinite(box[key]) && Math.fround(box[key]) === box[key]))
-      }
-      for (const [axis, size] of [['x', 'width'], ['y', 'height']]) {
-        const end = a[axis] + a[size]
-        const scale = Math.max(1, Math.abs(a[axis]), Math.abs(end))
-        // Far from the origin one float32 step exceeds 1/2048 px. Require
-        // the independently pinned geometry to support that scale too.
-        // An outlying effect or a forged ink box cannot expand the cap.
-        const geometry = saved.absoluteBoundingBox
-        const far = geometry && Math.max(Math.abs(geometry[axis]),
-          Math.abs(geometry[axis] + geometry[size])) >= 8192
-        const step = Math.min(far ? 1 / 1024 : 1 / 2048, 2 ** (Math.floor(Math.log2(scale)) - 23))
-        requireSame(Math.abs(a[axis] - b[axis]) <= step && Math.abs(end - (b[axis] + b[size])) <= step &&
-          Math.abs(a[size] - b[size]) <= Math.max(step, 1 / 2048))
-      }
+      if (equal(saved?.absoluteRenderBounds, node.absoluteRenderBounds)) return node
+      check(roundedInk(saved, node), 'protected-state-changed')
       rounded.push(node.id)
-      return { ...node, absoluteRenderBounds: a }
+      return { ...node, absoluteRenderBounds: saved.absoluteRenderBounds }
     })
     return { ...frame, layers }
   })
-  requireSame(equal(original, { ...observed, frames }))
+  check(equal(original, { ...observed, frames }), 'protected-state-changed')
   return rounded
 }
 
-// Figma can recompute the ink rectangle of a cloned path. Only a rendered
-// promotion with identical pixels may account for this. The ordinary
-// structural proof still compares paths, transforms, bounds and all styles.
-function roundedInk(node, seen) {
-  const a = node.absoluteRenderBounds
-  const b = seen?.absoluteRenderBounds
-  if (!a || !b || equal(a, b) || node.type !== 'VECTOR' || seen.type !== 'VECTOR' ||
-    !Array.isArray(node.vectorPaths) || !node.vectorPaths.length || !equal(node.vectorPaths, seen.vectorPaths)) return false
-  for (const box of [a, b]) {
-    if (Object.keys(box).length !== 4 || !(box.width > 0 && box.height > 0)) return false
-    for (const key of ['x', 'y', 'width', 'height']) {
-      if (!Number.isFinite(box[key]) || Math.fround(box[key]) !== box[key]) return false
-    }
-  }
-  for (const [origin, length] of [['x', 'width'], ['y', 'height']]) {
-    const end = a[origin] + a[length]
-    const scale = Math.max(1, Math.abs(a[origin]), a[length], Math.abs(end))
-    const epsilon = Math.min(1 / 8192, scale * 2 ** -23)
-    if (Math.abs(a[origin] - b[origin]) > epsilon || Math.abs(a[length] - b[length]) > epsilon ||
-      Math.abs(end - (b[origin] + b[length])) > epsilon) return false
-  }
-  return true
+// A pinned frame set can be compared across observations only with all
+// its own images. Never infer equivalence from a layer count or a crop.
+export function protectedInk(original, observed, before, after, reason) {
+  check(Array.isArray(before) && before.length === original.frames.length && Array.isArray(after) &&
+    before.length === after.length && sameRaster(before, after), reason)
+  if (equal(original, observed)) return []
+  try {
+    return roundedSourceInk(original, observed, original.frames.map(f => ({ source: f.id })))
+  } catch { throw new Error(reason) }
 }
 
 export function verifyRenderedCopy(source, copy, pick, beforePNG, afterPNG, { reportMismatch = false } = {}) {
@@ -127,20 +119,31 @@ export function verifyRenderedCopy(source, copy, pick, beforePNG, afterPNG, { re
     })
     compared = { ...copy, layers }
   }
-  const mapping = verifyCopy(source, compared, pick)
+  let paintReview
+  check(original?.type === 'FRAME', 'copy-parent-mismatch')
+  const mapping = verifyCopiedTree(source, compared, { x: pick.x, y: pick.y, parent: null,
+    reviewPaint(pairs) {
+      const details = {}
+      const matched = verifyPaintCrops({ ...source, png: beforePNG }, { ...compared, png: afterPNG }, pairs,
+        { dx: pick.x - original.x, dy: pick.y - original.y }, details)
+      if (details.reason) throw new Error(details.reason)
+      if (!matched) return false
+      paintReview = pairs.map(({ node }) => node.id)
+      return true
+    } })
   const moved = Number.isFinite(original.x) && Number.isFinite(original.y) &&
     (original.x !== pick.x || original.y !== pick.y)
   const pixels = copyPixelDiff(beforePNG, afterPNG, source, moved)
   check(!pixels.changedPixels || pixels.renderEvidence.classification === 'bounded-edge' ||
     reportMismatch === true, 'copy-pixels-mismatch')
-  return { mapping, rounded, pixels }
+  return { mapping, rounded, pixels, ...(paintReview && { paintReview }) }
 }
 
 // Match in native preorder, never by layer name. Only remap structural
 // references. Component identities, strings that look like IDs, styles,
 // variable bindings and copy stay literal. With different parents, absolute
 // bounds and the root's parent-relative transform have different offsets.
-export function verifyCopiedTree(source, copy, { x, y, parent, world, clip }, disputedInk) {
+export function verifyCopiedTree(source, copy, { x, y, parent, world, clip, reviewPaint, diagnostics }, disputedInk) {
   check(Number.isFinite(x) && Number.isFinite(y) && source.layers.length &&
     source.layers.length === copy.layers.length, 'copy-scope-mismatch')
   const original = source.layers[0]
@@ -154,6 +157,7 @@ export function verifyCopiedTree(source, copy, { x, y, parent, world, clip }, di
   const instances = new Set(instanceNodes.map(n => n.id))
   const components = new Set(instanceNodes.map(n => n.mainComponentId))
   const parents = new Map()
+  const pending = []
   const layers = source.layers.map((node, i) => {
     const seen = copy.layers[i]
     const id = ids.get(node.id)
@@ -181,6 +185,26 @@ export function verifyCopiedTree(source, copy, { x, y, parent, world, clip }, di
         expected.relativeTransform = [[a[0], a[1], a[2] + dx], [b[0], b[1], b[2] + dy]]
       }
     }
+    if (node.type === 'INSTANCE') {
+      expected.overrides = node.overrides.map(override => {
+        check(ids.has(override.id), 'copy-override-unmapped')
+        return { ...override, id: ids.get(override.id) }
+      })
+    }
+    return expected
+  })
+  // Finish the complete editable comparison before consulting computed
+  // bounds. A paint failure must never hide a changed property later on.
+  const projected = layers.map((layer, i) => {
+    const result = { ...layer }
+    for (const key of ['absoluteBoundingBox','absoluteRenderBounds']) {
+      if (layer[key] && Object.hasOwn(copy.layers[i], key)) result[key] = copy.layers[i][key]
+    }
+    return result
+  })
+  if (!equal({ ...source, id:copy.id, layers:projected }, copy)) throw mismatch(source, projected, copy)
+  for (const [i, node] of source.layers.entries()) {
+    const expected = layers[i], seen = copy.layers[i], id = expected.id
     const ancestor = parents.get(node.parentId)
     for (const key of ['absoluteBoundingBox', 'absoluteRenderBounds']) {
       if (!node[key]) continue
@@ -189,7 +213,18 @@ export function verifyCopiedTree(source, copy, { x, y, parent, world, clip }, di
       try {
         expected[key] = crop !== undefined ? crop :
           translated(node[key], seen[key], deltaX, deltaY,
-            ancestor && ((...args) => roundedChild(node, seen, ancestor, key, Boolean(world), ...args)))
+            ancestor && ((axis, size, tolerance, delta) => {
+              if (roundedChild(node, seen, ancestor, key, Boolean(world), axis, size, tolerance, delta)) return true
+              if (!reviewPaint || key !== 'absoluteRenderBounds' || clip) return false
+              const provenSpan = corroboratedSpan(node, seen, ancestor, deltaX, deltaY)
+              if (!provenSpan && !ambiguousPaint(node, seen, ancestor, axis, size, delta)) return false
+              if (pending.at(-1)?.node !== node) pending.push({ node, seen, provenSpan })
+              return true
+            }))
+        if (diagnostics && crop === undefined && ['x','y','width','height'].some(field =>
+          expected[key][field] !== node[key][field] + (field === 'x' ? deltaX : field === 'y' ? deltaY : 0))) {
+          diagnostics.roundedBounds = true
+        }
       } catch (error) {
         // Only the separate diagnosis pass can collect disputed paint.
         // All layout, path, style, ID and parent checks still run to completion.
@@ -201,15 +236,10 @@ export function verifyCopiedTree(source, copy, { x, y, parent, world, clip }, di
       }
     }
     if (world || parent === null) parents.set(node.id, { node, seen })
-    if (node.type === 'INSTANCE') {
-      expected.overrides = node.overrides.map(override => {
-        check(ids.has(override.id), 'copy-override-unmapped')
-        return { ...override, id: ids.get(override.id) }
-      })
-    }
-    return expected
-  })
+  }
   if (!equal({ ...source, id: copy.id, layers }, copy)) throw mismatch(source, layers, copy)
+  // No pixels can compensate for a structural or editable difference.
+  if (pending.length) check(reviewPaint(pending), 'copy-bounds-mismatch')
   return Array.from(ids, ([source, copy]) => ({ source, copy }))
 }
 

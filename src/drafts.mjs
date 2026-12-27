@@ -7,7 +7,7 @@ import { digest } from './local.mjs'
 import { derivationReview } from './derivation-history.mjs'
 import { checkClaims, derivationSummary } from './derive-proof.mjs'
 import { resolveReturned } from './non-execution.mjs'
-import { recordInkReview } from './ink-review.mjs'
+import { recordInkReview, paintFailure } from './ink-review.mjs'
 import { dispatch } from './one-shot.mjs'
 import { loadPlan, once, read, sourceSummary, stamp, uuid } from './plan.mjs'
 import { verifyDrafts } from './verify-drafts.mjs'
@@ -40,9 +40,9 @@ function saveReview(ctx, draft, result, recovered) {
   let proof, derivedAfter
   if (ctx.plan.derive) {
     try {
-      ({ proof, derivedAfter } = derivationReview(ctx, draft, data, { find: true }))
+      ({ proof, derivedAfter } = derivationReview(ctx, draft, data, { find: true, pngs }))
     } catch (error) {
-      if (error.message === 'copy-bounds-mismatch' && existsSync(join(ctx.dir, 'created.json'))) {
+      if (paintFailure(error.message) && existsSync(join(ctx.dir, 'created.json'))) {
         try { error.inkCapture = recordInkReview(ctx, draft, result, data) }
         catch { /* An incomplete or mixed failure retains the full hold. */ }
       }
@@ -57,6 +57,7 @@ function saveReview(ctx, draft, result, recovered) {
     files[name] = { sha256: digest(bytes), bytes: Buffer.byteLength(bytes) }
   }
   save('layers.json', JSON.stringify(data) + '\n')
+  if (ctx.referenceChanges?.length) save('reference-changes.json', JSON.stringify(ctx.referenceChanges))
   if (proof) save('derivation.json', JSON.stringify(proof) + '\n')
   const frames = data.frames.map(({ id, name, width, height, layers }, i) => {
     const png = 'frame-' + (i + 1) + '.png'
@@ -66,6 +67,7 @@ function saveReview(ctx, draft, result, recovered) {
   if (recovered) once(ctx.dir, 'recovered.json', recovered)
   const report = { status: 'verified', operation, at: stamp(), pageId, page: ctx.plan.page,
     directory, order, frames, files, referenceUnchanged: true,
+    ...(ctx.roundedReferenceInk?.length && { roundedReferenceInk:ctx.roundedReferenceInk }),
     ...(ctx.plan.binding && { binding: ctx.plan.binding, instance: ctx.instance, checkpoint: draft.checkpoint,
       browserObservation: browserObservation(ctx) }),
     ...(derivedAfter && { derivedAfter }),
@@ -98,7 +100,7 @@ export async function review(root, operation, runtime) {
 async function observeDraft(root, operation, runtime) {
   const ctx = loadPlan(root, operation)
   const draft = creation(ctx)
-  if (draft.checkpoint || ctx.plan.binding) return discover(ctx, runtime, draft)
+  if (draft.checkpoint || ctx.plan.binding || ctx.plan.appendTo) return discover(ctx, runtime, draft)
   const result = await observe(ctx, runtime, { pageId: draft.pageId, frameIds: draft.frameIds })
   if (ctx.plan.derive) {
     const permit = read(join(ctx.dir, 'issued.json'))
@@ -142,11 +144,12 @@ async function discover(ctx, runtime, prior) {
   check(uuid(checkpoint) && result.checkpoint === checkpoint, 'draft-checkpoint-invalid')
   const { pageId, frameIds, order, draft } = result
   const record = { operation, digest: ctx.digest, checkpoint, pageId, frameIds, order,
+    ...(ctx.plan.appendTo && { members:result.members }),
     ...(ctx.plan.derive && { derivations: result.derivations }) }
   // A crash can leave recovered.json without a finished review. Recheck the
   // entire marker and membership even when that local pointer already exists.
   if (prior?.checkpoint) check(equal(record, prior), 'draft-checkpoint-invalid')
   else if (prior) check(pageId === prior.pageId && equal(frameIds, prior.frameIds) &&
-    equal(order, prior.order) && equal(record.derivations, prior.derivations), 'draft-checkpoint-invalid')
+    equal(order, prior.order) && equal(record.members, prior.members) && equal(record.derivations, prior.derivations), 'draft-checkpoint-invalid')
   return saveReview(ctx, record, draft, prior ? undefined : record)
 }

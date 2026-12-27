@@ -1,8 +1,17 @@
-# Drawing in a fresh review page
+# Add designs to a page
 
 [Desktop setup](local.md) · [Chrome setup](browser.md) · [Last Light brief](../examples/last-light.md) · [Example recipe](../examples/last-light/posters.mjs)
 
-Use a disposable design and trusted local code. The drawing command creates a new page. An independent observer reads the new page without selecting it. The CLI supports one local operator and one operation at a time.
+For an existing design, [revise](revise.md) its layers in place. For additional screens, use a trusted recipe with the existing page ID from the file index or verified `context`. Multiple batches can share the page. Keep each operation ID for later edits. The CLI supports one local operator and one operation at a time.
+
+```sh
+creative-figma explore --title "$TITLE" --destination "$PAGE_ID" --recipe ./another-screen.mjs
+creative-figma apply --operation "$ID" --recipe ./another-screen.mjs
+```
+
+Set `ID` from the proposal. For keyed Desktop use the same `--background-key "$KEY"` on each live command. Use optional sources to reference or derive from earlier work on this or another page. A source-free addition requires no blank file. The CLI checks page identity, root order and original layer trees. Only new frames and their component roots are added. A batch that would overlap earlier artwork shifts together to the right with an 80 px gap. A fresh reader checks the result without selecting the page.
+
+When the brief asks for a separate page, use `--page NEW` with a reference or an explicit `--blank` in an empty single-page file. Never pair either option with `--destination`. A refusal or unsupported revision never requests a new page.
 
 ## Prepare a proposal
 
@@ -20,7 +29,7 @@ creative-figma end-reads
 Use the two receipt IDs printed by these reads as `INDEX_ID` and `LAYERS_ID` below. A preview stores the intended change locally. It leaves the editor untouched.
 
 ```sh
-creative-figma explore --title "Last Light" --page "Two covers" \
+creative-figma explore --title "Last Light" --destination "$PAGE_ID" \
   --index "$INDEX_ID" --reference "$LAYERS_ID" \
   --recipe examples/last-light/posters.mjs
 ```
@@ -101,7 +110,7 @@ export async function draw(api, page, options, check) {
 }
 ```
 
-The second argument is the fresh review page. The factory helpers immediately move new nodes there. Figma may first attach a node to the active page. Intermediate visibility is unknown. Use `check()` after asynchronous work and before drawing. Existing nodes obtained with `api.getNodeByIdAsync` have a read-only view. A component can create a new instance. The facade helps catch accidental edits. Native handles and the plugin environment remain powerful, so review trusted code before authorizing it.
+The second argument exposes the recipe’s own roots. In append mode, child indices are local to the new batch. The factory helpers immediately move new nodes there. Figma may first attach a node to the active page. Intermediate visibility is unknown. Use `check()` after asynchronous work and before drawing. Existing nodes obtained with `api.getNodeByIdAsync` have a read-only view. A component can create a new instance. The facade helps catch accidental edits. Native handles and the plugin environment remain powerful, so review trusted code before authorizing it.
 
 Supply JSON data with `--options`. Return one to eight top-level frames in logical order. To test reversed stacking, implement the requested reversal in the recipe and pass `--options '{"reverse":true}'`. The host checks actual stacking separately from the returned list. The visual style and internal layer layout remain up to the author.
 
@@ -117,7 +126,7 @@ A confirmed creation with missing evidence reports `created-unverified`. Retry o
 creative-figma review --operation "$OPERATION_ID"
 ```
 
-Each successful review has its own private directory with `layers.json`, one PNG per frame and `verified.json`. Verification checks the measured reference, the index including the new page, draft membership, order, layer structure, text and instance evidence, PNG checksums and file readback. It does not prove aesthetic quality, absence of every possible intermediate edit, or cloud synchronization. Changes to the protected reference or page list can prevent a later review.
+Each successful review has its own private directory with `layers.json`, one PNG per frame and `verified.json`. Verification checks the measured reference, the index and the intended destination, draft membership, order, layer structure, text and instance evidence, PNG checksums and file readback. It does not prove aesthetic quality, absence of every possible intermediate edit, or cloud synchronization. Changes to the protected reference or page list can prevent a later review.
 
 To [revise a single layer](revise.md), keep the exploration operation ID and the name of that specific `review-<uuid>` directory. Use the frame and layer IDs from its `layers.json`. A review identifies the proposed starting point. Each change uses a new proposal and permit.
 

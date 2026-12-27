@@ -40,7 +40,7 @@ export function editableFrames(figma, { layout, hooks = {} }) {
     const node = createFrame()
     metadata(node)
     node.layoutMode = 'NONE'
-    node.absoluteBoundingBox = bounds(node)
+    Object.defineProperty(node, 'absoluteBoundingBox', { enumerable:true, get:() => bounds(node) })
     const png = node.exportAsync
     node.exportAsync = async function (options) {
       const label = this.children[0]

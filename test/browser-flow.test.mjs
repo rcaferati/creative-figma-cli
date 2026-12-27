@@ -794,3 +794,22 @@ for (const mode of ['direct','document']) {
     }
   })
 }
+
+test('browser CLI can append twice to one page, then inspect each batch and the original independently', t => {
+  const { setup, run, propose, apply, trace, recipe } = install(t)
+  setup()
+  const first = apply(propose())
+  const original = run('read', ...target, '--once').data.pages
+  const subsequent = []
+  for (let i = 0; i < 2; i++) {
+    const next = run('explore',...title,'--recipe',recipe,'--destination',first.pageId)
+    subsequent.push(apply(next))
+  }
+  assert.deepEqual(run('read', ...target, '--once').data.pages, original)
+  for (const batch of [first, ...subsequent]) {
+    const current = run('review','--operation', batch.operation)
+    assert.equal(current.status, 'verified')
+    assert.deepEqual(current.files, batch.files)
+  }
+  assert.equal(trace().filter(e=>e.endsWith('/authorize')).length,3)
+})

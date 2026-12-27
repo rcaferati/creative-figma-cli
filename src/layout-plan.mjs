@@ -1,7 +1,19 @@
 import { check } from './commands.mjs'
 import { digest } from './local.mjs'
 
-const geometry = ['x', 'y', 'width']
+export const layoutProperties = ['x', 'y', 'width', 'height', 'name', 'fill', 'fontSize', 'cornerRadius', 'strokeWeight']
+export const fillColor = hex => Object.fromEntries(['r','g','b'].map((key,i) =>
+  [key, Math.fround(parseInt(hex.slice(i * 2 + 1, i * 2 + 3), 16) / 255)]))
+
+// The full paint, style, variables and other properties remain in the
+// dependency hash. Only the color of a single plain solid is assignable.
+export function editValue(layer, property) {
+  if (property !== 'fill') return layer[property]
+  const paint = layer.fills?.[0]
+  if (!Array.isArray(layer.fills) || layer.fills.length !== 1 || paint?.type !== 'SOLID' ||
+      !['r','g','b'].every(k => Number.isFinite(paint.color?.[k]) && paint.color[k] >= 0 && paint.color[k] <= 1)) return undefined
+  return '#' + ['r','g','b'].map(k => Math.round(255 * paint.color[k]).toString(16).padStart(2, '0')).join('')
+}
 const leaves = ['TEXT', 'RECTANGLE', 'ELLIPSE', 'POLYGON', 'STAR', 'VECTOR']
 const fields = ['frame', 'node', 'property', 'value']
 
@@ -30,9 +42,29 @@ function geometryPath(frame, index, node, property) {
   check(leaves.includes(target.type) || target.type === 'FRAME', 'unsafe-target')
   check(target.boundVariables !== 'MIXED' && !target.boundVariables?.[property], 'unsafe-target')
   check(target.type !== 'TEXT' || (target.fontName !== 'MIXED' && target.fontSize !== 'MIXED'), 'unsafe-text')
-  if (property === 'width') {
+  if (property === 'name') {
+    check(typeof target.name === 'string' && !target.autoRename, 'unsafe-target')
+  } else if (property === 'fill') {
+    check(editValue(target, property) && !target.fillStyleId && !target.boundVariables?.fills &&
+      !target.fills[0].boundVariables?.color && target.fills[0].visible !== false &&
+      target.fills[0].opacity !== 0 && target.type !== 'TEXT', 'unsafe-target')
+  } else if (property === 'fontSize') {
+    check(target.type === 'TEXT' && Number.isFinite(target.fontSize) && !target.textStyleId &&
+      !target.hasMissingFont && target.fontName?.family && target.fontName.style && !target.autoRename &&
+      target.segments?.length === 1 && !target.segments[0].textStyleId &&
+      target.textAutoResize === 'WIDTH_AND_HEIGHT' && target.textAlignHorizontal === 'LEFT' &&
+      !/[\r\n\u2028\u2029]/.test(target.characters), 'unsafe-text')
+  } else if (property === 'cornerRadius' || property === 'strokeWeight') {
+    const keys = property === 'cornerRadius' ? ['topLeftRadius','topRightRadius','bottomLeftRadius','bottomRightRadius']
+      : ['strokeTopWeight','strokeRightWeight','strokeBottomWeight','strokeLeftWeight']
+    check(['FRAME','RECTANGLE'].includes(target.type) && Number.isFinite(target[property]) &&
+      keys.every(k => !target.boundVariables?.[k] && (target[k] === undefined || target[k] === target[property])) &&
+      (property !== 'strokeWeight' || (target.strokes?.length && !target.strokeStyleId &&
+        ['INSIDE','CENTER','OUTSIDE'].includes(target.strokeAlign) && !target.effects?.length)), 'unsafe-target')
+  }
+  if (property === 'width' || property === 'height') {
     check((target.type === 'RECTANGLE' || target.type === 'FRAME') &&
-      target.layoutSizingHorizontal === 'FIXED', 'unsafe-width')
+      (property === 'height' ? target.layoutSizingVertical : target.layoutSizingHorizontal) === 'FIXED', 'unsafe-width')
     if (target.type === 'FRAME') {
       for (const child of index.values()) check(child.parentId !== node, 'unsafe-width')
     }
@@ -59,7 +91,7 @@ function withinBounds(path, { x, y, width, height }) {
 
 export function layoutEligibility(frame, index, layer) {
   const editable = [], blocked = {}
-  for (const property of geometry) {
+  for (const property of layoutProperties) {
     try {
       geometryPath(frame, index, layer.id, property)
       editable.push(property)
@@ -80,11 +112,11 @@ export function describeLayout(base, edits, describeSingle) {
       Object.keys(input).length === fields.length && fields.every(key => Object.hasOwn(input, key)) &&
       typeof input.frame === 'string' && typeof input.node === 'string', 'invalid-edit')
     const { frame, node, property } = input
-    check(geometry.includes(property) || property === 'characters' || property === 'opacity', 'unsupported-edit')
+    check(layoutProperties.includes(property) || property === 'characters' || property === 'opacity', 'unsupported-edit')
     if (!targets.has(node)) targets.set(node, { values: {} })
     const target = targets.get(node)
     check(!Object.hasOwn(target.values, property), 'duplicate-edit')
-    if (!geometry.includes(property)) {
+    if (!layoutProperties.includes(property)) {
       const edit = describeSingle(base, input)
       const layer = base.data.frames.find(f => f.id === frame).layers.find(n => n.id === node)
       check(layer.boundVariables !== 'MIXED', 'unsafe-target')
@@ -99,10 +131,20 @@ export function describeLayout(base, edits, describeSingle) {
     }
     const path = geometryPath(frame, indexes.get(frame), node, property)
     const layer = path[0]
-    const before = layer[property]
-    check(Number.isFinite(input.value) && input.value >= (property === 'width' ? Math.fround(0.01) : 0) &&
-      input.value <= 1e6, 'invalid-edit-value')
-    const value = Math.fround(input.value) || 0
+    const before = editValue(layer, property)
+    let value = input.value
+    if (property === 'name') {
+      check(typeof value === 'string' && value.trim() && value.length <= 256 &&
+        !/[\x00-\x1f\x7f\u2028\u2029]/.test(value), 'invalid-edit-value')
+    } else if (property === 'fill') {
+      check(typeof value === 'string' && /^#[a-f0-9]{6}$/i.test(value), 'invalid-edit-value')
+      value = value.toLowerCase()
+    } else {
+      const positive = ['width','height','fontSize','strokeWeight'].includes(property)
+      check(Number.isFinite(value) && value >= (positive ? Math.fround(0.01) : 0) &&
+        value <= (property === 'fontSize' ? 1000 : property === 'strokeWeight' ? 100 : 1e6), 'invalid-edit-value')
+      value = Math.fround(value) || 0
+    }
     check(value !== before, 'unchanged-value')
     target.path = path
     target.values[property] = value
@@ -116,7 +158,10 @@ export function describeLayout(base, edits, describeSingle) {
     check(!edit.path.slice(1).some(id => targets.has(id)), 'overlapping-targets')
   }
   for (const { path, values } of targets.values()) {
-    if (path) withinBounds(path, { ...path[0], ...values })
+    if (!path) continue
+    const final = { ...path[0], ...values }
+    if ('cornerRadius' in values) check(values.cornerRadius <= Math.min(final.width, final.height) / 2, 'invalid-edit-value')
+    withinBounds(path, final)
   }
   return result
 }

@@ -5,9 +5,10 @@ import { readPrivate } from './private-platform.mjs'
 import { check } from './commands.mjs'
 import { digest, privateDir } from './local.mjs'
 import { once, read, sourcePins, uuid } from './plan.mjs'
+import { checkReference } from './reference-ink.mjs'
 import { verify } from './verify.mjs'
 import { verifyDrafts } from './verify-drafts.mjs'
-import { roundedSourceInk } from './verify-copy.mjs'
+import { protectedInk, roundedSourceInk } from './verify-copy.mjs'
 import { compareLayout } from './layout-proof.mjs'
 import { sameDestination } from './destination.mjs'
 import { sameRaster } from './pixel-diff.mjs'
@@ -68,27 +69,30 @@ export function verifiedWriterView(ctx, view) {
 export const referenceFile = index => index ? 'reference-' + (index + 1) + '.png' : 'reference.png'
 export const referenceTrees = ref => ref === null ? [] : ref.kind === 'sources' ? ref.sources : [ref]
 
-function verifyReferences({ plan, reference }, observed) {
+function verifyReferences(ctx, observed) {
+  const { plan, reference } = ctx
+  const changes = []
   if (plan.sources !== undefined) {
     check(reference?.kind === 'sources' && equal(sourcePins(reference), plan.sources) &&
       reference.sources[0]?.target === plan.referenceId && Array.isArray(observed) &&
       observed.length === reference.sources.length, 'reference-changed')
-    const png = reference.sources.map(({ target, layers }, i) => {
+    const actual = reference.sources.map((s,i) => ({ ...s, layers:observed[i]?.layers }))
+    checkReference(ctx, { ...reference, sources:actual }, observed.map(r => r?.png), changes)
+    const png = reference.sources.map(({ target }, i) => {
       const render = verify({ kind: 'render', target, ...(plan.derive && { native: true }) }, observed[i])
-      check(equal(render.data.layers, layers), 'reference-changed')
       return render.png
     })
     // The host independently checked the complete paths via checkState.
     // Keep those same pins with the exported pixel controls for recovery.
-    return { data: reference, png }
+    return { data: reference, png, changes }
   }
   if (plan.referenceId === null) {
     check(reference === null && observed === null, 'reference-changed')
     return { data: null, png: null }
   }
   const render = verify({ kind: 'render', target: plan.referenceId }, observed)
-  check(equal(render.data.layers, reference.layers), 'reference-changed')
-  return render
+  checkReference(ctx, { ...reference, layers:render.data.layers }, [observed.png], changes)
+  return { data:reference, png:render.png, changes }
 }
 
 export function evidence(ctx, result) {
@@ -105,7 +109,25 @@ export function evidence(ctx, result) {
   // The saved base index intentionally excludes later drafts and promotions.
   check(validView(view), 'invalid-view')
   const scope = { view, roots, additional, reference: ref.data, index: ctx.index, parentOperation: plan.parentOperation }
-  return { data, scope, pngs, reference: ref.png }
+  return { data, scope, pngs, reference: ref.png, ...(ref.changes?.length && { referenceChanges:ref.changes }) }
+}
+
+// Recover the approved data from the immutable review, independently of
+// a later revision's captured baseline. Never replace either measurement.
+export function reviewedSnapshot(root, plan) {
+  check(uuid(plan.parentOperation) && plan.baseline.startsWith('review-') &&
+    uuid(plan.baseline.slice(7)), 'invalid-review')
+  const path = privateDir(join(root, 'operations', plan.parentOperation, plan.baseline))
+  const prior = read(join(path, 'verified.json'))
+  check(hash(prior) === plan.reviewHash && prior.status === 'verified' &&
+    prior.operation === plan.parentOperation && prior.pageId === plan.pageId, 'review-changed')
+  const bytes = name => {
+    const b = readPrivate(join(path, name))
+    check(digest(b) === prior.files[name]?.sha256 && b.length === prior.files[name]?.bytes, 'review-changed')
+    return b
+  }
+  const data = JSON.parse(bytes('layers.json'))
+  return { prior, data, pngs: data.frames.map((_, i) => bytes('frame-' + (i + 1) + '.png')) }
 }
 
 // Independent receipts. The digest of the before-manifest is pinned in the
@@ -118,6 +140,8 @@ export function save(dir, sample) {
     files[name] = digest(bytes)
   }
   saveFile('layers.json', JSON.stringify(sample.data) + '\n')
+  if (sample.referenceChanges) saveFile('reference-changes.json', JSON.stringify(sample.referenceChanges))
+  if (sample.history) saveFile('history.json', JSON.stringify(sample.history) + '\n')
   saveFile('scope.json', JSON.stringify(sample.scope) + '\n')
   if (Array.isArray(sample.reference)) sample.reference.forEach((png, i) => saveFile(referenceFile(i), png))
   else if (sample.reference !== null) saveFile('reference.png', sample.reference)
@@ -207,6 +231,10 @@ function checkProtected(ctx, before, original, after) {
   if (!equal(original.data, after.data)) {
     // Only the promotion's selected source ink may round. Anchor both
     // observations to the immutable pre-write tree to prevent gradual drift.
+    if (ctx.plan.action === 'revise') {
+      protectedInk(original.data, after.data, original.pngs, after.pngs, 'protected-state-changed')
+      return
+    }
     check(ctx.plan.action === 'promote', 'protected-state-changed')
     roundedSourceInk(before.data, original.data, ctx.plan.picks)
     roundedSourceInk(before.data, after.data, ctx.plan.picks)
@@ -244,6 +272,21 @@ export function compareObservation(ctx, before, after, baseline, strict) {
   // Always compare the live contents. Comparing a historical sample instead
   // would hide fresh evidence or make validation depend on the current camera.
   const verified = strict(before, { ...after, scope: { ...after.scope, view: initial } })
+  if (ctx.plan.action === 'revise' && verified.roundedControlInk) {
+    const approved = ctx.reviewed ?? reviewedSnapshot(join(ctx.dir, '..', '..'), ctx.plan).data
+    const controls = new Set(verified.roundedControlInk)
+    for (const [i, frame] of after.data.frames.entries()) {
+      const saved = approved.frames[i]
+      for (const [j, node] of frame.layers.entries()) {
+        if (!controls.has(node.id) || saved?.layers[j]?.id !== node.id) continue
+        const prior = saved.layers[j]
+        if (!equal(prior.absoluteRenderBounds, before.data.frames[i].layers[j].absoluteRenderBounds)) {
+          roundedSourceInk({ frames: [{ id: frame.id, layers: [prior] }] },
+            { frames: [{ id: frame.id, layers: [node] }] }, [{ source: frame.id }])
+        }
+      }
+    }
+  }
   if (anchor) checkProtected(ctx, before, anchor.original, after)
   return { ...verified, ...views }
 }

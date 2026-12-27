@@ -2,7 +2,7 @@ import { transfer } from './transfer.mjs'
 import { nativeRecipe } from './native-recipe.mjs'
 import { roundStamps } from './rounds.mjs'
 import { derivationTools } from './derive.mjs'
-import { draw, inspect } from './once.mjs'
+import { draw, inspect, appendEvidence, referenceImages } from './once.mjs'
 import { idleRequests } from './idle.mjs'
 import { statusPanel } from './panel.mjs'
 import { readers } from './readers.mjs'
@@ -12,7 +12,7 @@ import { inspectPromotion, readPromotion, promote } from './promote.mjs'
 // Only the fixed functions below are staged. The host can send data for a
 // single task at a time, never a recipe or the implementation of a task.
 async function author(figma, config, validate, observe, inspectDrafts, inspect, capture, revise,
-  inspectPromotion, readPromotion, promote, idleRequests, roundStamps, create, panel, transfer, transport) {
+  inspectPromotion, readPromotion, promote, idleRequests, roundStamps, create, panel, transfer, appendEvidence, referenceImages, transport) {
   let stage = 'context'
   let notice, task
   const step = name => { stage = name }
@@ -61,9 +61,10 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
       if (multiRound && !task) return
       if (!config.pageId && (config.fresh || config.discovery)) return
       const draft = figma.root.children.find(p => p.id === config.pageId)
+      const tag = 'creative-figma-operation' + (config.appendTo ? '-' + config.parentOperation : '')
       if (!draft || draft.removed || draft.type !== 'PAGE' || draft.name !== config.page ||
-          draft.id === config.basePageId ||
-          (check?.tags ? check.tags.read(draft, 'creative-figma-operation') : draft.getPluginData('creative-figma-operation')) !== config.parentOperation) throw Error('wrong-draft')
+          (config.appendTo ? draft.id !== config.appendTo : draft.id === config.basePageId) ||
+          (check?.tags ? check.tags.read(draft, tag) : draft.getPluginData(tag)) !== config.parentOperation) throw Error('wrong-draft')
     }
     async function snapshot(onGuard) {
       check()
@@ -72,12 +73,15 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
       if (config.derive) request.native = true
       const guards = []
       const pin = fn => guards.push(fn)
-      const laterLoad = onGuard || documentResident || task.roundBaseIds || config.basePageId !== figma.currentPage.id
+      const laterLoad = task.explore || onGuard || task.roundBatches || documentResident || task.roundBaseIds || config.basePageId !== figma.currentPage.id
       const reference = config.referenceId === null ? null : await observe(figma, request, undefined, laterLoad && pin)
       check()
-      const index = await observe(figma, { kind: 'index', basePageId: config.basePageId }, undefined, (onGuard || task.roundBaseIds) && pin)
+      const index = await observe(figma, { kind: 'index', basePageId: config.basePageId }, undefined, (onGuard || task.roundBaseIds || task.roundBatches) && pin)
       check()
-      const rounds = await roundStamps(figma, check, task.roundBaseIds, onGuard)
+      const append = task.appendJob && await appendEvidence(figma, task.appendJob, observe, check, pin)
+      const images = reference && task.explore
+        ? await referenceImages(figma, reference, config.derive, observe, check, pin) : undefined
+      const rounds = await roundStamps(figma, check, task.roundBaseIds, onGuard, task.roundBatches)
       check()
       for (const guard of guards) guard()
       if (onGuard) for (const guard of guards) onGuard(guard)
@@ -85,7 +89,7 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
         check.afterRead()
         delete check.afterRead
       }
-      return { reference, index, rounds }
+      return { reference, ...(images && { referenceImages:images }), index, rounds, ...(append && { append }) }
     }
     async function run(job) {
       const kind = validate(config, job)
@@ -104,7 +108,7 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
         return data
       }
       if (kind === 'baseline') return {}
-      const scope = { request: job.request, basePageId: config.basePageId, page: config.page, referenceId: config.referenceId,
+      const scope = { additions:job.additions, appendTo:config.appendTo, request: job.request, basePageId: config.basePageId, page: config.page, referenceId: config.referenceId,
         sourceIds: config.sourceIds, derive: config.derive,
         operation: job.operation, parentOperation: job.parentOperation }
       if (kind === 'review') {
@@ -216,16 +220,16 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
         const round = job.round
         if (!round || typeof round.parentOperation !== 'string' || typeof round.page !== 'string' ||
             (round.pageId && (!Array.isArray(round.frameIds) || round.fresh))) throw Error('invalid-task')
-        const { parentOperation, page, basePageId, pageId, frameIds, referenceId, sourceIds,
+        const { parentOperation, page, appendTo, basePageId, pageId, frameIds, referenceId, sourceIds,
           options, derive, fresh, bootstrap, discovery } = round
-        config = { ...binding, parentOperation, page, basePageId, pageId, frameIds, referenceId,
+        config = { ...binding, parentOperation, page, appendTo, basePageId, pageId, frameIds, referenceId,
           sourceIds, options, derive, fresh, bootstrap, discovery }
         delete job.round
       }
       used.add(job.ticket)
       used.add(job.proof)
       initial = documentResident ? null : view()
-      task = { url: job.url, ticket: job.ticket, proof: job.proof, roundBaseIds: job.roundBaseIds }
+      task = { url: job.url, ticket: job.ticket, proof: job.proof, roundBaseIds: job.roundBaseIds, roundBatches:job.roundBatches, explore: !job.parentOperation, appendJob: job.appendTo && job }
       let result, state
       for (let attempt = 0; ; attempt++) {
         try {
@@ -302,12 +306,17 @@ function validate(config, job) {
     ensure(required.every(k => keys.includes(k)) && keys.every(k => required.includes(k) || optional.includes(k)))
   }
   fields(job, ['url', 'ticket', 'proof', 'title', 'page', 'referenceId', 'operation', 'basePageId'],
-    ['request', 'options', 'roundBaseIds', 'parentOperation', 'destination', 'picks', 'edit', 'sourceIds', 'derive'])
+    ['appendTo', 'additions', 'request', 'options', 'roundBaseIds', 'roundBatches', 'parentOperation', 'destination', 'picks', 'edit', 'sourceIds', 'derive'])
+  if (job.additions) ensure(!job.appendTo && !job.parentOperation && !!job.request &&
+    Array.isArray(job.additions) && job.additions.every(a => typeof a.operation === 'string' &&
+      typeof a.checkpoint === 'string' && Array.isArray(a.members) && a.members.every(id => /^\d+:\d+$/.test(id))))
+  if (job.roundBatches !== undefined) ensure(Array.isArray(job.roundBatches) && job.roundBatches.length <= 10000 &&
+    job.roundBatches.every(b => b && /^\d+:\d+$/.test(b.pageId) && /^[a-f0-9-]{36}$/.test(b.operation)))
   if (job.roundBaseIds !== undefined) ensure(Array.isArray(job.roundBaseIds) && job.roundBaseIds.length <= 10000 &&
     job.roundBaseIds.every(id => typeof id === 'string' && /^\d+:\d+$/.test(id)) &&
     new Set(job.roundBaseIds).size === job.roundBaseIds.length)
   ensure(job.basePageId === (config.basePageId ?? null))
-  ensure(job.derive === config.derive)
+  ensure(job.derive === config.derive && job.appendTo === config.appendTo)
   ensure(JSON.stringify(job.sourceIds) === JSON.stringify(config.sourceIds))
   ensure(job.title === config.title && job.page === config.page && job.referenceId === config.referenceId)
   const { parentOperation, operation, destination, picks, edit } = job
@@ -346,7 +355,7 @@ function validate(config, job) {
     fields(destination, ['create', 'id', 'name'], ['hash', 'order'])
     const { name, create, id } = destination
     ensure(typeof name === 'string' && (create === true ? id === null && name.trim() && name !== config.page :
-      create === false && typeof id === 'string' && /^\d+:\d+$/.test(id) && id !== config.basePageId && id !== config.pageId))
+      create === false && typeof id === 'string' && /^\d+:\d+$/.test(id) && (id !== config.basePageId || config.referenceId !== null || config.appendTo) && id !== config.pageId))
     if (picks === undefined) return 'readPromotion'
     ensure(Array.isArray(picks) && picks.length && picks.length <= config.frameIds.length)
     for (const pick of picks) {
@@ -385,13 +394,22 @@ function validate(config, job) {
     if (property === 'characters') {
       ensure(type === 'TEXT' && typeof before === 'string' &&
         typeof value === 'string' && value.trim() && value.length <= 4096 && !/[\x00-\x1f\x7f\u2028\u2029]/.test(value))
+    } else if (property === 'name') {
+      ensure(coordinated && (leaf || type === 'FRAME') && typeof before === 'string' &&
+        typeof value === 'string' && value.trim() && value.length <= 256 && !/[\x00-\x1f\x7f\u2028\u2029]/.test(value))
+    } else if (property === 'fill') {
+      ensure(coordinated && (leaf || type === 'FRAME') && type !== 'TEXT' &&
+        [before, value].every(v => typeof v === 'string' && /^#[0-9a-f]{6}$/.test(v)))
     } else {
       ensure(Number.isFinite(before) && Number.isFinite(value))
       if (coordinated) ensure(Math.fround(value) === value)
       if (property === 'opacity') ensure(leaf && value > 0 && value <= 1 && (!coordinated || before > 0 && before <= 1))
       else {
         ensure(coordinated && value <= 1000000 && (leaf || type === 'FRAME'))
-        if (property === 'width') ensure((type === 'RECTANGLE' || type === 'FRAME') && before > 0 && value >= Math.fround(0.01))
+        if (property === 'fontSize') ensure(type === 'TEXT' && value > 0 && value <= 1000)
+        else if (property === 'strokeWeight') ensure((type === 'RECTANGLE' || type === 'FRAME') && value > 0 && value <= 100)
+        else if (property === 'cornerRadius') ensure((type === 'RECTANGLE' || type === 'FRAME') && value >= 0)
+        else if (property === 'width' || property === 'height') ensure((type === 'RECTANGLE' || type === 'FRAME') && before > 0 && value >= Math.fround(0.01))
         else ensure((property === 'x' || property === 'y') && value >= 0)
       }
     }
@@ -400,9 +418,9 @@ function validate(config, job) {
   return 'revise'
 }
 
-export function authorBundle({ url, ticket, proof, title, page, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId, resident, bootstrap, discovery, options, documentResident }, browser = false, source) {
+export function authorBundle({ url, ticket, proof, title, page, appendTo, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId, resident, bootstrap, discovery, options, documentResident }, browser = false, source) {
   const dynamic = resident && documentResident === true
-  const config = dynamic ? { url, ticket, proof, title, resident, documentResident:true } : { url, ticket, proof, title, page, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId, resident, bootstrap, discovery, options, fresh: !!source }
+  const config = dynamic ? { url, ticket, proof, title, resident, documentResident:true } : { url, ticket, proof, title, page, appendTo, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId, resident, bootstrap, discovery, options, fresh: !!source }
   const data = JSON.stringify(JSON.stringify(config)).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
   const { observe, inspectDrafts } = readers(browser)
   const create = dynamic
@@ -411,6 +429,6 @@ export function authorBundle({ url, ticket, proof, title, page, referenceId, sou
     : source ? '(...args) => (' + draw + ')(...args, (...values) => {const fn = (' +
     source + '\n);return fn(...values)},' + (derive ? derivationTools : 'undefined') + ')' : 'undefined'
   const functions = [validate, observe, inspectDrafts, inspect, capture, revise, inspectPromotion, readPromotion, promote, idleRequests, roundStamps, create,
-    browser ? 'undefined' : statusPanel, transfer]
+    browser ? 'undefined' : statusPanel, transfer, appendEvidence, referenceImages]
   return '(' + author + ')(figma,JSON.parse(' + data + '),' + functions.join(',') + (browser ? ',transport' : '') + ')\n'
 }

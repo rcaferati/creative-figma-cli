@@ -4,6 +4,10 @@
 
 Use [the operating skill](skills/creative-figma/SKILL.md) for design work. From this checkout, run `./bin/creative-figma guide` to see the offline workflow. The [operation contract](docs/operations.md) describes what each phase may change.
 
+## Continue existing work
+
+Default to the smallest change that fulfills the brief. Inspect verified context, revise the matching layers in place and refresh the parent review for each subsequent revision. For more screens or variants, reuse the intended page ID with `explore --destination PAGE_ID`. Use `promote --destination PAGE_ID` for an approved copy. Create a page only when explicitly requested. An unsupported edit must never turn into a redraw or new page.
+
 ## Working on the CLI
 
 - Reuse a matching resident before checking the Desktop UI. Verify by stable document and page identity. Allow revisions and promotions while the draft is visible. Never ask the operator to switch apps, tabs or pages, put Figma in the background, close a menu or pause a review, even once.

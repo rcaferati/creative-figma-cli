@@ -1,4 +1,9 @@
-import { inflateSync, crc32 } from 'node:zlib'
+import { createInflate, inflateSync, crc32 } from 'node:zlib'
+import { Worker, workerData, MessageChannel, receiveMessageOnPort } from 'node:worker_threads'
+
+const small = 8 * 1024 * 1024
+const limit = 256 * 1024 * 1024
+const unavailable = (message, code = 'render-unavailable') => Object.assign(new Error(message), { code })
 
 function check(ok, message) {
   if (!ok) throw new Error(message)
@@ -15,7 +20,7 @@ function paeth(left, above, corner) {
 
 // The receipt verifier checks the chunk envelope and CRCs. Decode only the
 // supported single-image sample formats. No palette or profile conversion.
-function decode(png) {
+function image(png) {
   check(Buffer.isBuffer(png) && png.length >= 45 && png.length <= 12 * 1024 * 1024 &&
     png.toString('hex', 0, 8) === '89504e470d0a1a0a' &&
     png.readUInt32BE(8) === 13 && png.toString('latin1', 12, 16) === 'IHDR', 'Invalid PNG')
@@ -26,7 +31,9 @@ function decode(png) {
   const channels = png[25] === 6 ? 4 : 3
   const stride = width * channels + 1
   const size = stride * height
-  check(width && height && size <= 64 * 1024 * 1024, 'Invalid or oversized PNG dimensions')
+  if (!width || !height || size > limit || width > 65536 || height > 65536) {
+    throw unavailable('Invalid or oversized PNG dimensions', 'render-limit')
+  }
 
   // A single bounded buffer also limits storage for fragmented IDAT streams.
   const compressed = Buffer.allocUnsafe(png.length)
@@ -52,32 +59,114 @@ function decode(png) {
     pos = end
   }
   check(ended && used, 'Incomplete PNG')
-  const { buffer: pixels, engine } = inflateSync(compressed.subarray(0, used), {
-    info: true, maxOutputLength: size
-  })
-  check(pixels.length === size && engine.bytesWritten === used, 'Incorrect PNG stream length')
+  checkChunks(png)
+  return { width, height, stride, channels, size, color:color.join(','), compressed:compressed.subarray(0, used) }
+}
 
-  // Restore each sample in place. The filter byte remains at the start of each row.
-  for (let row = 0; row < size; row += stride) {
-    const filter = pixels[row]
-    check(filter <= 4, 'Invalid PNG scanline filter')
-    if (filter === 0) continue
-    for (let i = row + 1; i < row + stride; i++) {
-      const left = i > row + channels ? pixels[i - channels] : 0
-      const above = row ? pixels[i - stride] : 0
-      const corner = row && i > row + channels ? pixels[i - stride - channels] : 0
-      if (filter === 1) pixels[i] += left
-      else if (filter === 2) pixels[i] += above
-      else if (filter === 3) pixels[i] += (left + above) >> 1
-      else pixels[i] += paeth(left, above, corner)
-    }
+function restore(pixels, row, stride, channels) {
+  const filter = pixels[row]
+  check(filter <= 4, 'Invalid PNG scanline filter')
+  if (filter === 0) return
+  for (let i = row + 1; i < row + stride; i++) {
+    const left = i > row + channels ? pixels[i - channels] : 0
+    const above = row ? pixels[i - stride] : 0
+    const corner = row && i > row + channels ? pixels[i - stride - channels] : 0
+    if (filter === 1) pixels[i] += left
+    else if (filter === 2) pixels[i] += above
+    else if (filter === 3) pixels[i] += (left + above) >> 1
+    else pixels[i] += paeth(left, above, corner)
   }
-  return { width, height, pixels, stride, channels, color: color.join(',') }
+}
+
+function decode(image) {
+  const { size, compressed, stride, channels } = image
+  const { buffer:pixels, engine } = inflateSync(compressed, { info:true, maxOutputLength:size })
+  check(pixels.length === size && engine.bytesWritten === compressed.length, 'Incorrect PNG stream length')
+  for (let row = 0; row < size; row += stride) restore(pixels, row, stride, channels)
+  return { ...image, pixels }
+}
+
+// Journal checks are synchronous. Stream large images on a worker with
+// the previous, current and following rows for edge tests. Validate the
+// whole stream even after collecting the last requested sample.
+async function* windows(image) {
+  const { stride, channels, compressed, height } = image
+  const stream = createInflate()
+  const pixels = Buffer.alloc(3 * stride)
+  const view = { ...image, pixels }
+  let fill = 0, count = 0
+  stream.end(compressed)
+  try {
+    for await (const chunk of stream) {
+      for (let offset = 0; offset < chunk.length;) {
+        check(count < height, 'Excess PNG data')
+        const n = Math.min(stride - fill, chunk.length - offset)
+        chunk.copy(pixels, 2 * stride + fill, offset, offset + n)
+        fill += n
+        offset += n
+        if (fill !== stride) continue
+        restore(pixels, 2 * stride, stride, channels)
+        if (++count > 1) yield view
+        pixels.copyWithin(0, stride)
+        fill = 0
+      }
+    }
+    check(!fill && count === height && stream.bytesWritten === compressed.length, 'Incorrect PNG stream length')
+    yield view
+  } finally { stream.destroy() }
+}
+
+function streamTask(task) {
+  const { port1, port2 } = new MessageChannel()
+  const done = new Int32Array(new SharedArrayBuffer(4))
+  const worker = new Worker(new URL(import.meta.url), { execArgv:[], env:{},
+    workerData:{ type:'png-scan', task, done, port:port2 }, transferList:[port2] })
+  worker.on('error', () => {}) // Startup failure cannot produce a successful result.
+  try {
+    if (Atomics.wait(done, 0, 0, 30000) === 'timed-out') throw unavailable('PNG verification timed out')
+    const reply = receiveMessageOnPort(port1)?.message
+    if (!reply?.ok) throw unavailable('Invalid PNG stream')
+    return reply.result
+  } finally {
+    port1.close()
+    worker.terminate()
+  }
+}
+
+async function scan({ a, b, regions, cells, translated }) {
+  if (regions) {
+    const samples = [await sampleRows(a, regions, 'x', 'y'), await sampleRows(b, regions, 'u', 'v')]
+    return compareSamples(samples, regions)
+  }
+  if (!b) {
+    for await (const row of windows(a)) { /* verify all scanlines */ }
+    return true
+  }
+  const other = windows(b)
+  const comparison = counter(a, cells, translated)
+  let row = 0
+  try {
+    for await (const left of windows(a)) {
+      const right = await other.next()
+      check(!right.done, 'Incorrect PNG stream length')
+      comparison.line(left, right.value, row++, 1)
+    }
+    check((await other.next()).done, 'Incorrect PNG stream length')
+    return comparison.result()
+  } finally { await other.return() }
+}
+
+if (workerData?.type === 'png-scan' && workerData.port && workerData.done instanceof Int32Array) {
+  const { task, done, port } = workerData
+  scan(task).then(result => port.postMessage({ ok:true, result }), () => port.postMessage({ ok:false }))
+    .finally(() => { Atomics.store(done, 0, 1); Atomics.notify(done, 0); port.close() })
 }
 
 // Check that verification is possible before authorizing the change.
 export function assertDecodable(png) {
-  decode(png)
+  const a = image(png)
+  if (a.size > small) streamTask({ a })
+  else decode(a)
 }
 
 // Scale-one exports. A fractional frame-local rectangle includes every pixel
@@ -127,19 +216,28 @@ function compare(before, after, regions, translated) {
       Number.isFinite(x + width) && Number.isFinite(y + height), 'Invalid comparison region')
     return { left: Math.floor(x), top: Math.floor(y), right: Math.ceil(x + width), bottom: Math.ceil(y + height) }
   }).sort((a, b) => a.left - b.left)
-  const a = decode(before)
-  const b = decode(after)
+  const a = image(before)
+  const b = image(after)
+  const left = a.size <= small && decode(a)
+  const right = b.size <= small && decode(b)
   check(a.color === b.color, 'PNG color profiles differ')
   check(a.width === b.width && a.height === b.height, 'PNG dimensions differ')
+  if (!left || !right) return streamTask({ a,b,cells,translated })
+  const comparison = counter(a, cells, translated)
+  for (let row = 0; row < a.height; row++) comparison.line(left, right, row, row)
+  return comparison.result()
+}
+
+function counter(a, cells, translated) {
   const totalPixels = a.width * a.height
   const pixelLimit = Math.min(64, Math.floor(totalPixels / 100000))
   const points = []
   let maxChannelDelta = 0
   let changedPixels = 0, outsidePixels = 0
   let minX = a.width, minY = a.height, maxX = -1, maxY = -1
-  for (let row = 0; row < a.height; row++) {
+  function line(a,b,row,offset) {
     let cursor = 0
-    let i = row * a.stride + 1, j = row * b.stride + 1
+    let i = offset * a.stride + 1, j = offset * b.stride + 1
     for (let col = 0; col < a.width; col++, i += a.channels, j += b.channels) {
       if (a.pixels[i] === b.pixels[j] && a.pixels[i + 1] === b.pixels[j + 1] &&
         a.pixels[i + 2] === b.pixels[j + 2] &&
@@ -149,7 +247,7 @@ function compare(before, after, regions, translated) {
         maxChannelDelta = Math.max(maxChannelDelta, Math.abs(a.pixels[i] - b.pixels[j]),
           Math.abs(a.pixels[i + 1] - b.pixels[j + 1]), Math.abs(a.pixels[i + 2] - b.pixels[j + 2]),
           Math.abs(alpha(a, i) - alpha(b, j)))
-        if (changedPixels <= pixelLimit) points.push({ x: col, y: row, i, j })
+        if (changedPixels <= pixelLimit) points.push({ x:col, y:row, edge:edgeSample(a,b,{ x:col, y:row, i,j }) })
       }
       // Scan the union in x order. Never authorize the gap between two
       // targets, or between a layer's previous and new positions.
@@ -162,19 +260,21 @@ function compare(before, after, regions, translated) {
       maxY = Math.max(maxY, row)
     }
   }
-  const bounds = changedPixels
-    ? { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1 } : null
-  const result = { changedPixels, outsidePixels, bounds }
-  if (translated !== undefined && changedPixels) {
-    // At most ten samples per million, capped per frame. Each 3x3
-    // neighbourhood may contain a changed point and at most one partner.
-    const bounded = translated && !outsidePixels && changedPixels <= pixelLimit && maxChannelDelta <= 16 &&
-      points.every(p => edgeSample(a, b, p) &&
-        points.filter(q => Math.abs(p.x - q.x) <= 1 && Math.abs(p.y - q.y) <= 1).length <= 2)
-    result.renderEvidence = { classification: bounded ? 'bounded-edge' : 'mismatch',
-      changedPixels, totalPixels, maxChannelDelta, pixelLimit }
+  function result() {
+    const bounds = changedPixels
+      ? { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1 } : null
+    const result = { changedPixels, outsidePixels, bounds }
+    if (translated !== undefined && changedPixels) {
+      // At most ten samples per million, capped per frame. Each 3x3
+      // neighbourhood may contain a changed point and at most one partner.
+      const bounded = translated && !outsidePixels && changedPixels <= pixelLimit && maxChannelDelta <= 16 &&
+        points.every(p => p.edge) && isolated(points)
+      result.renderEvidence = { classification: bounded ? 'bounded-edge' : 'mismatch',
+        changedPixels, totalPixels, maxChannelDelta, pixelLimit }
+    }
+    return result
   }
-  return result
+  return { line, result }
 }
 
 // Compare independent exports only. Stored files and manifests still require
@@ -185,13 +285,110 @@ export function sameRaster(a, b) {
   if (!Buffer.isBuffer(a) || !Buffer.isBuffer(b)) return false
   if (a.equals(b)) return true
   try {
-    for (const png of [a, b]) {
-      for (let offset = 8; offset < png.length;) {
-        const end = offset + 8 + png.readUInt32BE(offset)
-        if (end + 4 > png.length || crc32(png.subarray(offset + 4, end)) !== png.readUInt32BE(end)) return false
-        offset = end + 4
-      }
-    }
+    checkChunks(a)
+    checkChunks(b)
     return pixelDiff(a, b, { x: 0, y: 0, width: 1, height: 1 }).changedPixels === 0
   } catch { return false }
+}
+
+function checkChunks(png) {
+  for (let offset = 8; offset < png.length;) {
+    const end = offset + 8 + png.readUInt32BE(offset)
+    check(end + 4 <= png.length && crc32(png.subarray(offset + 4, end)) === png.readUInt32BE(end), 'Invalid PNG CRC')
+    offset = end + 4
+  }
+}
+
+// Crops are collected from independently registered coordinates. Never
+// align by searching for similar pixels. Keep the total sample area bounded.
+function samples(image, regions) {
+  return regions.map(({ width,height }) => {
+    const stride = width * image.channels + 1
+    return { stride, width, height, channels:image.channels, pixels:Buffer.alloc(stride * height) }
+  })
+}
+
+function sampleLine(targets, regions, view, x, y, row, offset) {
+  for (let k = 0; k < regions.length; k++) {
+    const region = regions[k], sample = targets[k]
+    const local = row - region[y]
+    if (local < 0 || local >= region.height) continue
+    const start = offset * view.stride + 1 + region[x] * view.channels
+    view.pixels.copy(sample.pixels, local * sample.stride + 1, start, start + sample.stride - 1)
+  }
+}
+
+async function sampleRows(image, regions, x, y) {
+  const targets = samples(image, regions)
+  let row = 0
+  for await (const view of windows(image)) sampleLine(targets, regions, view, x, y, row++, 1)
+  return targets
+}
+
+function sampleSmall(image, regions, x, y) {
+  const view = decode(image)
+  const targets = samples(image, regions)
+  for (let row = 0; row < image.height; row++) sampleLine(targets, regions, view, x, y, row, row)
+  return targets
+}
+
+// A crop has a much smaller budget than a full export. Only a separately
+// proven layout span permits edge variation. Other ambiguous paint needs
+// exact pixels. Deduplicate overlapping samples and reject clusters.
+function compareSamples([before, after], regions) {
+  const points = new Map()
+  let maxChannelDelta = 0
+  for (const [k, region] of regions.entries()) {
+    const a = before[k], b = after[k]
+    let visible = false, contrast = false, count = 0
+    for (let y = 0; y < a.height; y++) {
+      let i = y * a.stride + 1, j = y * b.stride + 1
+      for (let x = 0; x < a.width; x++, i += a.channels, j += b.channels) {
+        if (alpha(a,i) !== alpha(b,j)) return { reason:'render-difference' }
+        if (alpha(a,i)) visible = true
+        if (alpha(a,i) !== alpha(a,1)) contrast = true
+        let delta = 0
+        for (let c = 0; c < 3; c++) {
+          if (alpha(a,i) && a.pixels[i+c] !== a.pixels[1+c]) contrast = true
+          delta = Math.max(delta, Math.abs(a.pixels[i+c] - b.pixels[j+c]))
+        }
+        if (!delta) continue
+        if (!region.provenSpan || delta > 16 || x === 0 || y === 0 || x === a.width-1 || y === a.height-1 ||
+            !edgeSample(a,b,{x,y,i,j}) || ++count > 4) return { reason:'render-difference' }
+        maxChannelDelta = Math.max(maxChannelDelta, delta)
+        const u = region.u + x, v = region.v + y
+        points.set(u + ',' + v, { x:u, y:v })
+        if (points.size > 16) return { reason:'render-difference' }
+      }
+    }
+    if (!visible || !contrast) return { reason:'render-unavailable' }
+  }
+  if (!isolated([...points.values()])) return { reason:'render-difference' }
+  return { changedPixels:points.size, maxChannelDelta }
+}
+
+function isolated(points) {
+  return points.every(p => points.filter(q => Math.abs(p.x-q.x) <= 1 && Math.abs(p.y-q.y) <= 1).length <= 2)
+}
+
+export function matchingCrops(before, after, regions, details = {}) {
+  if (!regions.length || regions.length > 64) return false
+  try {
+    const a = image(before.png), b = image(after.png)
+    if (a.color !== b.color || a.width !== before.width || a.height !== before.height ||
+        b.width !== after.width || b.height !== after.height) return false
+    let remaining = 2 ** 20
+    for (const { x, y, u, v, width, height } of regions) {
+      if (![x,y,u,v,width,height].every(Number.isSafeInteger) || Math.min(x,y,u,v) < 0 ||
+          width <= 4 || height <= 4 || x + width > a.width || y + height > a.height ||
+          u + width > b.width || v + height > b.height || (remaining -= width * height) < 0) return false
+    }
+    const result = a.size > small || b.size > small ? streamTask({ a,b,regions }) :
+      compareSamples([sampleSmall(a,regions,'x','y'), sampleSmall(b,regions,'u','v')],regions)
+    Object.assign(details, result)
+    return !result.reason
+  } catch (error) {
+    details.reason = error.code === 'render-limit' ? 'render-limit' : 'render-unavailable'
+    return false
+  }
 }

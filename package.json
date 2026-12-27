@@ -1,6 +1,6 @@
 {
   "name": "creative-figma",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "A CLI for AI agents to create and revise editable Figma designs with independent verification of every write.",
   "author": "Rafael Caferati",
   "license": "MIT",
@@ -39,6 +39,7 @@
   },
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",
+    "test:verifier": "node test/verifier-stress.mjs",
     "test:package": "node --test test/package-smoke.mjs"
   },
   "dependencies": {

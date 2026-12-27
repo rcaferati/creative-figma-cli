@@ -893,3 +893,22 @@ test('ambiguous Pair delivery remains terminal even when an earlier write needs 
     assert.equal(d.driver.endpoints.filter(p=>p==='/task/authorize').length,1)
     assert.equal(inspect(d.root,result.operation).status,'verified')
   }))
+
+test('document bridge appends two recipes to one existing page and refuses a changed sibling before mutation', t =>
+  fixture(t, async d => {
+    const page = d.figma.createPage()
+    page.name = 'Existing'
+    const propose = () => prepareExplore(d.root, {title:d.input.title, recipe:d.input.recipe,
+      destination:page.id, options:JSON.stringify(d.input.options)}, d.runtime)
+    const first = await d.apply(await propose())
+    assert.equal(first.pageId, page.id)
+    assert.equal((await d.apply(await propose())).pageId, page.id)
+    assert.equal(d.stats.pages, 1)
+    assert.equal(d.driver.launches, d.launches + 1)
+    assert.equal(page.children.length, 4)
+    const next = await propose()
+    await assert.rejects(d.apply(next, () => { page.children[0].children[0].characters = 'Concurrent' }), /stale-baseline|destination-changed/)
+    assert.equal(inspect(d.root, next.plan.operation).issued, false)
+    assert.equal(d.driver.endpoints.filter(path => path === '/task/authorize').length, 2)
+    assert.equal(page.children.length, 4)
+  }))

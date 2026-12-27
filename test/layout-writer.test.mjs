@@ -234,7 +234,7 @@ test('invalid wire shapes never reach a layer lookup', async () => {
     d => [{ ...d.job.edit[0], dependencies: 'invalid' }], d => [{ ...d.job.edit[0], path: ['1:3', '1:3', '1:1'] }],
     d => [d.edit(d.label, 'width', 20)], d => [d.edit(d.label, 'characters', 'line\nbreak')],
     d => [d.edit(d.label, 'opacity', 2)], d => [d.edit(d.rect, 'x', -1)], d => [d.edit(d.rect, 'x', 1.1)],
-    d => [d.edit(d.rect, 'height', 20)], d => [d.edit(d.rect, 'width', 0)]
+    d => [d.edit(d.rect, 'rotation', 20)], d => [d.edit(d.rect, 'width', 0)]
   ]) {
     const d = fixture()
     let lookups = 0

@@ -53,30 +53,45 @@ Start a new session and try this prompt before connecting Figma.
 
 Installing the skill leaves [your authorization mode](#choose-how-the-agent-can-write) unchanged.
 
+## Keep working on the same page
+
+Start with `creative-figma context --operation "$ID"` for a verified draft. Use [revise](docs/revise.md) to change its layers. For a new screen, pass the existing `pageId` to [explore](docs/explore.md). Each addition gets its own operation ID and preserves earlier work. Create a separate page only when you choose one.
+
+```sh
+# Change an eligible layer on the reviewed frame
+creative-figma revise --from "$ID" --baseline "$BASELINE" --frame "$FRAME" --node "$NODE" --property opacity --value 0.8
+
+# Or add editable frames to the same page
+creative-figma explore --title "$TITLE" --destination "$PAGE_ID" --recipe ./screen.mjs
+```
+
+Both commands prepare proposals. Apply the chosen proposal once. For the next revision, use the `parentOperation` returned by `context` on the last revision and refresh its review. This is CAPE in practice. The agent can invent a new design while changing only the part of the file the brief calls for.
+
 ## Propose your first two posters
 
-**On macOS**, follow the [Desktop setup guide](docs/local.md#one-time-setup) for permissions. In Figma Desktop, open a blank, single-page Design file named **My design**. Make sure no other tab has that name. One-time setup checks for the selected file in a visible, inactive window. Run each command separately.
+**On macOS**, follow the [Desktop setup guide](docs/local.md#one-time-setup) for permissions. In Figma Desktop, open a blank, single-page Design file named **My design**. Make sure no other tab has that name. One-time setup checks for the selected file in a visible, inactive window. Set `KEY` from the trusted file URL and run each command separately.
 
 ```sh
 creative-figma setup --title "My design"
-creative-figma explore --title "My design" --page "Drafts" \
-  --blank --recipe last-light
+creative-figma read --title "My design" --file-key "$KEY" --once
+# Set PAGE_ID to the page ID from the returned index.
+creative-figma explore --title "My design" --destination "$PAGE_ID" --recipe last-light --background-key "$KEY"
 ```
 
 [Desktop requirements](docs/local.md) · [Chrome setup](docs/browser.md) · [What the agent reads](skills/creative-figma/SKILL.md)
 
-`setup` checks the connection and may bring Figma forward once to import Creative Figma Bridge. Run `explore` directly. It starts a document-bound [resident bridge](docs/local.md#resident-bridge), pairs once and saves a local plan. Your canvas is still empty. For hands-off pairing, append `--background-key "$KEY"` to both `explore` and `apply`.
+`setup` checks the connection and may bring Figma forward once to import Creative Figma Bridge. Use the index to confirm the destination before running `explore`. It starts a document-bound [resident bridge](docs/local.md#resident-bridge), pairs once and saves a local plan. Your canvas is still empty. Keep the same key on the Desktop apply command. Omit the Desktop key flags in Chrome.
 
 ### Apply the plan and check the result
 
-Check the target file, the **Drafts** page and the [recipe source](examples/last-light/posters.mjs). Set `ID` to the value of `plan.operation`. The agent can apply the proposal directly. Anyone with file access may see the new page.
+Check the target file, the existing page ID and the [recipe source](examples/last-light/posters.mjs). Set `ID` to the value of `plan.operation`. The agent can apply the proposal directly. Anyone with file access may see the additions.
 
 ```sh
-creative-figma apply --operation "$ID" --recipe last-light
+creative-figma apply --operation "$ID" --recipe last-light --background-key "$KEY"
 creative-figma inspect --operation "$ID"
 ```
 
-A fresh read-only task checks the new page and saves layer data and PNGs. `inspect` shows the outcome offline. The same resident handles follow-up work across CLI restarts. With the file open and paired, you can work in Figma and change pages between tasks. The CLI checks pages by ID and leaves your view alone.
+A fresh read-only task checks the added frames and saves layer data and PNGs. `inspect` shows the outcome offline. The same resident handles follow-up work across CLI restarts. With the file open and paired, you can work in Figma and change pages between tasks. The CLI checks pages by ID and leaves your view alone.
 
 **Keep one pairing for multiple recipes.** On Desktop, use the same file key for each `explore` and `apply`. You can draw a second direction, then review the first by operation ID while the plugin stays paired. [Hold the connection](docs/local.md#preparing-the-next-recipe) while preparing a longer recipe.
 
@@ -118,10 +133,10 @@ For **Moon Pool**, the agent combined the lettering from *High Tide* with the je
   <img src="docs/readme/moon-pool.png" width="864" alt="Three Moon Pool posters, from left to right. High Tide supplies the blue lettering, Medusa Nocturna the luminous jellyfish, and Lunar Transit combines both.">
 </p>
 
-To work with your own layers, set `TITLE` to the file name and `HEADING` and `ILLUSTRATION` to two layer IDs from a [verified read](docs/sources.md) of that file. End the read session first. Apply the new proposal to stack [native copies](docs/derive.md) on a new **Composition** page using the [built-in recipe](examples/derive/stack.mjs).
+To work with your own layers, set `TITLE` to the file name and `HEADING` and `ILLUSTRATION` to two layer IDs from a [verified read](docs/sources.md) of that file. End the read session first. Apply the new proposal to stack [native copies](docs/derive.md) on the existing page identified by `PAGE_ID` using the [built-in recipe](examples/derive/stack.mjs).
 
 ```sh
-creative-figma explore --title "$TITLE" --page "Composition" \
+creative-figma explore --title "$TITLE" --destination "$PAGE_ID" \
   --derive --sources "$HEADING,$ILLUSTRATION" --recipe stack-sources
 ```
 

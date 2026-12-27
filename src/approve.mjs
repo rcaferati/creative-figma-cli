@@ -30,7 +30,7 @@ function proposal(root, { operation, recipe: input, session }) {
   const dir = privateDir(join(group, operation))
   const { plan, digest: hash } = read(join(dir, 'plan.json'))
   check(plan.version === 1 && plan.action === action && plan.operation === operation &&
-    plan.effect === (action === 'revise' && Array.isArray(plan.edit) ? 'set-coordinated-properties' : effects[action]) && digest(JSON.stringify(plan)) === hash, 'plan-changed')
+    plan.effect === (action === 'revise' && Array.isArray(plan.edit) ? 'set-coordinated-properties' : action === 'explore' && plan.appendTo ? 'append-draft-frames' : effects[action]) && digest(JSON.stringify(plan)) === hash, 'plan-changed')
   check(Date.now() < Date.parse(plan.expiresAt), 'approval-expired')
   let file
   if (action === 'explore') {
@@ -59,14 +59,14 @@ function summary({ plan, hash, file }, verifiedAt, session, backgroundKey) {
     'Document   ' + quote(plan.title), 'Effect     ' + plan.effect.replaceAll('-', ' ')]
   lines.push('Collaborators with file access may see this change. The CLI preserves the current view. Navigation during a write can interrupt it.')
   if (plan.action === 'explore') {
-    lines.push('New page   ' + quote(plan.page), 'Index      ' + quote(plan.index),
+    lines.push(plan.appendTo ? 'Append to  ' + quote(plan.page) + ' (' + plan.appendTo + ')' : 'New page   ' + quote(plan.page), 'Index      ' + quote(plan.index),
       plan.sources ? 'Sources    ' + plan.sources.length + ' / receipt ' + quote(plan.reference)
-        : 'Reference  ' + (plan.referenceId === null ? 'None (blank start)'
+        : 'Reference  ' + (plan.referenceId === null ? (plan.appendTo ? 'None (append)' : 'None (blank start)')
           : quote(plan.referenceId) + ' / receipt ' + quote(plan.reference)),
       'Recipe     ' + quote(file), 'SHA-256    ' + quote(plan.recipeHash),
       'Options    ' + quote(plan.options),
       'Review the recipe before approving. It runs as trusted plugin code with access to the document.',
-      'Keep the original pages and source layers unchanged.')
+      plan.appendTo ? 'Preserve every existing layer. Add frames after the existing roots.' : 'Keep the original pages and source layers unchanged.')
   } else {
     lines.push('Source     ' + quote(plan.page) + ' (' + quote(plan.pageId) + ')',
       'Review     ' + quote(plan.from ?? plan.parentOperation) + ' / ' + quote(plan.baseline))

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { crc32, deflateSync } from 'node:zlib'
-import { pixelDiff } from '../src/pixel-diff.mjs'
+import { pixelDiff, copyPixelDiff, assertDecodable, matchingCrops } from '../src/pixel-diff.mjs'
 
 function chunk(kind, data = Buffer.alloc(0)) {
   const chunk = Buffer.alloc(12 + data.length)
@@ -18,7 +18,7 @@ function png(width, height, samples, color = 2, extra = []) {
   header.writeUInt32BE(height, 4)
   header[8] = 8
   header[9] = color
-  const data = deflateSync(Buffer.from(samples))
+  const data = deflateSync(Buffer.isBuffer(samples) ? samples : Buffer.from(samples))
   return Buffer.concat([
     Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), ...extra,
     chunk('IDAT', data.subarray(0, 3)), chunk('IDAT', data.subarray(3)), chunk('IEND')
@@ -87,3 +87,81 @@ test('fails closed on unsupported samples, corrupt scanlines and excessive infla
   assert.throws(() => compare(png(1, 1, Buffer.alloc(64 * 1024))), { code: 'ERR_BUFFER_TOO_LARGE' })
   assert.throws(() => compare(png(50000, 50000, raw)), /oversized PNG dimensions/)
 })
+
+test('a large export uses scanline verification for revisions, promotions and non-aligned crops', () => {
+  // Exceeds the former 64 MiB threshold. Use a sparse, compressible fixture.
+  const width = 4096, height = 4097, stride = width * 4 + 1
+  const sparse = Buffer.alloc(stride * height)
+  // Test vertical neighbours across rows, the first and the final pixels.
+  const at = (x,y) => y*stride+1+x*4
+  for (const y of [0,1,2047,2048,height-2,height-1]) {
+    const p = at(6,y)
+    sparse[p] = y === 1 || y === 2047 || y === height-2 ? 215 : 65
+    sparse[p+3] = 255
+  }
+  const first = png(width,height,sparse,6)
+  assertDecodable(first)
+  for (const y of [0,2048,height-1]) sparse[at(6,y)] += 9
+  const second = png(width,height,sparse,6)
+  const frame = { width,height }
+  const result = copyPixelDiff(first, second, frame, true)
+  assert.equal(result.changedPixels,3)
+  assert.equal(result.renderEvidence.classification,'bounded-edge')
+  assert.equal(result.bounds.height,height)
+  assert.equal(copyPixelDiff(first,second,frame,false).renderEvidence.classification,'mismatch')
+  const details = {}
+  const sample = {x:1,y:2044,u:1,v:2044,width:12,height:9}
+  assert(!matchingCrops({...frame,png:first},{...frame,png:second},[sample],details))
+  assert.equal(details.reason,'render-difference')
+  assert(matchingCrops({...frame,png:first},{...frame,png:second},[{...sample,provenSpan:true}]))
+  // Even after all requested pixels, a bad filter in the last row vetoes the proof.
+  sparse[(height-1)*stride] = 5
+  const bad = png(width,height,sparse,6)
+  assert(!matchingCrops({...frame,png:bad},{...frame,png:first},[sample],details))
+  assert.equal(details.reason,'render-unavailable')
+})
+
+test('large streams restore every filter across fragmented scanlines and check exact lengths', () => {
+  const width=997, height=3000, stride=width*3+1
+  const plain=Buffer.alloc(stride*height)
+  const encoded=Buffer.alloc(plain.length)
+  for(let y=0;y<height;y++){
+    plain.fill(80,y*stride+1,(y+1)*stride)
+    const filter = (y%5)
+    encoded[y*stride]=filter
+    for(let i=1;i<stride;i++){
+      const left=i<=3?0:80
+      const predictor=[0,left,80,(80+left)>>1,80][filter]
+      encoded[y*stride+i]=80-predictor
+    }
+  }
+  const a=png(width,height,plain)
+  assert.deepEqual(pixelDiff(a,png(width,height,encoded),region),same)
+  assert.throws(()=>assertDecodable(png(width,height,encoded.subarray(0,-1))),{code:'render-unavailable'})
+  assert.throws(()=>assertDecodable(png(width,height-1,plain)),{code:'render-unavailable'})
+  assert.throws(()=>assertDecodable(png(16384,16384,[0])),{code:'render-limit'})
+})
+
+test('crop evidence needs matching geometry, contrast, opaque isolated edges and intact halo', () => {
+  const frame={width:14,height:13}
+  const area={x:1,y:1,u:1,v:1,width:12,height:11,provenSpan:true}
+  const make=(points=[],shift=0) => {
+    const raw=Buffer.alloc(13*43)
+    for(let y=0;y<13;y++) for(let x=0;x<14;x++) raw[y*43+1+x*3]=x%2?20:170
+    for(const [x,y] of points) raw[y*43+1+x*3]+=shift
+    return {...frame,png:png(14,13,raw)}
+  }
+  for(const [points,delta,pass] of [
+    [[[3,4],[7,8]],13,true], [[[3,4]],17,false], [[[1,3]],3,false],
+    [[[3,4],[4,4],[5,4]],3,false], [[[3,2],[5,4],[7,6],[9,8],[9,10]],4,false]
+  ]){
+    const details={}
+    assert.equal(matchingCrops(make(),make(points,delta),[area],details),pass)
+    assert(!matchingCrops(make(),make(points,delta),[{...area,provenSpan:false}]))
+    if(pass)assert.equal(details.changedPixels,points.length)
+  }
+  const blank={...frame,png:png(14,13,Buffer.alloc(13*43))}
+  assert(!matchingCrops(blank,blank,[area]))
+  assert(!matchingCrops(make(),make(),[{...area,u:4}]))
+})
+

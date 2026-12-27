@@ -67,7 +67,7 @@ async function prepareRounds(t, options) {
   enableCloning(figma, a, calls)
   enableCloning(figma, b, calls)
   writeFileSync(recipe, 'export ' + compose.toString())
-  const input = { title, recipe, page: 'Draft 03', derive: true, sources: [a.id, b.id].join(',') }
+  const input = { title, recipe, ...(options?.append ? { destination:first.pageId } : { page:'Draft 03' }), derive: true, sources: [a.id, b.id].join(',') }
   const { plan, digest } = await prepareExplore(root, input, runtime)
   const grant = { operation: plan.operation, approve: digest }
   const execute = (permission = grant, host = runtime) =>
@@ -322,6 +322,7 @@ test('repeated paint-only conflict isolates the page without granting a successf
   assert.equal(row.verification, undefined)
   assert.equal(row.outcomes.restriction, 'affected-designs')
   assert.equal(row.outcomes.rendering, 'review-required')
+  assert.equal(row.outcomes.classification, 'insufficient-evidence')
   assert.equal(row.disputedBounds, 1)
   const permits = authorizationRequests(d)
   const prior = await review(root, d.first.operation, runtime)
@@ -353,4 +354,24 @@ test('different observations keep the document locked until read-only proof succ
   assert.equal(checked.status, 'verified')
   assert.equal(authorizationRequests(d), 3)
   assert.deepEqual(d.calls, [d.a.id, d.b.id])
+})
+
+test('append a native composition to a source page and revisit both batches after a later explicit page', async t => {
+  const d = await prepareRounds(t, { append:true })
+  const { root, runtime, input:{title, recipe}, first, a, b } = d
+  const before = JSON.stringify([a,b])
+  const composition = await d.execute()
+  assert.equal(composition.pageId, first.pageId)
+  assert.equal(composition.derivations.length,2)
+  assert.equal(d.stats.pages,2)
+  assert.equal(JSON.stringify([a,b]),before)
+  const later = await prepareExplore(root, {title, recipe, page:'Separate', sources:a.id+','+b.id, derive:true},runtime)
+  const operation = later.plan.operation
+  await apply(root, operation, recipe, () => ({operation, approve:later.digest}), runtime)
+  for (const item of [first,composition]) {
+    const current = await review(root, item.operation, runtime)
+    assert.deepEqual(current.files,item.files)
+  }
+  assert.equal(d.stats.pages,3)
+  assert.equal(authorizationRequests(d),4)
 })

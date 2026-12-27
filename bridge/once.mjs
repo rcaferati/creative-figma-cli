@@ -1,6 +1,6 @@
 // This entry point receives a single fixed task at staging time. The server
 // cannot supply JS. Independent inspection is staged without any writer code.
-export async function oneShot(figma, job, observe, task, reasons, roundStamps, transfer, transport) {
+export async function oneShot(figma, job, observe, task, reasons, roundStamps, transfer, appendEvidence, referenceImages, transport) {
   // Only this bundle's fixed code sets the diagnostic step. The observer
   // receives no drawing source and the recipe never receives this callback.
   let stage = 'context'
@@ -37,12 +37,15 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
       // Loading another page may yield to an edit of an earlier capture.
       const guards = []
       const pin = fn => guards.push(fn)
-      const laterLoad = onGuard || job.roundBaseIds || job.basePageId !== figma.currentPage.id
+      const laterLoad = !job.parentOperation || onGuard || job.roundBatches || job.roundBaseIds || job.basePageId !== figma.currentPage.id
       const reference = job.referenceId === null ? null : await observe(figma, request, undefined, laterLoad && pin)
       check()
-      const index = await observe(figma, { kind: 'index', basePageId: job.basePageId }, undefined, (onGuard || job.roundBaseIds) && pin)
+      const index = await observe(figma, { kind: 'index', basePageId: job.basePageId }, undefined, (onGuard || job.roundBaseIds || job.roundBatches) && pin)
       check()
-      const rounds = await roundStamps(figma, check, job.roundBaseIds, onGuard)
+      const append = job.appendTo && await appendEvidence(figma, job, observe, check, pin)
+      const images = reference && !job.parentOperation
+        ? await referenceImages(figma, reference, job.derive, observe, check, pin) : undefined
+      const rounds = await roundStamps(figma, check, job.roundBaseIds, onGuard, job.roundBatches)
       check()
       for (const guard of guards) guard()
       if (onGuard) for (const guard of guards) onGuard(guard)
@@ -50,7 +53,7 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
         check.afterRead()
         delete check.afterRead
       }
-      return { reference, index, rounds }
+      return { reference, ...(images && { referenceImages:images }), index, rounds, ...(append && { append }) }
     }
     if (transport) {
       check.tags = transport.tags
@@ -139,7 +142,7 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
     }
     return touched.get(current.id)
   }
-  if (figma.currentPage.id !== job.basePageId) protect(figma.currentPage)
+  if (figma.currentPage.id !== job.basePageId && figma.currentPage.id !== job.appendTo) protect(figma.currentPage)
   function checkRoots() {
     check()
     for (const { current, stamp } of touched.values()) {
@@ -150,7 +153,14 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
   const before = await snapshot(fn => guards.push(fn))
   for (const guard of guards) guard()
   checkRoots()
-  if (before.index.pages.some(p => p.name === job.page)) throw Error('destination-exists')
+  const existing = job.appendTo && figma.root.children.find(p => p.id === job.appendTo)
+  const suffix = job.appendTo ? '-' + job.operation : ''
+  const operationKey = 'creative-figma-operation' + suffix
+  const completionKey = 'creative-figma-completed' + suffix
+  if (job.appendTo) {
+    if (!existing || existing.name !== job.page || !before.append ||
+        (check.tags ? check.tags.read(existing, operationKey) : existing.getPluginData(operationKey))) throw Error('invalid-destination')
+  } else if (before.index.pages.some(p => p.name === job.page)) throw Error('destination-exists')
   step('authorize')
   if (job.validationOnly === true) return before
   const permit = await post('authorize', before)
@@ -173,18 +183,38 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
     }
     throw error
   }
-  step('create-page')
-  const page = figma.createPage()
-  step('initialize-page')
-  page.name = job.page
-  if (check.tags) check.tags.save(page, 'creative-figma-operation', job.operation)
-  else page.setPluginData('creative-figma-operation', job.operation)
-  step('load-page')
-  await page.loadAsync()
+  const protectedIds = new Set(before.append?.roots.map(root => root.id))
+  let target = existing
+  if (!target) {
+    step('create-page')
+    target = figma.createPage()
+    step('initialize-page')
+    target.name = job.page
+  }
+  if (check.tags) check.tags.save(target, operationKey, job.operation)
+  else target.setPluginData(operationKey, job.operation)
+  if (!existing) {
+    step('load-page')
+    await target.loadAsync()
+  }
+  // Expose a recipe-local root list and local insertion indices. The host
+  // checks the full pre-existing trees independently after the write.
+  const page = !existing ? target : Object.freeze({
+    id: target.id, name: target.name, type: 'PAGE',
+    get children() { return target.children.filter(n => !protectedIds.has(n.id)) },
+    appendChild(node) {
+      if (protectedIds.has(node.id)) throw Error('protected-reference')
+      target.appendChild(node)
+    },
+    insertChild(index, node) {
+      if (!Number.isSafeInteger(index) || index < 0 || index > this.children.length || protectedIds.has(node.id)) throw Error('wrong-draft')
+      target.insertChild(protectedIds.size + index, node)
+    }
+  })
   function currentDraft() {
     check()
-    if (page.removed || page.name !== job.page || (!documentResident && page.id === figma.currentPage.id) ||
-        (check?.tags ? check.tags.read(page, 'creative-figma-operation') : page.getPluginData('creative-figma-operation')) !== job.operation) throw Error('wrong-draft')
+    if (target.removed || target.name !== job.page || (!existing && !documentResident && target.id === figma.currentPage.id) ||
+        (check.tags ? check.tags.read(target, operationKey) : target.getPluginData(operationKey)) !== job.operation) throw Error('wrong-draft')
     if (documentResident && figma.currentPage.id !== page.id) protect(figma.currentPage)
   }
   currentDraft()
@@ -263,7 +293,8 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
     tools[name] = (nodes, parent, ...args) => {
       currentDraft()
       if ((parent !== page && !owned.has(parent)) || nodes.some(n => !owned.has(n))) throw Error('wrong-draft')
-      const result = figma[name](nodes, parent, ...args)
+      if (existing && parent === page && args.length && Number.isInteger(args[0])) args[0] += protectedIds.size
+      const result = figma[name](nodes, parent === page ? target : parent, ...args)
       owned.add(result)
       return result
     }
@@ -289,9 +320,29 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
   const order = page.children.filter(n => n.type === 'FRAME').map(n => n.id)
   const expected = job.options.reverse ? ids.slice().reverse() : ids
   if (JSON.stringify(order) !== JSON.stringify(expected)) throw Error('invalid-order')
+  if (existing) {
+    const previous = target.children.slice(0, protectedIds.size)
+    if (previous.length !== protectedIds.size || previous.some((n, i) => n.id !== before.append.roots[i].id)) throw Error('destination-changed')
+    // Keep deliberate placements and relative offsets. If a recipe starts
+    // over existing artwork, move only its new batch to clear space.
+    const box = n => n.absoluteRenderBounds || n.absoluteBoundingBox || n
+    const prior = previous.map(box)
+    const added = page.children
+    if (added.some(n => !owned.has(n) || !['FRAME','COMPONENT','COMPONENT_SET'].includes(n.type))) throw Error('invalid-draft-frames')
+    const fresh = added.map(box)
+    const overlap = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width &&
+      a.y < b.y + b.height && b.y < a.y + a.height
+    if (fresh.some(a => prior.some(b => overlap(a, b)))) {
+      const dx = Math.ceil(Math.max(...prior.map(n => n.x + n.width)) + 80 - Math.min(...fresh.map(n => n.x)))
+      if (!Number.isFinite(dx)) throw Error('placement-uncertain')
+      for (const frame of added) frame.x += dx
+      if (added.some(n => prior.some(b => overlap(box(n), b)))) throw Error('placement-failed')
+    }
+  }
   if (derivation && page.children.length !== ids.length) throw Error('invalid-draft-frames')
   const marker = { operation: job.operation, checkpoint: permit.checkpoint, pageId: page.id, frameIds: ids }
   const result = { pageId: page.id, frameIds: ids, order }
+  if (existing) marker.members = result.members = page.children.map(n => n.id)
   if (derivation) marker.derivations = result.derivations = derivation.finish(frames)
   step('finalizing-draft')
   // The operation tag alone also exists on half-drawn pages. Only mark a
@@ -299,27 +350,43 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
   // This correlation ID grants no authority and is never a pairing code.
   const completed = JSON.stringify(marker)
   if (completed.length > 100000) throw Error('payload-too-large')
-  if (check.tags) check.tags.save(page, 'creative-figma-completed', completed)
-  else page.setPluginData('creative-figma-completed', completed)
+  if (check.tags) check.tags.save(target, completionKey, completed)
+  else target.setPluginData(completionKey, completed)
   return result
 }
 
 export async function inspect(figma, job, snapshot, post, check, inspectDrafts) {
   check()
   const { basePageId } = job
+  function originals(page) {
+    const children = page.children
+    if (!job.additions?.length) return children
+    const appended = new Set()
+    for (const { operation, checkpoint, members } of job.additions) {
+      const key = 'creative-figma-completed-' + operation
+      const raw = check.tags ? check.tags.read(page, key) : page.getPluginData(key)
+      const marker = raw && JSON.parse(raw)
+      if (!marker || marker.pageId !== page.id || marker.operation !== operation || marker.checkpoint !== checkpoint ||
+          JSON.stringify(marker.members) !== JSON.stringify(members) ||
+          JSON.stringify(children.filter(n => members.includes(n.id)).map(n => n.id)) !== JSON.stringify(members)) throw Error('draft-changed')
+      for (const id of members) appended.add(id)
+    }
+    return children.filter(n => !appended.has(n.id))
+  }
   if (job.request.discover === true) {
     // Include both collisions on name and duplicates of the operation tag.
     // A copied or renamed page must never be chosen by position.
-    const tag = 'creative-figma-operation'
-    const key = 'creative-figma-completed'
+    const suffix = job.appendTo ? '-' + job.operation : ''
+    const tag = 'creative-figma-operation' + suffix
+    const key = 'creative-figma-completed' + suffix
     const candidates = () => figma.root.children.filter(p =>
-      p.name === job.page || (check?.tags ? check.tags.read(p, tag) : p.getPluginData(tag)) === job.operation)
+      (!job.appendTo && p.name === job.page) || (check?.tags ? check.tags.read(p, tag) : p.getPluginData(tag)) === job.operation)
     const matches = candidates()
     if (!matches.length) return { missing: true }
     if (matches.length !== 1) throw Error('draft-ambiguous')
     const page = matches[0]
     if (page.name !== job.page || (check?.tags ? check.tags.read(page, tag) : page.getPluginData(tag)) !== job.operation ||
-        page.id === basePageId) throw Error('wrong-draft')
+        (job.appendTo ? page.id !== job.appendTo : page.id === basePageId)) throw Error('wrong-draft')
     const raw = (check?.tags ? check.tags.read(page, key) : page.getPluginData(key))
     if (!raw) throw Error('draft-checkpoint-missing')
     let marker
@@ -330,15 +397,15 @@ export async function inspect(figma, job, snapshot, post, check, inspectDrafts) 
         !marker.frameIds.every(id => typeof id === 'string' && /^\d+:\d+$/.test(id)) ||
         new Set(marker.frameIds).size !== marker.frameIds.length) throw Error('draft-checkpoint-invalid')
     if (page.id !== figma.currentPage.id) await page.loadAsync()
-    const request = { pageId: page.id, frameIds: marker.frameIds, basePageId }
+    const request = { pageId: page.id, frameIds: marker.frameIds, basePageId, ...(job.appendTo && { appendTo:job.appendTo }) }
     const order = job.request.reverse ? marker.frameIds.slice().reverse() : marker.frameIds
     function unchanged() {
       check()
       const found = candidates()
       if (found.length !== 1 || found[0].id !== page.id || page.removed || page.name !== job.page ||
           (check?.tags ? check.tags.read(page, tag) : page.getPluginData(tag)) !== job.operation || (check?.tags ? check.tags.read(page, key) : page.getPluginData(key)) !== raw ||
-          (job.derive && page.children.length !== marker.frameIds.length) ||
-          JSON.stringify(page.children.filter(n => n.type === 'FRAME').map(n => n.id)) !== JSON.stringify(order)) {
+          (job.derive && !job.appendTo && originals(page).length !== marker.frameIds.length) ||
+          JSON.stringify(originals(page).filter(n => n.type === 'FRAME' && (!job.appendTo || order.includes(n.id))).map(n => n.id)) !== JSON.stringify(order)) {
         throw Error('draft-changed')
       }
     }
@@ -348,6 +415,7 @@ export async function inspect(figma, job, snapshot, post, check, inspectDrafts) 
     })
     unchanged()
     const found = { pageId: page.id, frameIds: marker.frameIds, checkpoint: marker.checkpoint, order, draft }
+    if (job.appendTo) found.members = marker.members
     if (job.derive) found.derivations = marker.derivations
     return found
   }
@@ -365,7 +433,7 @@ export async function inspect(figma, job, snapshot, post, check, inspectDrafts) 
     // The final reference and page-index loads may yield after PNG export.
     check.afterRead = () => {
       const current = ownedPage()
-      if (job.derive && (current.children.length !== job.request.frameIds.length ||
+      if (job.derive && (originals(current).length !== job.request.frameIds.length ||
           (check.tags ? check.tags.read(current, 'creative-figma-completed') :
             current.getPluginData('creative-figma-completed')) !== raw)) throw Error('draft-checkpoint-invalid')
       verify()
@@ -377,8 +445,89 @@ export async function inspect(figma, job, snapshot, post, check, inspectDrafts) 
   let marker
   try { marker = JSON.parse(raw) } catch { throw Error('draft-checkpoint-invalid') }
   if (!marker || marker.pageId !== page.id || marker.operation !== job.operation ||
-      page.children.length !== job.request.frameIds.length ||
+      originals(page).length !== job.request.frameIds.length ||
       JSON.stringify(marker.frameIds) !== JSON.stringify(job.request.frameIds) ||
       (check?.tags ? check.tags.read(page, 'creative-figma-completed') : page.getPluginData('creative-figma-completed')) !== raw) throw Error('draft-checkpoint-invalid')
   return { draft: result, checkpoint: marker.checkpoint, derivations: marker.derivations }
+}
+
+// Serialized into both readers and writers. A page can host many independent
+// batches. Never rely on its name, its selection or its original owner's tag.
+export async function appendEvidence(figma, job, observe, check, pin) {
+  const page = figma.root.children.find(p => p.id === job.appendTo)
+  if (!page || page.removed || page.name !== job.page) throw Error('invalid-destination')
+  if (page.id !== figma.currentPage.id) await page.loadAsync()
+  check()
+  const entries = () => page.children.map(n => ({ id:n.id, name:n.name, type:n.type }))
+  const roots = entries()
+  const baseline = JSON.stringify(roots)
+  pin(() => {
+    if (page.removed || page.name !== job.page || JSON.stringify(entries()) !== baseline) throw Error('destination-changed')
+  })
+  const operation = job.parentOperation ?? job.operation
+  const key = 'creative-figma-completed-' + operation
+  const read = () => check.tags ? check.tags.read(page, key) : page.getPluginData(key)
+  const tag = read()
+  const marker = tag && JSON.parse(tag)
+  pin(() => { if (read() !== tag) throw Error('draft-changed') })
+  if (job.parentOperation) {
+    if (!marker || marker.operation !== operation || marker.pageId !== job.appendTo ||
+        JSON.stringify(marker.frameIds) !== JSON.stringify(job.request.frameIds)) throw Error('wrong-draft')
+    return { marker }
+  }
+  const added = new Set(marker ? marker.members : [])
+  const trees = [], images = []
+  // Include an independent scale-one witness only for roots with eligible
+  // paint. Never drop a tree, even if the optional render budget runs out.
+  const children = new Map(page.children.map(n => [n.id, n]))
+  let budget = 24 * 1024 * 1024
+  for (const root of roots) {
+    if (added.has(root.id)) continue
+    const tree = await observe(figma, { kind:'layers', target:root.id }, undefined, pin)
+    trees.push(tree)
+    check()
+    let png = null
+    const node = children.get(root.id)
+    if (budget > 0 && typeof node?.exportAsync === 'function' &&
+        tree.layers.some(n => ['VECTOR','ELLIPSE','RECTANGLE'].includes(n.type) && n.absoluteRenderBounds)) {
+      let bytes
+      try {
+        bytes = await node.exportAsync({ format:'PNG', constraint:{ type:'SCALE', value:1 }, useAbsoluteBounds:true })
+      } catch { /* Non-exportable siblings retain exact comparison. */ }
+      check()
+      if (bytes?.length && bytes.length <= Math.min(budget, 12 * 1024 * 1024)) {
+        png = figma.base64Encode(bytes)
+        budget -= bytes.length
+      }
+    }
+    images.push(png)
+  }
+  return { roots, trees, marker, images }
+}
+
+// Optional scale-one witnesses for later measurements. Keep one bounded
+// budget across the source set. Missing exports retain strict tree equality.
+export async function referenceImages(figma, reference, native, observe, check, pin) {
+  const trees = reference.kind === 'sources' ? reference.sources : [reference]
+  const images = []
+  let remaining = 24 * 1024 * 1024
+  for (const { target, layers } of trees) {
+    let png = null
+    if (remaining && layers.some(n => n.absoluteRenderBounds && ['RECTANGLE','ELLIPSE','VECTOR'].includes(n.type))) {
+      let rendered
+      try {
+        const request = { kind:'render', target }
+        if (native) request.native = true
+        rendered = await observe(figma, request, undefined, pin)
+      } catch { /* A missing image cannot explain a changed tree. */ }
+      check()
+      if (rendered && JSON.stringify(rendered.layers) !== JSON.stringify(layers)) throw Error('reference-changed')
+      if (rendered?.png && rendered.png.length <= Math.min(remaining, 16 * 1024 * 1024)) {
+        png = rendered.png
+        remaining -= png.length
+      }
+    }
+    images.push(png)
+  }
+  if (images.some(Boolean)) return images
 }

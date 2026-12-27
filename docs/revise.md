@@ -4,6 +4,10 @@
 
 Use `revise` for a precise change or a [coordinated correction](#coordinate-a-layout-correction) on a draft created by `explore`. For example, move the event on poster A to 20:00 and keep poster B at 19:30. The writer receives fixed assignments. It cannot run a drawing recipe.
 
+## Continue after an edit
+
+Run `creative-figma context --operation "$REVISION_ID"`. Its `parentOperation` identifies the original exploration. Run `creative-figma review --operation "$EXPLORE_ID"` with that ID, then use the fresh review directory for the next revision. The revision’s own `after-…` receipt can go directly to promotion. When the task calls for additional screens, use [explore with the existing page ID](explore.md). Never redraw an unsupported change as a new page.
+
 ## Choose the baseline
 
 Use `creative-figma context --operation "$EXPLORE_ID"` for the baseline and eligible IDs. The `characters` property replaces an entire line. Give the text layer an explicit name when creating it. Older reviews lack automatic naming metadata, so refresh those before relying on the edit list. The writer always checks the live layer.
@@ -40,7 +44,7 @@ The target and its ancestors must be visible, unlocked and unrotated. All ancest
 
 ## Coordinate a layout correction
 
-Use `creative-figma focus --operation "$EXPLORE_ID" --node "$NODE"` to read current values and eligibility from the saved review. Check `target.layout.editable` and `target.layout.blocked` for geometry. The existing `target.editable` still covers text and opacity. Use a fresh review when the design has changed.
+Use `creative-figma focus --operation "$EXPLORE_ID" --node "$NODE"` to read current values and eligibility from the saved review. Check `target.layout.editable` and `target.layout.blocked` for geometry and appearance. The existing `target.editable` still covers text and opacity. Use a fresh review when the design has changed.
 
 Save an ordered array as `corrections.json`. This example widens a rectangle to the left while keeping its right edge fixed, moves its label left and lowers a date line. Replace the IDs and final values with ones from the reviewed draft.
 
@@ -57,11 +61,14 @@ Save an ordered array as `corrections.json`. This example widens a rectangle to 
 creative-figma revise --from "$EXPLORE_ID" --baseline "$BASELINE" --edits-file corrections.json
 ```
 
-Use `--edits '…'` for an inline JSON array. For one coordinate, the single-property flags also accept `x`, `y` and `width`. Append `--session "$SESSION"` to propose through a paired author. The proposal itself stays local.
+Use `--edits '…'` for an inline JSON array. Use the single-property flags for any eligible assignment, including `x`, `y`, `width` or `height`. Append `--session "$SESSION"` to propose through a paired author. The proposal itself stays local.
 
 - Supply 1–64 assignments within 48 KiB. Each object has exactly the four fields shown. One list may span several frames from the same review. Set each property of each node once. Use absolute values in the parent’s local coordinates. The proposal records the single-precision values Figma will receive.
 - Move ordinary leaves and static nested frames. A moved frame carries its contents rigidly. Keep all targets within the owning frames. No top-level frame edits, moving both ancestor and descendant, rotated paths, masks, hidden or locked branches, instance edits or auto-layout dependencies.
-- Resize an unbound fixed-width rectangle or empty static frame. Height stays fixed. Populated frames and shared component definitions need a separate account of how changes would propagate. Coordinates are nonnegative and widths start at 0.01 px. The maximum value is 1,000,000 px, subject to containment.
+- Resize a rectangle or empty static frame on a fixed, unbound axis. Populated frames and shared component definitions need a separate account of how changes would propagate. Coordinates are nonnegative and widths start at 0.01 px. The maximum value is 1,000,000 px, subject to containment.
+- Change a manually assigned `name` with a JSON string. A pure rename must preserve every pixel.
+- Use `fill` with a JSON hex string such as `"#3467ee"` on a shape with one unstyled solid fill. The paint opacity and other settings stay intact. Adjust uniform `cornerRadius` or `strokeWeight` on eligible rectangles or static frames. Values are in pixels.
+- Use `fontSize` on eligible single-run, auto-sized text without a linked style. The independent read checks the new dimensions and rendered ink.
 - Include eligible `characters` and `opacity` changes using the same array syntax. Font loading and validation happen before assignment. Check the resulting fit of replacement text against the native export.
 
 ## Apply one revision
@@ -84,6 +91,7 @@ The observer reads the result independently. The host compares it with the live 
 
 - **Layers.** The requested value must match. Text changes can update the run's characters and end offset, the native width and the ink bounds. Other captured properties, layer order, IDs, styles and component links must match.
 - **Pixels.** The edited frame's scale-one PNG is compared pixel by pixel. The allowed regions include both layout and painted bounds with a two-pixel margin. Protected exports must match in decoded pixels and color information. File hashes still protect stored evidence. A frame can look unchanged when every verified change on it is at most 1/255 opacity or 1/256 px of movement or width. The receipt records this separately. Text edits and larger changes still need visible evidence. Any pixel outside the allowed regions fails verification.
+- **Computed paint.** Protected rectangles, ellipses and vectors can have small changes to measured paint bounds. The CLI checks editable fields independently, compares protected pixels and keeps the original review as a baseline. A second small difference cannot accumulate into a larger allowance.
 - **Surroundings.** The comparison covers the draft page's top-level order, layer trees of additional roots, reference layers and page index. A managed Desktop document resident records page, selection and viewport changes separately from the artwork.
 
 For coordinated corrections, open `comparison.html` in the verified output directory. Keep it beside the PNGs and the sibling `before` directory. The checkbox outlines the expected old and new areas, including ink overhang and a two-pixel margin. Check the rendering field for changed, partly unchanged or unchanged frames. The pixel check uses the union of the regions on each frame. The gap between disjoint regions stays protected. Moving a frame changes its descendants' absolute bounds while preserving local values. Use `creative-figma focus --operation "$REVISION_ID" --changed` for the ordered before and after values. The verified report records `changes` and per-frame `comparisons`.

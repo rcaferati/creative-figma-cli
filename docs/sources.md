@@ -27,7 +27,7 @@ creative-figma focus --operation "$REVISION" --changed
 With the IDs in hand, capture the index and sources through the document resident. Use [Desktop pairing](local.md#establish-identity) or the [bound Chrome owner](browser.md#read-and-prepare). This command prepares a proposal and exits before any write.
 
 ```sh
-creative-figma explore --title "$TITLE" --page "Combined direction" \
+creative-figma explore --title "$TITLE" --destination "$PAGE_ID" \
   --sources "$TITLE_ID,$GRID_ID" --recipe ./combine.mjs
 ```
 
@@ -47,7 +47,7 @@ creative-figma read --sources "$TITLE_ID,$GRID_ID" --title "$TITLE" --session "$
 creative-figma focus --receipt "$SOURCES_ID"
 creative-figma focus --receipt "$SOURCES_ID" --frame "$GRID_ID" --depth 1
 creative-figma end-reads --session "$SESSION"
-creative-figma explore --title "$TITLE" --page "Combined direction" \
+creative-figma explore --title "$TITLE" --destination "$PAGE_ID" \
   --index "$INDEX_ID" --reference "$SOURCES_ID" --recipe ./combine.mjs
 ```
 

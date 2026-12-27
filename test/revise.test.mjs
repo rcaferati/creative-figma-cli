@@ -170,7 +170,7 @@ test('CLI list, file and one-coordinate proposals agree and cannot mix with a si
   assert.deepEqual(run(...coords).plan.edit, plan.edit)
   assert.deepEqual(run('--edits-file', file).plan.edit, plan.edit)
   const target = focus(d.root, { operation: from, node }).target
-  assert.deepEqual(target.layout.editable, ['x','y'])
+  assert.deepEqual(target.layout.editable, ['x','y','name','fontSize'])
   for (const flags of [['--edits', json, ...coords], ['--edits', json, '--edits-file', file],
     ['--edits', json, '--edits', json], ['--edits', '['], ['--edits', '[]'], ['--edits', 'null']]) {
     assert.throws(() => run(...flags), e => ['unexpected-options','invalid-edits'].includes(JSON.parse(e.stderr).error))
@@ -227,7 +227,10 @@ test('verified context lists eligible properties, then offers a revised frame fo
   assert.equal(after.baseline, basename(result.directory))
   assert.ok(after.frames.some(f => f.id === d.input.frame))
   assert.ok(after.frames.every(f => f.editable.length === 0))
-  assert.doesNotMatch(after.next, /revise/)
+  assert.equal(after.parentOperation, d.input.from)
+  assert.equal(after.refresh, 'creative-figma review --operation ' + d.input.from)
+  assert.ok(after.next.includes('revise --from ' + d.input.from))
+  assert.ok(after.next.includes('promote --from ' + d.id))
 })
 
 test('a cross-page revision checks both references again after a changed viewport', async t => {

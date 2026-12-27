@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { verifyDerivation } from '../src/derive-proof.mjs'
+import { verifyDerivation, disputedPaint } from '../src/derive-proof.mjs'
 import { verifyCopy } from '../src/verify-copy.mjs'
 
 function layer(id, type, parentId, x, y, ox, oy, width, height) {
@@ -395,5 +395,73 @@ test('stroked vector ink accounts for both nested float32 origins and both local
     const pair = strokedPath()
     change(pair.b.layers[2])
     assert.throws(pair.proof, /copy-/, String(change))
+  }
+})
+
+// Translation can move two independently measured edges to opposite
+// midpoints. Re-rounding the observed source is insufficient in both cases.
+function midpointCopy(type, axis, { origin, offset, left, width, start, span }) {
+  const size = axis === 'x' ? 'width' : 'height'
+  const tree = (prefix, moved) => {
+    const parent = origin + (moved ? 23000 : 0)
+    const root = layer(prefix+':1', 'FRAME', null,
+      axis === 'x' ? parent : 0, axis === 'y' ? parent : 0, 0, 0, 800, 800)
+    const n = heading(prefix+':2', root.id, 10, 10, 0, 0)
+    n.type = type
+    n[axis] = offset
+    n.relativeTransform[axis === 'x' ? 0 : 1][2] = offset
+    n.absoluteBoundingBox[axis] = Math.fround(parent + offset)
+    n.absoluteRenderBounds[axis] = moved ? start : left
+    n.absoluteRenderBounds[size] = moved ? span : width
+    if (type !== 'TEXT') {
+      for (const key of ['characters','segments','autoRename','hasMissingFont']) delete n[key]
+      if (type === 'VECTOR') n.vectorPaths = [{ data:'M 0 0 L 2 2' }]
+    }
+    return { id: root.id, layers:[root,n] }
+  }
+  const a = tree(1,false), b = tree(2,true)
+  const args = [{kind:'sources', sources:[pin(a.layers,'9:1')]},
+    {pageId:'8:1',frames:[b]}, [{source:a.id,copy:b.id,frame:b.id,parent:'8:1'}]]
+  return {a,b,args}
+}
+
+const midpoints = [
+  {origin:2002, offset:Math.fround(444.55), left:2447.347900390625, width:7.455078125,
+    start:25447.349609375, span:7.455078125},
+  {origin:2002, offset:Math.fround(594.55), left:2597.258056640625, width:7.58984375,
+    start:25597.2578125, span:7.591796875},
+  {origin:Math.fround(2106.8), offset:Math.fround(114.1), left:2222.242919921875, width:31.0966796875,
+    start:25222.244140625, span:31.095703125}
+]
+
+test('both edges share a local rounding interval across axes, shape types and directions', () => {
+  for (const type of ['TEXT','RECTANGLE','ELLIPSE','VECTOR']) for (const axis of ['x','y']) {
+    for (const spec of midpoints) {
+      const {a,b,args} = midpointCopy(type, axis, spec)
+      assert.equal(verifyDerivation(...args)[0].mapping.length,2)
+      assert.equal(verifyCopy(a,b,b.layers[0]).length,2)
+      assert.equal(verifyCopy(b,a,a.layers[0]).length,2)
+    }
+  }
+})
+
+test('historical ink can need a fresh observation even when new arithmetic explains it', () => {
+  const {args} = midpointCopy('TEXT','x',midpoints[1])
+  assert.throws(() => disputedPaint(...args), /missing-paint-conflict/)
+  assert.deepEqual(disputedPaint(...args,{archived:true}),[])
+  args[1].frames[0].layers[1].characters = 'different'
+  assert.throws(() => disputedPaint(...args,{archived:true}),/copy-layer-mismatch/)
+})
+
+test('the common interval check cannot override text, layout, transforms or displaced edges', () => {
+  for (const edit of [
+    n => {n.characters+='!'}, n => {n.fontSize=22}, n => {n.width+=1e-6},
+    n => {n.relativeTransform[0][2]+=1e-6}, n => {n.absoluteBoundingBox.x+=1/512},
+    n => {n.absoluteRenderBounds.x+=1/256}, n => {n.absoluteRenderBounds.width+=1/256},
+    n => {n.absoluteRenderBounds.y+=1e-7}, n => {n.absoluteRenderBounds.x+=1e-8}
+  ]) for (const spec of midpoints) {
+    const {b,args} = midpointCopy('TEXT','x',spec)
+    edit(b.layers[1])
+    assert.throws(() => verifyDerivation(...args), /copy-/, String(edit))
   }
 })

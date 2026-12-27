@@ -1,13 +1,13 @@
 # Compose a new draft from native copies
 
-Take a heading from one direction and a grid from another. Keep the two originals, the text runs and the links to their components. The new draft lives on its own page and has its own editable layer IDs.
+Take a heading from one direction and a grid from another. Keep the two originals, the text runs and the links to their components. Use the intended existing page ID from the file index as `PAGE_ID`. The new frames have their own editable layer IDs.
 
 ## Prepare one proposal
 
 [Find the two source IDs](sources.md) in the same Figma Design file. Use [Desktop pairing](local.md#establish-identity) or the [bound Chrome owner](browser.md#read-and-prepare) for this read.
 
 ```sh
-creative-figma explore --title "$TITLE" --page "Third direction" \
+creative-figma explore --title "$TITLE" --destination "$PAGE_ID" \
   --derive --sources "$HEADING,$GRID" --recipe stack-sources
 ```
 
@@ -18,7 +18,7 @@ For an existing reader, capture the index first. Follow with the native source s
 ```sh
 creative-figma read --sources "$HEADING,$GRID" --native --title "$TITLE" --session "$SESSION"
 creative-figma end-reads --session "$SESSION"
-creative-figma explore --title "$TITLE" --page "Third direction" \
+creative-figma explore --title "$TITLE" --destination "$PAGE_ID" \
   --derive --index "$INDEX_RECEIPT" --reference "$NATIVE_RECEIPT" --recipe stack-sources
 ```
 
@@ -49,7 +49,7 @@ export async function compose(api, page, options, check) {
 ```
 
 - Use `api.cloneIn(parent, source)` with an exact pinned ID or the protected handle returned for that ID. A source handle stays read-only. A native copy is placed synchronously before the recipe regains control.
-- Choose an owned, unlocked parent already inside the draft. A whole frame can go straight onto the new page and be returned as a design. New containers around copied pieces can use ordinary native drawing tools. Keep the copied subtree intact during creation. Translate its root with x and y. Rotation, scaling, layout-induced changes and nesting another copy inside the first can invalidate the comparison.
+- Choose an owned, unlocked parent already inside the draft. A whole frame can go straight onto the target page and be returned as a design. New containers around copied pieces can use ordinary native drawing tools. Keep the copied subtree intact during creation. Translate its root with x and y. Rotation, scaling, layout-induced changes and nesting another copy inside the first can invalidate the comparison.
 - Pin 1–16 distinct scene roots, on any pages of one file. Use each at least once. Repeated copies are allowed. Select the entire linked instance for its overrides. A detached instance child, missing component link, locked source path or incomplete geometry cannot establish this proof.
 - Return 1–8 top-level frames. Limits include 128 placements, 10,000 layer occurrences per source set and 10,000 observed draft layers in total. The existing [message and export limits](sources.md#what-is-verified) still apply.
 - For a reinterpretation that redraws or changes the content, ordinary `--sources` exposes the same ordered IDs and read-only lookups. Native copying is opt-in. The [managed Desktop resident](local.md#resident-bridge) can serve successive recipes in the same file. Each draw requires a separate proposal and authorization.

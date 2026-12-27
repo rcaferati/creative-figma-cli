@@ -4,7 +4,10 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs
 import { basename, join } from 'node:path'
 import test from 'node:test'
 import { crc32, deflateSync } from 'node:zlib'
-import { setup, multiDraft } from './support/drawing.mjs'
+import { preview, appendDependencies } from '../src/plan.mjs'
+import { setup, multiDraft, pinRead } from './support/drawing.mjs'
+import { prepareExplore, apply, review as refresh } from '../src/explore.mjs'
+import { context } from '../src/context.mjs'
 import { applyRevision, previewRevision } from '../src/revise.mjs'
 import { applyPromotion, previewPromotion, promotionStatus, reconcile } from '../src/promote.mjs'
 import { runReadyWrite } from '../src/ready-write.mjs'
@@ -44,19 +47,37 @@ function appendChild(child) {
 function geometry(node) {
   Object.assign(node, { visible: true, locked: false, rotation: 0, opacity: 1 })
   function bounds() {
-    const origin = node.type === 'TEXT' ? node.parent : { x: 0, y: 0 }
+    const origin = ['TEXT','ELLIPSE','RECTANGLE','VECTOR'].includes(node.type) ? node.parent : { x: 0, y: 0 }
     return { x: node.x + origin.x, y: node.y + origin.y, width: node.width, height: node.height }
   }
   Object.defineProperties(node, {
     relativeTransform: { get: () => [[1, 0, node.x], [0, 1, node.y]] },
-    absoluteBoundingBox: { get: bounds }, absoluteRenderBounds: { get: bounds }
+    absoluteBoundingBox: { get: bounds },
+    absoluteRenderBounds: { get() {
+      const box = bounds()
+      if (node.inkOffset) box.width += node.inkOffset
+      return box
+    } }
   })
   return node
 }
 
-async function draft(t, { reverse = false, blank = false, multi = false } = {}) {
+async function draft(t, { reverse = false, blank = false, multi = false, marker, documentHash } = {}) {
+  let mark = 0
+  function addMarker(frame) {
+    const child = geometry({ type: marker, name: 'mark', id: '29:' + ++mark, x: 1, y: 7, width: 1, height: 1,
+      children: [], ...(marker === 'VECTOR' && { vectorPaths: [{ data: 'M0 0L1 1', windingRule: 'NONZERO' }] }) })
+    if (marker === 'RECTANGLE') Object.assign(child, {
+      layoutSizingVertical:'FIXED', layoutSizingHorizontal:'FIXED', cornerRadius:0,
+      strokes:[{ type:'SOLID', color:{ r:0, g:0, b:0 } }], strokeAlign:'INSIDE', strokeWeight:1,
+      fills:[{ type:'SOLID', color:{ r:1, g:0, b:0 }, opacity:0.7 }],
+      resizeWithoutConstraints(width, height) { this.width = width; this.height = height }
+    })
+    Object.defineProperty(child, 'parent', { writable: true, value: frame })
+    frame.children.push(child)
+  }
   const hooks = {}
-  const ctx = await setup(t, { reverse, blank, fetch: (...args) => hooks.fetch?.(...args) })
+  const ctx = await setup(t, { reverse, blank, documentHash, fetch: (...args) => hooks.fetch?.(...args) })
   const { root, driver, figma, runtime } = ctx
   const [, approved] = figma.root.children
   const previous = approved?.children[0]
@@ -64,6 +85,7 @@ async function draft(t, { reverse = false, blank = false, multi = false } = {}) 
     approved.appendChild = appendChild
     metadata(approved)
     metadata(previous)
+    if (marker) addMarker(previous)
     previous.exportAsync = figma.currentPage.children[0].exportAsync
     geometry(Object.assign(previous, { x: 30, y: 40, width: 12, height: 8 }))
     geometry(Object.assign(previous.children[0], { x: 2, y: 2, width: 8, height: 3, hasMissingFont: false }))
@@ -85,8 +107,18 @@ async function draft(t, { reverse = false, blank = false, multi = false } = {}) 
     metadata(node)
     const blank = node.exportAsync
     node.layoutMode = 'NONE'
+    if (marker) {
+      const append = node.appendChild
+      node.appendChild = child => {
+        append(child)
+        if (node.children.length === 1) addMarker(node)
+      }
+    }
     node.exportAsync = async function (options) {
-      return render(await blank.call(this, options), this.children[0].characters)
+      const [caption, shape] = this.children
+      const styles = marker === 'RECTANGLE' ? JSON.stringify([caption.fontSize, shape.height, shape.fills,
+        shape.cornerRadius, shape.strokeWeight]) : ''
+      return render(await blank.call(this, options), caption.characters + styles)
     }
     node.clone = function () {
       const copy = copyNode(this, this.parent)
@@ -134,7 +166,7 @@ async function draft(t, { reverse = false, blank = false, multi = false } = {}) 
       has: file => existsSync(join(dir, file + '.json')),
       record: file => JSON.parse(readFileSync(join(dir, file + '.json'))) }
   }
-  return { ...ctx, approved, previous, page, cover, chart, clones, roles, propose, hooks, review,
+  return { ...ctx, documentHash, approved, previous, page, cover, chart, clones, roles, propose, hooks, review,
     permits: () => driver.endpoints.slice(initial).filter(path => path === '/authorize').length,
     protectedState: () => JSON.stringify([figma.currentPage, figma.viewport, page, previous]) }
 }
@@ -331,11 +363,10 @@ for (const [target, reason, change] of [
   })
 }
 
-test('a cross-page source set protects every source page while a new destination remains available', async t => {
+test('a reference page accepts new copies while every existing source and sibling is protected', async t => {
   const d = await draft(t, { multi: true })
   const before = d.protectedState()
-  await assert.rejects(d.propose(existing), /invalid-destination/)
-  const promotion = await d.propose(fresh)
+  const promotion = await d.propose(existing)
   assert.deepEqual(promotion.plan.sources.map(p => p.target), ['1:2', '2:2'])
   const result = await promotion.apply()
   assert.equal(result.status, 'verified')
@@ -1078,4 +1109,490 @@ test('a post-permit race that changes evidence cannot resolve the promotion as u
   assert(!op.has('not-executed'))
   assert.equal(d.clones.length, 0)
   await assert.rejects(d.propose(fresh), /pending-promotion/)
+})
+
+// These are full isolated CLI workflows. A getter on the mock shape
+// changes only its measured painted width, never the exported pixels.
+const oneStep = 2 ** -22
+for (const marker of ['ELLIPSE', 'RECTANGLE', 'VECTOR']) {
+  for (const lost of [false, true]) {
+    test(`same-position ${marker} remeasurement survives recovery, lost reply=${lost}`, async t => {
+      const d = await draft(t, { marker })
+      const op = await d.propose(fresh)
+      const mark = d.cover.children[1]
+      mark.inkOffset = oneStep
+      const prepareObservation = () => {
+        d.clones[0].children[1].inkOffset = 0
+        mark.inkOffset = 0
+      }
+      let result
+      if (lost) {
+        d.hooks.fetch = (url, options, driver) => {
+          if (url.endsWith('/complete')) { driver.takeover(); throw Error('lost response') }
+        }
+        await assert.rejects(op.apply(), /write-unresolved/)
+        d.hooks.fetch = null
+        prepareObservation()
+        result = await reconcileOperation(d.root, op.id, d.runtime)
+      } else {
+        d.hooks.observer = prepareObservation
+        result = await op.apply()
+      }
+      assert.equal(result.status, 'verified')
+      assert.equal(result.acknowledged, !lost)
+      assert.equal(result.renderCheck.length, 2)
+      assert.deepEqual(result.roundedSourceInk, [mark.id])
+      const copy = result.copies[0]
+      assert.deepEqual(copy.roundedShapeInk ?? copy.roundedVectorInk, [mark.id])
+      assert.equal(copy.pixelChanges, 0)
+      assert.equal(inspect(d.root, op.id).status, 'verified')
+      assert.equal((await op.recover()).status, 'verified')
+      assert.equal(d.permits(), 1)
+      assert.equal(d.clones.length, 1)
+      const witness = join(op.dir, result.renderCheck[0].receipt, 'layers.json')
+      appendFileSync(witness, ' ')
+      assert.equal(inspect(d.root, op.id).status, 'damaged')
+    })
+  }
+}
+
+test('prior entry drift is pinned to the proposal and the before capture', async t => {
+  const d = await draft(t, { marker: 'ELLIPSE' })
+  const op = await d.propose(existing)
+  const prior = d.previous.children[1]
+  prior.inkOffset = 2 ** -18
+  const result = await op.apply()
+  assert.deepEqual(result.roundedPriorInk, [prior.id])
+  assert.equal(result.renderCheck.length, 2)
+  assert.equal(inspect(d.root, op.id).status, 'verified')
+  prior.inkOffset *= 2
+  await assert.rejects(op.recover(), /prior-entries-changed/)
+  prior.inkOffset = 0
+  prior.opacity = .99
+  await assert.rejects(op.recover(), /prior-entries-changed/)
+  assert.equal(d.permits(), 1)
+  assert.equal(d.clones.length, 1)
+})
+
+test('revision checks the reviewed draft, unedited control, saved receipt and subsequent promotion', async t => {
+  const d = await draft(t, { marker: 'RECTANGLE' })
+  const { plan, digest } = previewRevision(d.root, {
+    from: d.review.operation, baseline: basename(d.review.directory),
+    edits: [{ frame: d.cover.id, node: d.cover.children[0].id, property: 'characters', value: '20:00' }]
+  })
+  const mark = d.chart.children[1]
+  mark.inkOffset = oneStep
+  d.hooks.observer = () => { mark.inkOffset = 0 }
+  const report = await applyRevision(d.root, plan.operation, () => ({ operation: plan.operation, approve: digest }), d.runtime)
+  assert.deepEqual(report.roundedReviewInk, [mark.id])
+  assert.deepEqual(report.roundedControlInk, [mark.id])
+  assert.equal(inspect(d.root, plan.operation).status, 'verified')
+  const op = await d.propose(fresh, d.cover.id, report)
+  assert.equal((await op.apply()).status, 'verified')
+  assert.equal(d.permits(), 2)
+  assert.equal(d.clones.length, 1)
+})
+
+
+async function extend(d, page, options = {}) {
+  const { root, runtime, input } = d
+  const { recipe, title } = input
+  const original = await prepareExplore(root, {
+    title, destination:page.id, recipe, options:JSON.stringify(input.options), ...options
+  }, runtime)
+  const { index, reference } = original.plan
+  const { plan, digest } = !d.documentHash ? original : preview(root, {
+    title, appendTo:page.id, recipe, options:input.options, index:pinRead(root, index, d.documentHash),
+    ...(reference ? { reference:pinRead(root, reference, d.documentHash) } : { blank:true })
+  })
+  assert.equal(plan.effect, 'append-draft-frames')
+  assert.equal(plan.appendTo, page.id)
+  assert.equal(plan.blank, undefined)
+  const operation = plan.operation
+  return { operation, plan, run:() => apply(root, operation, recipe, () => ({ operation, approve:digest }), runtime) }
+}
+
+test('extend the visible page twice, revise earlier additions and promote without creating pages', async t => {
+  const d = await draft(t)
+  const { root, runtime, figma } = d
+  const page = figma.currentPage
+  metadata(page)
+  page.appendChild = appendChild
+  const original = JSON.stringify(page.children)
+  const view = () => JSON.stringify([page.id, page.selection, figma.viewport])
+  const before = view()
+  const first = await (await extend(d, page)).run()
+  assert.equal(first.pageId, page.id)
+  assert.equal((await refresh(root, d.review.operation, runtime)).status, 'verified')
+  const second = await (await extend(d, page, { sources:'1:2,2:2' })).run()
+  assert.equal(second.pageId, page.id)
+  assert.equal((await refresh(root, d.review.operation, runtime)).status, 'verified')
+  assert.deepEqual(page.children.slice(2).map(n => n.id), [...first.order, ...second.order])
+  assert.ok(page.children[2].x >= 1080)
+  assert.ok(page.children[4].x > page.children[2].x + 12)
+  const frame = page.children[2]
+  const current = await refresh(root, first.operation, runtime)
+  const { plan, digest } = previewRevision(root, { from:first.operation, baseline:basename(current.directory),
+    frame:frame.id, node:frame.children[0].id, property:'characters', value:'Updated' })
+  const revised = await applyRevision(root, plan.operation, () => ({operation:plan.operation, approve:digest}), runtime)
+  assert.equal(revised.after, 'Updated')
+  assert.equal(context(root, plan.operation).parentOperation, first.operation)
+  const promotion = await d.propose(existing, frame.id, revised)
+  assert.equal((await promotion.apply()).status, 'verified')
+  assert.equal((await refresh(root, second.operation, runtime)).status, 'verified')
+  assert.equal(d.stats.pages, 1)
+  assert.equal(d.permits(), 4)
+  assert.equal(view(), before)
+  assert.equal(JSON.stringify(page.children.slice(0,2)), original)
+  assert.equal(inspect(root, first.operation).status, 'verified')
+})
+
+test('an interrupted append recovers by operation marker without replaying or replacing the original draft', async t => {
+  const d = await draft(t)
+  const op = await extend(d, d.page)
+  let lost = false
+  d.hooks.fetch = (url, opts) => {
+    if (!lost && url.endsWith('/complete') && JSON.parse(opts.body).result?.frameIds) {
+      lost = true
+      throw Error('lost reply')
+    }
+  }
+  await assert.rejects(op.run())
+  assert.ok(lost)
+  assert.equal((await reconcileOperation(d.root, op.operation, d.runtime)).status, 'verified')
+  assert.equal((await d.inspect()).status, 'verified')
+  await assert.rejects(op.run())
+  assert.equal(d.permits(), 1)
+  assert.equal(d.page.children.length, 4)
+  assert.equal(d.stats.pages, 1)
+})
+
+test('one shared page supports consecutive in-place design changes from refreshed evidence', async t => {
+  const d = await draft(t, { marker:'RECTANGLE' })
+  const { root, runtime, page } = d
+  const original = JSON.stringify(page.children)
+  const first = await (await extend(d, page)).run()
+  const frame = page.children[2]
+  const [label, mark] = frame.children
+  const change = (n, property, value) => ({ frame:frame.id, node:n.id, property, value })
+  const edits = [change(label,'fontSize',3), change(mark,'fill','#00FF80'), change(mark,'height',0.75),
+    change(mark,'cornerRadius',0.25), change(mark,'strokeWeight',0.5)]
+  const revise = async (baseline, values) => {
+    const { plan,digest } = previewRevision(root, { from:first.operation, baseline, ...values })
+    const operation = plan.operation
+    const result = await applyRevision(root, operation, () => ({operation,approve:digest}), runtime)
+    assert.equal(result.status,'verified')
+    assert.equal(inspect(root, operation).status,'verified')
+    return context(root, operation)
+  }
+  const revised = await revise(basename(first.directory), { edits })
+  assert.equal(revised.parentOperation, first.operation)
+  assert.deepEqual(structuredClone(mark.fills),[{type:'SOLID',color:{r:0,g:1,b:Math.fround(128/255)},opacity:0.7}])
+  assert.equal(label.fontSize,3)
+  assert.equal(mark.height,0.75)
+  assert.equal(mark.strokeWeight,0.5)
+  assert.equal(mark.cornerRadius,0.25)
+  const current = await refresh(root,revised.parentOperation,runtime)
+  await revise(basename(current.directory), change(mark,'name','Rule'))
+  assert.equal(mark.name,'Rule')
+  assert.equal(JSON.stringify(page.children.slice(0,2)),original)
+  assert.equal(d.stats.pages,1)
+  assert.equal(d.permits(),3)
+})
+
+test('a selected frame-only reference page can receive a copy of a batch on another page', async t => {
+  const d = await draft(t)
+  d.figma.currentPage = d.approved
+  const old = JSON.stringify(d.previous)
+  const batch = await (await extend(d, d.page,{ sources:d.previous.id })).run()
+  const promotion = await d.propose({ destination:d.approved.id },batch.frames[0].id,batch)
+  assert.equal((await promotion.apply()).status,'verified')
+  assert.equal((await promotion.recover()).status,'verified')
+  assert.equal((await refresh(d.root,batch.operation,d.runtime)).status,'verified')
+  assert.equal(JSON.stringify(d.previous),old)
+  assert.equal(d.approved.children.length,2)
+  d.approved.children[1].name = 'Unverified change'
+  await assert.rejects(refresh(d.root, batch.operation, d.runtime), /index-changed/)
+  assert.equal(d.permits(),2)
+})
+
+test('an append never silently changes destination, expands its scope or hides a changed sibling', async t => {
+  const d = await draft(t)
+  for (const options of [{page:'Fallback'}, {blank:true}, {destination:'9:777'}, {destination:'Draft 01'}]) {
+    await assert.rejects(extend(d,d.page,options), /invalid-destination/)
+  }
+  const op = await extend(d,d.page)
+  d.hooks.observer = () => { d.cover.children[0].characters = 'Edited elsewhere' }
+  await assert.rejects(op.run(),/created-unverified/)
+  assert.equal(inspect(d.root,op.operation).interruption.reason, 'destination-changed')
+  await assert.rejects(op.run())
+  assert.equal(d.stats.pages,1)
+  assert.equal(d.permits(),1)
+  assert.equal(d.cover.children[0].characters,'Edited elsewhere')
+})
+
+const boundDoc = 'a'.repeat(64)
+const more = async (d, options) => (await extend(d, d.page, options)).run()
+async function promoteBatch(d, batch, destination) {
+  const op = await d.propose(destination, batch.frames[0].id, batch)
+  assert.equal((await op.apply()).status, 'verified')
+  return op
+}
+
+for (const change of ['unchanged','rounding','name','pixels','missing image','reused ID']) {
+  test('append protects the original trees, IDs and independent pixels across ' + change, async t => {
+    const d = await draft(t, { documentHash:boundDoc, marker:'RECTANGLE' })
+    const op = await extend(d,d.page)
+    const shape = d.cover.children[1]
+    d.hooks.observer = () => {
+      if (change === 'unchanged') return
+      shape.inkOffset = oneStep
+      if (change === 'name') shape.name = 'new name'
+      if (change === 'pixels') d.cover.exportAsync = () => d.chart.exportAsync()
+      if (change === 'missing image') d.cover.exportAsync = () => { throw Error('unavailable') }
+      if (change === 'reused ID') shape.id = d.chart.children[1].id
+    }
+    if (change === 'rounding' || change === 'unchanged') {
+      assert.equal((await op.run()).status,'verified')
+      assert.equal((await reconcileOperation(d.root,op.operation,d.runtime)).status,'verified')
+    } else {
+      await assert.rejects(op.run(), /created-unverified/)
+      assert.equal(inspect(d.root,op.operation).status,'created-unverified')
+      await assert.rejects(op.run())
+    }
+    assert.equal(d.permits(),1)
+  })
+}
+
+test('two independent owners can extend a verified shared destination by ID in one file', async t => {
+  const d = await draft(t, { documentHash:boundDoc })
+  const b = await more(d), c = await more(d)
+  await promoteBatch(d,d.review,fresh)
+  const page = d.figma.root.children.at(-1)
+  const first = page.children[0]
+  const target = { destination:page.id }
+  const live = await refresh(d.root,b.operation,d.runtime)
+  const old = first.children[0].characters
+  first.children[0].characters = 'Unexpected'
+  await assert.rejects(d.propose(target, live.frames[0].id, live), /prior-entries-changed|index-changed/)
+  first.children[0].characters = old
+  assert.equal(d.permits(),3)
+  await promoteBatch(d,live,target)
+  await promoteBatch(d,await refresh(d.root,c.operation,d.runtime),target)
+  assert.equal(page.children.length,3)
+  assert.equal(d.permits(),5)
+})
+
+test('matching titles and IDs cannot import an approval from another file', async t => {
+  const d = await draft(t,{ documentHash:boundDoc })
+  d.documentHash = 'b'.repeat(64)
+  const b = await more(d)
+  await promoteBatch(d,d.review,fresh)
+  const page = d.figma.root.children.at(-1)
+  await assert.rejects(d.propose({destination:page.id}, b.frames[0].id,b),/invalid-destination/)
+  assert.equal(d.permits(),2)
+})
+
+for (const destination of [existing,fresh]) {
+  test('an earlier batch can be promoted before editing its sibling on ' + (destination.newPage ?? destination.destination), async t => {
+    const d = await draft(t,{ documentHash:boundDoc })
+    const b = await more(d), c = await more(d)
+    await promoteBatch(d,b,destination)
+    const frame = d.page.children.find(n => n.id === c.frames[0].id)
+    const {plan,digest} = previewRevision(d.root,{from:c.operation,baseline:basename(c.directory),
+      frame:frame.id,node:frame.children[0].id,property:'characters',value:'updated'})
+    const result = await applyRevision(d.root,plan.operation,()=>({operation:plan.operation,approve:digest}),d.runtime)
+    assert.equal(result.status,'verified')
+    assert.equal(d.permits(),4)
+  })
+}
+
+test('a copied completion marker cannot establish the ownership of another appended batch', async t => {
+  const d = await draft(t,{ documentHash:boundDoc })
+  const b = await more(d), c = await more(d)
+  await promoteBatch(d,b,fresh)
+  const key = 'creative-figma-completed-'
+  d.page.setPluginData(key + b.operation,d.page.getPluginData(key + c.operation))
+  await assert.rejects(refresh(d.root,c.operation,d.runtime),/index-changed/)
+  assert.equal(d.permits(),3)
+})
+
+test('verified promotion history extends a pinned reference in exact order across batches', async t => {
+  const d = await draft(t,{ documentHash:boundDoc })
+  d.figma.currentPage = d.approved
+  const options = {sources:d.previous.id}
+  const b = await more(d,options)
+  const pending = await extend(d,d.page,options)
+  assert.ok(appendDependencies(d.root,pending.plan).includes(d.previous.id))
+  assert.throws(() => appendDependencies(d.root,{...pending.plan,referenceHash:'0'.repeat(64)}))
+  assert.throws(() => appendDependencies(d.root,{...pending.plan,appendTo:'55:1'}))
+  const c = await pending.run()
+  const op = await promoteBatch(d,b,existing)
+  await promoteBatch(d,await refresh(d.root,c.operation,d.runtime),existing)
+  assert.equal(d.approved.children.length,3)
+  const children = d.approved.children
+  ;[children[1],children[2]] = [children[2],children[1]]
+  await assert.rejects(refresh(d.root,c.operation,d.runtime),/index-changed/)
+  ;[children[1],children[2]] = [children[2],children[1]]
+  appendFileSync(join(op.dir,'verified.json'),'broken')
+  await assert.rejects(refresh(d.root,c.operation,d.runtime),/index-changed/)
+  assert.equal(d.permits(),4)
+})
+
+test('a confirmed visual hold permits a disjoint append and still protects the disputed pages and input', async t => {
+  const d = await draft(t,{ documentHash:boundDoc })
+  const unrelated = d.figma.currentPage
+  metadata(unrelated)
+  unrelated.appendChild = appendChild
+  const op = await d.propose(existing)
+  d.hooks.observer = () => { d.clones[0].exportAsync = unrelated.children[0].exportAsync }
+  await assert.rejects(op.apply(), /promoted-unverified/)
+  d.hooks.observer = undefined
+  assert.equal(inspect(d.root, op.id).restriction,'affected-designs')
+  for (const [page, options] of [[d.page,{}],[d.approved,{}],[unrelated,{sources:d.cover.id}]]) {
+    const pending = await extend(d,page,options)
+    await assert.rejects(pending.run(),/write-unresolved/)
+    assert.equal(d.permits(),1)
+  }
+  const next = await extend(d,unrelated,{ sources:unrelated.children[0].id })
+  assert.equal((await next.run()).status,'verified')
+  assert.equal(inspect(d.root, op.id).restriction,'affected-designs')
+  assert.equal(d.clones.length,1)
+  assert.equal(d.permits(),2)
+})
+
+async function editBatch(d, review, value = 'revised') {
+  const frame = d.page.children.find(n => n.id === review.frames[0].id)
+  const { plan, digest } = previewRevision(d.root, { from:review.operation, baseline:basename(review.directory),
+    frame:frame.id, node:frame.children[0].id, property:'characters', value })
+  const result = await applyRevision(d.root, plan.operation,
+    () => ({ operation:plan.operation, approve:digest }), d.runtime)
+  assert.equal(result.status,'verified')
+  return result
+}
+
+async function checkAgain(d, operation, expected = 'verified') {
+  const n = d.permits()
+  const result = await reconcileOperation(d.root,operation,d.runtime)
+  assert.equal(d.permits(),n)
+  assert.equal(result.status,expected,result.reason)
+  return result
+}
+
+for (const view of ['source','draft','destination','navigate away','navigate to']) {
+  test('promotion of a source-free append preserves the current view on ' + view, async t => {
+    const d = await draft(t,{ documentHash:boundDoc })
+    const home = d.figma.currentPage
+    if (view === 'draft') d.figma.currentPage = d.page
+    if (view === 'destination' || view === 'navigate away') d.figma.currentPage = d.approved
+    const batch = await more(d)
+    if (view === 'navigate away') d.figma.currentPage = home
+    if (view === 'navigate to') d.figma.currentPage = d.approved
+    const selected = d.figma.currentPage
+    const promotion = await promoteBatch(d,batch,existing)
+    await checkAgain(d,promotion.id)
+    assert.equal(d.figma.currentPage,selected)
+    assert.equal(d.permits(),2)
+  })
+}
+
+for (const first of ['revise','promote','destination']) {
+  test('later verified appends preserve a historical ' + first + ' without blocking the next edit', async t => {
+    const d = await draft(t,{ documentHash:boundDoc })
+    const id = first === 'revise' ? (await editBatch(d,d.review)).operation : (await promoteBatch(d,d.review,fresh)).id
+    const page = first === 'destination' ? d.figma.root.children.at(-1) : d.page
+    const a = await (await extend(d,page)).run()
+    const b = await (await extend(d,page)).run()
+    const report = await checkAgain(d,id)
+    assert.deepEqual(report.verifiedHistory.map(s => s.operation),[a.operation,b.operation])
+    const evidence = JSON.parse(readFileSync(join(report.directory,'history.json')))
+    assert.deepEqual(evidence.steps,report.verifiedHistory)
+    assert.equal(journalStatus(d.root).attention.length,0)
+    const before = d.permits()
+    const next = await editBatch(d,await refresh(d.root,d.review.operation,d.runtime),'again')
+    assert.equal(d.permits(),before+1)
+    if (first === 'revise') assert.equal((await checkAgain(d,id,'superseded')).supersededBy,next.operation)
+    await checkAgain(d,next.operation)
+    appendFileSync(join(report.directory,'history.json'),' ')
+    assert.equal(inspect(d.root,id).status,'damaged')
+  })
+}
+
+test('a later revision to a separate verified batch can explain only that batch', async t => {
+  const d = await draft(t,{ documentHash:boundDoc })
+  const other = await more(d)
+  const first = await editBatch(d,d.review)
+  const second = await editBatch(d,other,'different')
+  const proof = await checkAgain(d,first.operation)
+  assert.deepEqual(proof.verifiedHistory.map(s => s.operation),[second.operation])
+  d.page.children.at(-1).name = 'unexpected'
+  await checkAgain(d,first.operation,'revised-unverified')
+  assert.equal(inspect(d.root,first.operation).outcomes.restriction,'document')
+})
+
+for (const change of ['marker','order','layer','receipt','unbound','removed batch']) {
+  test('history requires continuous authenticated evidence for ' + change, async t => {
+    const d = await draft(t,{ documentHash:change === 'unbound' ? undefined : boundDoc })
+    const a = await editBatch(d,d.review)
+    const b = await more(d)
+    const key = 'creative-figma-completed-' + b.operation
+    const stamp = d.page.getPluginData(key)
+    if (change === 'marker') d.page.setPluginData(key,'')
+    if (change === 'removed batch') d.page.children.splice(-2)
+    if (change === 'order') d.page.children.push(...d.page.children.splice(-2).reverse())
+    if (change === 'layer') d.page.children.at(-1).name = 'unverified'
+    if (change === 'receipt') appendFileSync(join(b.directory,'layers.json'),' ')
+    await checkAgain(d,a.operation,'revised-unverified')
+    assert.equal(inspect(d.root,a.operation).outcomes.restriction,'document')
+    if (change === 'marker') {
+      const follow = await extend(d,d.approved)
+      const count = d.permits()
+      const attempt = () => runReadyWrite(d.root,{ operation:follow.operation, recipe:d.input.recipe },
+        d.runtime,() => { throw Error('reached-approval') })
+      await assert.rejects(attempt(),/write-unresolved/)
+      d.page.setPluginData(key,stamp)
+      await checkAgain(d,a.operation)
+      assert.equal(inspect(d.root,a.operation).outcomes.restriction,'none')
+      await assert.rejects(attempt(),/reached-approval/)
+      assert.equal(d.permits(),count)
+    }
+  })
+}
+
+for (const change of ['rounding','name','pixels','missing export','pin']) {
+  test('reference remeasurement needs the pinned native export and unchanged editable data for ' + change, async t => {
+    const d = await draft(t,{ documentHash:boundDoc, marker:'RECTANGLE' })
+    const batch = await more(d,{ sources:d.cover.id })
+    const node = d.cover.children[1]
+    node.inkOffset = oneStep
+    if (change === 'name') node.name = 'changed'
+    if (change === 'pixels') d.cover.exportAsync = () => d.chart.exportAsync()
+    if (change === 'missing export') d.cover.exportAsync = () => { throw Error('unavailable') }
+    if (change === 'pin') {
+      appendFileSync(join(d.root,'operations',batch.operation,'reference-ink.json'),' ')
+      assert.equal(inspect(d.root,batch.operation).status,'damaged')
+      return
+    }
+    if (change !== 'rounding') {
+      await checkAgain(d,batch.operation,'created-unverified')
+      return
+    }
+    const report = await checkAgain(d,batch.operation)
+    assert.deepEqual(report.roundedReferenceInk,[node.id])
+    const edit = await editBatch(d,batch)
+    await checkAgain(d,edit.operation)
+    assert.equal(d.permits(),2)
+    appendFileSync(join(report.directory,'reference-changes.json'),' ')
+    assert.equal(inspect(d.root,batch.operation).status,'damaged')
+  })
+}
+
+test('a verified addition between two promotions connects only their recorded destination prefixes', async t => {
+  const d = await draft(t,{ documentHash:boundDoc })
+  const first = await promoteBatch(d,d.review,existing)
+  await (await extend(d,d.approved)).run()
+  const second = await promoteBatch(d,await refresh(d.root,d.review.operation,d.runtime),existing)
+  assert.equal((await checkAgain(d,first.id,'superseded')).supersededBy,second.id)
+  await checkAgain(d,second.id)
+  assert.equal(d.permits(),3)
 })

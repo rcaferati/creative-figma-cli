@@ -160,6 +160,7 @@ async function execute(root, from, command, runtime, previous) {
   if (row.action === 'explore') {
     check(runtime.recipePath && recipe(runtime.recipePath).sha256 === runtime.link.recipeHash, 'recipe-changed')
     const ctx = loadPlan(root, operation)
+    if (action === 'preflight') delete runtime.link.appendPin
     const report = await preflightPrepared({ ...ctx, request: { baseline: true } }, runtime, () => {})
     check(report.digest === row.digest, 'plan-changed')
     if (action === 'preflight') return { ...report, preflight: randomUUID() }
@@ -193,7 +194,7 @@ export async function startAuthor(root, from, {
     if (request) validateControl({ action:'read', target:{ title:input.title }, request, once:true })
     check(prepared.sha256 === input.expectedRecipeHash && input.recipe === recipePath, 'recipe-changed')
     const sources = request?.targets?.map(target => ({ target }))
-    ctx = { paths:ready(root), index:{}, plan:{ ...input, operation:from, action:'explore',
+    ctx = { paths:ready(root), index:{}, plan:{ ...input, page:input.page ?? '', operation:from, action:'explore',
       referenceId: sources?.[0].target ?? request?.target ?? null, sources } }
   } else {
     ctx = loadPlan(root, from)
@@ -545,7 +546,7 @@ export async function startAuthor(root, from, {
         }
         const { page, referenceId, sources, derive, options } = ctx.plan
         if (ctx.paths.binding) delete job.browser
-        job.round = { parentOperation:from, page, referenceId, sourceIds:sources?.map(pin => pin.target),
+        job.round = { parentOperation:from, appendTo:ctx.plan.appendTo, page, referenceId, sourceIds:sources?.map(pin => pin.target),
           derive, basePageId:ctx.index.pageId, pageId, frameIds, discovery,
           fresh:!!prepared && !pageId && !discovery, bootstrap:!ctx.index.pageId, ...(job.options && {options}) }
       }
@@ -726,7 +727,7 @@ export async function startAuthor(root, from, {
     desktop = await retryingObserver(driver).launch({title,...binding,write:false,command:'Pair',signal:launch.signal,onReady({documentKey}){
       active()
       check(['unavailable','unverified'].includes(documentKey),'document-mismatch')
-      stage=stageAuthor(ctx.paths,authorBundle({url:server.url,ticket,proof,title,page:ctx.plan.page,referenceId:ctx.plan.referenceId,documentResident,
+      stage=stageAuthor(ctx.paths,authorBundle({url:server.url,ticket,proof,title,page:ctx.plan.page,appendTo:ctx.plan.appendTo,referenceId:ctx.plan.referenceId,documentResident,
         sourceIds:ctx.plan.sources?.map(pin => pin.target), derive:ctx.plan.derive,
         parentOperation:from,pageId,frameIds,basePageId:ctx.index.pageId, resident:resident && (!ctx.paths.binding || documentResident),
         bootstrap:!!capture,discovery,options:prepared && ctx.plan.options}, !!ctx.paths.binding, documentResident ? undefined : prepared?.source))

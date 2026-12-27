@@ -7,9 +7,9 @@ const direct = id => typeof id === 'string' && id.length <= 512 && /^\d+:\d+$/.t
 // The observer has verified frame membership and preorder. Compute each
 // subtree's exclusive end from that observation, never from the recipe's
 // claimed copy length. This also catches extra children on the last branch.
-function indexDraft(data, protectedIds) {
+function indexDraft(data, protectedIds, sharedPage) {
   const nodes = new Map()
-  check(direct(data.pageId) && !protectedIds.has(data.pageId), 'copy-id-reused')
+  check(direct(data.pageId) && (sharedPage || !protectedIds.has(data.pageId)), 'copy-id-reused')
   for (const { id: frame, layers } of data.frames) {
     const stack = []
     for (const [start, layer] of layers.entries()) {
@@ -136,24 +136,29 @@ export const derivationSummary = proofs =>
 
 // Both inputs are independently checked snapshots (sources and verifyDrafts).
 // Claims only identify candidate roots. Rebuild the complete mapping in order.
-export function verifyDerivation(reference, data, derivations) {
-  return compareDerivation(reference, data, derivations)
+export function verifyDerivation(reference, data, derivations, review, diagnostics) {
+  return compareDerivation(reference, data, derivations, undefined, review, diagnostics)
 }
 
 // This path never returns a proof. Even one non-paint conflict aborts it.
-export function disputedPaint(reference, data, derivations) {
+export function disputedPaint(reference, data, derivations, { archived = false } = {}) {
   const differences = []
   compareDerivation(reference, data, derivations, differences)
-  check(differences.length > 0, 'missing-paint-conflict')
+  // A historical capture may be explainable by a newer verifier. A fresh
+  // observation is still mandatory before the draft becomes a baseline.
+  check(archived || differences.length > 0, 'missing-paint-conflict')
   return differences
 }
 
-function compareDerivation(reference, data, derivations, differences) {
+function compareDerivation(reference, data, derivations, differences, review, diagnostics) {
   check(Array.isArray(derivations) && derivations.length > 0 && derivations.length <= 128, 'invalid-derivation')
   const { pins, protectedIds } = derivationPins(reference)
-  const nodes = indexDraft(data, protectedIds)
+  // A shared page is a container. Its source layers remain protected.
+  const nodes = indexDraft(data, protectedIds, reference.sources.some(s =>
+    s.path[0].type === 'PAGE' && s.path[0].id === data.pageId))
   const used = new Set()
   const covered = new Set()
+  const visual = []
   const proofs = Array.from(derivations, claim => {
     checkClaim(claim)
     const { source, copy, parent, frame } = claim
@@ -170,11 +175,22 @@ function compareDerivation(reference, data, derivations, differences) {
     const { x, y, parentId } = entry.layer
     const world = translation(pin, entry.layer, nodes)
     const clip = viewportClip(nodes.get(parentId)?.layer, pin.layers[0], entry.layer)
+    const result = { source, copy, parent, frame }
+    const reviewPaint = review && world && (pairs => {
+      visual.push(() => {
+        result.paintReview = review(pin, entry, pairs, world)
+        check(result.paintReview, 'render-unavailable')
+      })
+      return true
+    })
     const mapping = verifyCopiedTree({ id: source, layers: pin.layers }, { id: copy, layers },
-      { x, y, parent: parentId, world, clip }, differences)
+      { x, y, parent: parentId, world, clip, reviewPaint, diagnostics }, differences)
     covered.add(source)
-    return { source, copy, parent, frame, mapping }
+    result.mapping = mapping
+    return result
   })
   check(covered.size === pins.size, 'incomplete-derivation')
+  // Confirm every native mapping before looking at any image.
+  for (const validate of visual) validate()
   return proofs
 }

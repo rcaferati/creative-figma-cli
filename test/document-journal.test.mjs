@@ -233,6 +233,7 @@ for (const action of ['explore', 'revise', 'promote']) {
     assert.equal(recovered.status, 'not-executed', JSON.stringify(recovered))
     assert.equal(recovered.replayed, false)
     assert.equal(inspect(d.root, op).outcomes.execution, 'not-executed')
+    assert.equal(inspect(d.root, op).outcomes.classification, 'not-applicable')
     assert.doesNotThrow(() => checkDesktopWrites(d.root, next.plan))
     const reads = d.driver.launches
     assert.equal((await verify()).status, 'not-executed')

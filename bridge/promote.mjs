@@ -7,7 +7,7 @@ export async function inspectPromotion(figma, job, check, capture, observe, insp
     const matches = figma.root.children.filter(p => spec.create ? p.name === spec.name : p.id === spec.id)
     if (spec.create && !matches.length) return null
     if (matches.length !== 1 || matches[0].name !== spec.name || matches[0].removed ||
-        matches[0].id === job.basePageId || matches[0].id === job.request.pageId) {
+        (matches[0].id === job.basePageId && job.referenceId === null && !job.appendTo) || matches[0].id === job.request.pageId) {
       throw Error('invalid-destination')
     }
     return matches[0]
@@ -37,7 +37,7 @@ export async function inspectPromotion(figma, job, check, capture, observe, insp
   result.draft = frameIds.length ? { pageId: page.id, pageName: page.name, order: frameIds, frames: [] } : null
   let count = 0, remaining = 64 * 1024 * 1024
   for (const id of frameIds) {
-    const draft = await inspectDrafts(figma, { pageId: page.id, frameIds: [id], basePageId: job.basePageId }, guard)
+    const draft = await inspectDrafts(figma, { pageId: page.id, frameIds: [id], basePageId: job.basePageId, appendTo:page.id }, guard)
     const frame = draft.frames[0]
     if (draft.pageId !== page.id || draft.pageName !== result.name || draft.frames.length !== 1 ||
         frame?.id !== id || draft.order.length !== 1 || draft.order[0] !== id) throw Error('destination-changed')
@@ -70,8 +70,8 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
   const owner = figma.root.children.find(n => n.id === job.request.pageId)
   function sources() {
     check()
-    if (!owner || owner.removed || owner.name !== job.page || owner.id === job.basePageId ||
-        (check?.tags ? check.tags.read(owner, 'creative-figma-operation') : owner.getPluginData('creative-figma-operation')) !== job.parentOperation) throw Error('wrong-draft')
+    if (!owner || owner.removed || owner.name !== job.page || (job.appendTo ? owner.id !== job.appendTo : owner.id === job.basePageId) ||
+        (check?.tags ? check.tags.read(owner, 'creative-figma-operation' + (job.appendTo ? '-' + job.parentOperation : '')) : owner.getPluginData('creative-figma-operation' + (job.appendTo ? '-' + job.parentOperation : ''))) !== job.parentOperation) throw Error('wrong-draft')
     return job.picks.map(pick => {
       const frame = owner.children.find(n => n.id === pick.source)
       if (!frame || frame.removed || frame.type !== 'FRAME' || frame.locked || frame.visible === false ||
@@ -95,7 +95,7 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
   const state = await snapshot(fn => guards.push(fn))
   for (const verify of guards) verify()
   step('authorize')
-  const baseline = { reference: state.reference, index: state.index, rounds: state.rounds, before }
+  const baseline = { ...state, before }
   if (job.validationOnly === true) return baseline
   const permit = await post('authorize', baseline)
   step('recheck-baseline')

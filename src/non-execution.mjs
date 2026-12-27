@@ -7,7 +7,7 @@ import { check } from './commands.mjs'
 import { digest, privateDir, read, stamp, uuid } from './local.mjs'
 import { once } from './plan.mjs'
 import { loadSample, validView } from './revision-evidence.mjs'
-import { checkDestination, sameDestination, selectedPNG } from './destination.mjs'
+import { checkDestination, sameDestination, selectedFrame, selectedPNG } from './destination.mjs'
 import { unavailableRead } from './observation.mjs'
 import { sameRaster } from './pixel-diff.mjs'
 import { roundedSourceInk } from './verify-copy.mjs'
@@ -89,7 +89,7 @@ function evidence(dir, plan, observation, instance, at) {
     if (plan.action === 'explore') {
       // The host accepts a negative discovery only after checking the same
       // index and reference. A missing page without the nonce proves nothing.
-      valid(plan.effect === 'create-one-new-draft-page' && uuid(issued.checkpoint) &&
+      valid(plan.effect === (plan.appendTo ? 'append-draft-frames' : 'create-one-new-draft-page') && uuid(issued.checkpoint) &&
         !entries.some(n => n.startsWith('after-')) && equal(observation, {
           missing: true, checkpoint: issued.checkpoint, index: plan.indexHash, reference: plan.referenceHash
         }))
@@ -123,9 +123,11 @@ function evidence(dir, plan, observation, instance, at) {
   checkDestination(ctx, scope.destination)
   valid(scope.parentOperation === plan.parentOperation &&
     equal(before.data.order, plan.order) && before.data.pageId === plan.pageId)
+  const approved = { ...before.data, frames: before.data.frames.slice() }
   for (const pick of plan.picks) {
     const i = before.data.frames.findIndex(frame => frame.id === pick.source)
-    valid(i >= 0 && hash(before.data.frames[i]) === pick.layerHash)
+    valid(i >= 0)
+    approved.frames[i] = selectedFrame(dir, pick, i, before.data.frames[i])
     selectedPNG(dir, pick, i, before.pngs[i])
   }
   const captures = entries.filter(n => n.startsWith('after-')).sort().map(name => {
@@ -135,6 +137,7 @@ function evidence(dir, plan, observation, instance, at) {
     const afterHash = hash(read(join(folder, 'files.json')))
     const after = loadSample(ctx, name, afterHash)
     valid(unchanged(before, after, plan))
+    roundedSourceInk(approved, after.data, plan.picks)
     return { name, afterHash, rounded: roundedSourceInk(before.data, after.data, plan.picks).length }
   })
   valid(captures.some(c => c.name === observation))

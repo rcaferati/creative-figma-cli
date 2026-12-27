@@ -228,7 +228,7 @@ A hold lasts up to ten minutes from the request. Check `creativeHoldUntil`. Whil
 Write the new recipe locally. For example, use a source from the first design on a new page, then revisit the original. This example assumes Autonomous or a matching file scope. In Manual mode, the operator uses `approve` in place of `apply`.
 
 ```sh
-creative-figma explore --title "$TITLE" --page "Second direction" --sources "$SOURCE" --recipe ./second.mjs --background-key "$KEY"
+creative-figma explore --title "$TITLE" --destination "$PAGE_ID" --sources "$SOURCE" --recipe ./second.mjs --background-key "$KEY"
 # Set SECOND to plan.operation from the new proposal.
 creative-figma apply --operation "$SECOND" --recipe ./second.mjs --background-key "$KEY"
 creative-figma review --operation "$FIRST" --background-key "$KEY"

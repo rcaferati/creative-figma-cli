@@ -65,7 +65,7 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
       const grant = await Promise.race([stop.promise, ask(Object.freeze({ operation, action,
         digest: ctx.digest, verifiedAt, ...readiness(ctx.plan.binding), writeAuthority,
         ...(browser && { target: ctx.plan.title, expiresAt: ctx.plan.expiresAt, effect: ctx.plan.effect,
-          changes: action === 'explore' ? { page: ctx.plan.page, recipeHash: ctx.plan.recipeHash,
+          changes: action === 'explore' ? { page: ctx.plan.page, ...(ctx.plan.appendTo && { appendTo:ctx.plan.appendTo }), recipeHash: ctx.plan.recipeHash,
             options: ctx.plan.options, derive: !!ctx.plan.derive, sourceIds: ctx.plan.sources?.map(pin => pin.target) }
             : action === 'revise' ? { pageId: ctx.plan.pageId, edit: ctx.plan.edit }
               : { destination: ctx.plan.destination, picks: ctx.plan.picks },

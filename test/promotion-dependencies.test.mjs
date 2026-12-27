@@ -56,3 +56,26 @@ test('paint review isolates the derived page, sources and components across writ
     {...copy, destination:{name:'Master'}}, ...['1:2','1:3','3:2','3:3','9:1'].map(id =>
       pins(...separate.sources, pin('4:1',id,'4:3')))]) assert.equal(accepts(bad), false)
 })
+
+test('an unrelated append retains the same input checks as a new draft during a scoped hold', () => {
+  const from = { ...plan, sources:[pin('1:1','1:2')] }
+  const output = { pageId:'3:1', frameIds:['3:2'] }
+  const frames = [{layers:[{id:'3:2'}, {id:'3:3',mainComponentId:'9:1'}]}]
+  const inputs = [{layers:[{id:'1:2'}, {id:'1:3'}]}]
+  const evidence = { data:{frames}, reference:{sources:inputs} }
+  const target = {...newPage, ...pins(pin('4:1','4:2')), effect:'append-draft-frames', appendTo:'5:1'}
+  const accepts = (edits,ids = []) => [
+    independentOfDraft(from, output, evidence, {...target,...edits}, ids),
+    independentOfPromotion(plan, ack, copies, {...target,...edits}, ids,
+      [{layers:[{id:'2:2',mainComponentId:'9:1'}]}])
+  ]
+  for (const fields of [{}, {sources:undefined,referenceId:null,reference:null,referenceHash:null}]) {
+    assert.deepEqual(accepts(fields),[true,true])
+  }
+  for (const fields of [{appendTo:'3:1'},{appendTo:'3:2'},{appendTo:'name'},{appendTo:undefined},
+    {effect:newPage.effect},{binding:{}},{sources:[]},{sources:undefined,referenceId:null},
+    pins(pin('4:1','3:3','4:2'))]) assert.deepEqual(accepts(fields),[false,false])
+  for (const dependency of ['3:2','3:3','9:1']) assert.deepEqual(accepts({},['4:2',dependency]),[false,false])
+  assert.equal(accepts({appendTo:'1:1'})[0],false)
+  assert.equal(accepts({appendTo:'2:1'})[1],false)
+})

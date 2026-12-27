@@ -1,9 +1,10 @@
 // Serialized into the bridge. Never use plugin data to choose pages to load.
 // A duplicate tag remains detectable even on a broken marker.
-export function roundStamps(figma, check, roundBaseIds, onGuard) {
+export function roundStamps(figma, check, roundBaseIds, onGuard, batches) {
   const stamps = []
   const id = value => typeof value === 'string' && value.length <= 512 && /^\d+:\d+$/.test(value)
-  if (roundBaseIds !== undefined) {
+  if (roundBaseIds !== undefined || batches?.length) {
+    roundBaseIds = roundBaseIds ?? []
     if (!Array.isArray(roundBaseIds) || roundBaseIds.length > 10000 ||
         !roundBaseIds.every(id) || new Set(roundBaseIds).size !== roundBaseIds.length) throw Error('invalid-task')
     return withBases()
@@ -12,7 +13,7 @@ export function roundStamps(figma, check, roundBaseIds, onGuard) {
   // Load without selecting, then capture all roots and stamps in one pass.
   async function withBases() {
     const pages = new Map(figma.root.children.map(p => [p.id, p]))
-    for (const target of roundBaseIds) {
+    for (const target of new Set([...roundBaseIds, ...(batches ?? []).map(b => b.pageId)])) {
       const page = pages.get(target)
       if (!page || page.removed || page.type !== 'PAGE') throw Error('index-changed')
       if (page.id !== figma.currentPage.id) await page.loadAsync()
@@ -38,6 +39,22 @@ export function roundStamps(figma, check, roundBaseIds, onGuard) {
       const children = nodes.map(n => ({ id: n.id, name: n.name, type: n.type }))
       return { kind: 'children', target, children }
     })
+    // Several operations can own distinct batches on one page. Only
+    // inspect keys supplied from the bound host's verified receipts.
+    for (const { pageId, operation } of batches ?? []) {
+      const page = live.get(pageId)
+      const value = key => check?.tags ? check.tags.read(page, key) : page.getPluginData?.(key)
+      if (value('creative-figma-operation-' + operation) !== operation) continue
+      const raw = value('creative-figma-completed-' + operation)
+      if (!raw || raw.length > 100000) continue
+      let marker
+      try { marker = JSON.parse(raw) } catch { continue }
+      if (marker?.operation !== operation || marker.pageId !== pageId || !Array.isArray(marker.members)) continue
+      const members = new Set(marker.members)
+      const order = page.children.filter(n => members.has(n.id)).map(n => n.id)
+      if ((remaining -= order.length) < 0) throw Error('payload-too-large')
+      bases.push({ kind:'batch', pageId, operation, marker, order })
+    }
     return bases.concat(roundStamps(figma, check))
   }
   for (const page of figma.root.children) {

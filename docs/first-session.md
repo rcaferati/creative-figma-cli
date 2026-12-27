@@ -42,14 +42,14 @@ creative-figma auth manual
 A scope lasts 60 minutes by default. Use `--minutes` with an integer from 1 to 1440. An expired scope stops automatic writes. `creative-figma auth revoke` returns to Manual. It cannot undo a write already issued. Use `creative-figma auth autonomous` to enable automatic writes across the workspace again. Selecting Scoped or re-enabling Autonomous requires one terminal confirmation of the new policy. Check the scope and expiry and enter the requested digest suffix and any challenge within 60 seconds. Keep policy changes under the operator's control. The CLI trusts processes running as the local account.
 
 - For a **file**, use the alphanumeric key from the Design file URL. Chrome checks the configured binding. On Desktop, supply the same `--background-key "$KEY"` when pairing and on `apply`.
-- For a **page**, use its ID from a verified index. A revision must target that page. A promotion may copy into that page from a different source. A drawing or promotion that creates a page falls outside this scope.
+- For a **page**, use its ID from a verified index. Revisions and recipe additions must target that page. A promotion may copy into that page from a different source. A drawing or promotion that creates a page falls outside this scope.
 - For a **session**, use the exact UUID of a running [author session](local.md#author-sessions), including an attached resident. A reader cannot write. A new attachment has a different UUID. Pass `--session "$SESSION"` on `apply` for each revision or promotion. Session limits still apply.
 
 Check [authorization recovery](recovery.md#authorization-recovery) if a policy change was interrupted.
 
 ## Prepare a first proposal
 
-Use a disposable Design file with room for a new page. The example assumes the file is named **My design**.
+Read the index in a disposable Design file and set `PAGE_ID` to the intended existing page. The example assumes the file is named **My design**.
 
 - **Desktop.** Complete [one-time setup](local.md#one-time-setup). Set `KEY` from the trusted file URL. A live `explore` automatically pairs a [resident](local.md#resident-bridge), a background worker that keeps the plugin connected after the CLI exits. Skip `pair` and `resident start` for this workflow. For a [new keyed connection](local.md#when-a-new-connection-is-needed), the CLI checks for the selected file in an inactive, unminimized main window. It can wait up to 30 seconds for foreground use or a busy menu. On `pairing-deferred`, nothing is queued.
 - **Chrome.** Follow the [separate profile instructions](browser.md#bind-one-file). The browser handles pairing in the background. Use the blank Last Light example in a disposable file. After applying the proposal and verifying it, [reopen and check the result](browser.md#recover-and-stop).
@@ -57,14 +57,14 @@ Use a disposable Design file with room for a new page. The example assumes the f
 Choose **one** starting point. These examples use Desktop with a trusted file key. For Chrome, omit `--background-key "$KEY"` throughout. For interactive Desktop pairing, omit the same option and have the operator enter the editor’s eight digits at the private terminal prompt within 60 seconds. Keep codes out of chat and logs.
 
 ```sh
-# Empty file with exactly one page
-creative-figma explore --title "My design" --page "Drafts" --blank --recipe last-light --background-key "$KEY"
+# Additional frames on the existing page
+creative-figma explore --title "My design" --destination "$PAGE_ID" --recipe last-light --background-key "$KEY"
 
 # Known top-level reference on the current page
-creative-figma explore --title "My design" --page "Drafts" --from-node "$REFERENCE_ID" --recipe ./poster.mjs --background-key "$KEY"
+creative-figma explore --title "My design" --destination "$PAGE_ID" --from-node "$REFERENCE_ID" --recipe ./poster.mjs --background-key "$KEY"
 ```
 
-The first command checks the index and binds the empty page. It creates no reference layer. The second captures the index and the named layer tree together. A missing reference, busy bridge, changed recipe or nonempty file in blank mode stops the proposal. For previously gathered evidence, the [explicit receipt path](explore.md#prepare-a-proposal) uses `--index` and `--reference` from the same reader without a pairing flag.
+The first command checks the index and binds the destination page by ID. It creates no reference layer. The second captures the index and the named layer tree together. A missing reference, busy bridge, changed recipe or nonempty file in blank mode stops the proposal. For previously gathered evidence, the [explicit receipt path](explore.md#prepare-a-proposal) uses `--index` and `--reference` from the same reader without a pairing flag.
 
 On Desktop, `creative-figma resident status` shows the managed worker and current exploration ID in `from`. Save the `plan.operation` returned for each round. The CLI reads pages by ID and leaves your active page, selection and viewport alone. Keep the document and plugin open. You can use other apps, tabs or Spaces after pairing. If the initial connection is blocked, follow [Desktop startup diagnostics](local.md#when-a-new-connection-is-needed).
 
@@ -113,7 +113,7 @@ A [revision](revise.md) or [promotion](promote.md) produces a new proposal. Appl
 | Read a layer or page | Use the exact `--title "My design" --file-key "$KEY"`. |
 | Prepare a local `revise` proposal | Use the reviewed operation, baseline and edit targets. Omit the key. |
 | `promote`, `apply`, `approve`, `review`, `revise --verify` or `reconcile` | Append the same `--background-key "$KEY"`. |
-| Start another live exploration | Use the same Desktop title and key with a new page and recipe. A matching managed resident keeps its pairing. [Hold the connection](local.md#preparing-the-next-recipe) while preparing another design. |
+| Start another live exploration | Use the same Desktop title and key with `--destination PAGE_ID` and a new recipe. A matching managed resident keeps its pairing. [Hold the connection](local.md#preparing-the-next-recipe) while preparing another design. |
 | Return to an earlier round | Run `creative-figma review --operation "$EARLIER_ID" --background-key "$KEY"` in the same private home. Use the new review for any revision. |
 
 The resident checks the current view during each task. Verification can [record a page change](local.md#verification-after-a-page-change) without moving the canvas. An interrupted write may already have taken effect. The keyed Desktop workflow can attempt automatic read-only reconciliation. Inspect the original ID and follow [recovery](recovery.md) for any remaining uncertainty. Never repeat a write to obtain a receipt.

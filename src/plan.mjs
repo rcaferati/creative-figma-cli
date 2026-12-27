@@ -90,25 +90,28 @@ export function recipe(path) {
   return { source, sha256: digest(bytes) }
 }
 
-export function validateExplore({ title, page, options = {} }) {
+export function validateExplore({ title, page, appendTo, options = {} }) {
   validate({ action: 'pair', target: { title } })
-  check(typeof page === 'string' && page.trim() === page && page.length > 0 && page.length <= 160 &&
+  if (appendTo !== undefined) {
+    check(typeof appendTo === 'string' && /^\d+:\d+$/.test(appendTo), 'invalid-destination')
+  }
+  if (appendTo === undefined || page !== undefined) check(typeof page === 'string' && page.trim() === page && page.length > 0 && page.length <= 160 &&
     !/[\x00-\x1f\x7f]/.test(page), 'invalid-page-name')
   check(options && Object.getPrototypeOf(options) === Object.prototype &&
     Buffer.byteLength(JSON.stringify(options)) < 65536, 'invalid-recipe-options')
 }
 
-function baselines({ base, binding }, { index, reference, blank, page, title, derive }) {
+function baselines({ base, binding }, { index, reference, blank, page, title, derive, appendTo }) {
   check(derive === undefined || (derive === true && !blank), 'invalid-reference-mode')
   const a = verifiedRead(base, index, ['index'])
   checkBinding(a.record.browser, binding)
   if (binding) check(a.record.titleHash === digest(title), 'unrelated-reference')
   let b = null
   let sources
-  if (blank) {
+  if (blank || (appendTo && reference === null)) {
     // An index describes only the current page's children. Multiple pages
     // can never establish a blank file, even if the active page is empty.
-    check(a.data.pages.length === 1 && !a.data.children.length, 'document-not-blank')
+    if (!appendTo) check(a.data.pages.length === 1 && !a.data.children.length, 'document-not-blank')
   } else {
     check(reference != null, 'missing-reference')
     b = verifiedRead(base, reference, ['layers', 'sources'])
@@ -134,13 +137,31 @@ function baselines({ base, binding }, { index, reference, blank, page, title, de
       }
     } else check(a.data.children.some(child => child.id === b.data.target), 'unrelated-reference')
   }
-  check(!a.data.pages.some(p => p.name === page), 'destination-exists')
+  if (appendTo) {
+    const target = a.data.pages.find(p => p.id === appendTo)
+    check(target && (page === undefined || page === target.name), 'invalid-destination')
+  } else check(!a.data.pages.some(p => p.name === page), 'destination-exists')
   // Pin the original read session and editor instance without requiring a
   // future read-only observer to reuse the original browser context.
   if (a.record.documentHash !== undefined) check(!binding && /^[0-9a-f]{64}$/.test(a.record.documentHash) &&
     a.record.titleHash === digest(title), 'unrelated-reference')
   return { documentHash:a.record.documentHash, index: a.data, reference: b?.data ?? null, sources,
     ...(binding && { readEvidenceHash: hash([a.record, b?.record ?? null]) }) }
+}
+
+// Resolve the exact input trees for a proposed extension during a scoped
+// hold. Reuse the checked read session and index, without staging the bridge.
+export function appendDependencies(base, plan) {
+  check(plan.action === 'explore' && plan.effect === 'append-draft-frames' && /^\d+:\d+$/.test(plan.appendTo) &&
+    plan.blank === undefined && !!(plan.binding || plan.documentHash), 'write-unresolved')
+  const data = baselines({ base, binding:plan.binding }, plan)
+  const { reference, sources } = data
+  check(plan.documentHash === data.documentHash && data.readEvidenceHash === plan.readEvidenceHash &&
+    hash(data.index) === plan.indexHash && equal(sources, plan.sources) &&
+    plan.referenceId === (sources?.[0].target ?? reference?.target ?? null) &&
+    (reference ? hash(reference) : null) === plan.referenceHash, 'write-unresolved')
+  const trees = reference === null ? [] : reference.kind === 'sources' ? reference.sources : [reference]
+  return trees.flatMap(tree => tree.layers.flatMap(n => n.mainComponentId ? [n.id, n.mainComponentId] : [n.id]))
 }
 
 export function preview(root, input, operation = randomUUID()) {
@@ -156,15 +177,16 @@ export function preview(root, input, operation = randomUUID()) {
   const recipeHash = recipe(input.recipe).sha256
   if (input.expectedRecipeHash !== undefined) check(input.expectedRecipeHash === recipeHash, 'recipe-changed')
   const plan = {
-    version: 1, action: 'explore', operation, title, page, index,
+    version: 1, action: 'explore', operation, title, index,
+    ...(input.appendTo ? { appendTo: input.appendTo, page: data.index.pages.find(p => p.id === input.appendTo).name } : { page }),
     ...(data.documentHash && { documentHash:data.documentHash }),
     ...(binding && { binding, readEvidenceHash: data.readEvidenceHash }),
-    ...(blank ? { blank: true, reference: null } : { reference }),
+    ...(blank ? { ...(input.appendTo ? {} : { blank:true }), reference:null } : { reference }),
     ...(input.derive && { derive: true }),
     ...(data.sources ? { sources: data.sources } : {}),
     referenceId: data.sources?.[0].target ?? data.reference?.target ?? null, indexHash: hash(data.index),
     referenceHash: blank ? null : hash(data.reference),
-    recipeHash, options, effect: 'create-one-new-draft-page',
+    recipeHash, options, effect: input.appendTo ? 'append-draft-frames' : 'create-one-new-draft-page',
     expiresAt: new Date(Date.now() + 15 * 60000).toISOString()
   }
   const parent = privateDir(join(base, 'operations'), true)
@@ -184,19 +206,20 @@ export function loadPlan(root, operation) {
     hash(plan) === digest, 'plan-changed')
   checkBinding(plan.binding, paths.binding)
   validateExplore(plan)
-  check(plan.blank === undefined ? uuid(plan.reference) :
-    plan.blank === true && plan.reference === null && plan.referenceId === null && plan.referenceHash === null,
+  check(!plan.appendTo || (plan.page && plan.effect === 'append-draft-frames'), 'plan-changed')
+  check(plan.reference !== null ? plan.blank === undefined && uuid(plan.reference) :
+    (plan.appendTo ? plan.blank === undefined : plan.blank === true) && plan.reference === null && plan.referenceId === null && plan.referenceHash === null,
   'plan-changed')
   const { index, reference, sources, readEvidenceHash, documentHash } = baselines(paths, plan)
   check(documentHash === plan.documentHash, 'document-mismatch')
   check(readEvidenceHash === plan.readEvidenceHash && hash(index) === plan.indexHash &&
-    equal(sources, plan.sources) && (plan.blank ||
+    equal(sources, plan.sources) && (plan.reference === null ||
     ((sources?.[0].target ?? reference.target) === plan.referenceId && hash(reference) === plan.referenceHash)),
   'reference-changed')
-  const registered = promotionHistory(paths, operation).registered
+  const { registered, copies } = promotionHistory(paths, operation)
   // Derived actions replace plan with their own proposal. Keep the verified
   // exploration's binding available when comparing later document rounds.
-  return { paths, dir, plan, digest, index, reference, registered, ...(documentHash && { documentHash }) }
+  return { paths, dir, plan, digest, index, reference, registered, copies, ...(documentHash && { documentHash }) }
 }
 
 // Both the journal entry and the independent observer's receipt must be
@@ -227,12 +250,12 @@ export function promotionReceipt(dir, plan, digest) {
   return report
 }
 
-// Only this exploration's verified promotions become eligible destinations.
-// Later exploration pages are checked separately by extendRounds.
+// This registry is local to one exploration. Other owners must prove
+// their own creation and append history in rounds.mjs.
 export function promotionHistory(paths, parentOperation) {
   const folder = join(paths.base, 'promotions')
-  const registered = [], unresolved = []
-  if (!existsSync(folder)) return { registered, unresolved }
+  const registered = [], unresolved = [], copies = []
+  if (!existsSync(folder)) return { registered, unresolved, copies }
   const entries = []
   for (const id of readdirSync(privateDir(folder)).filter(uuid)) {
     const dir = privateDir(join(folder, id))
@@ -247,14 +270,18 @@ export function promotionHistory(paths, parentOperation) {
       continue
     }
     const report = promotionReceipt(dir, plan, digest)
-    if (!plan.destination.create) continue
+    if (!plan.destination.create) {
+      copies.push({ operation:id, parentDigest:plan.parentDigest, destination:plan.destination,
+        children:report.copies.map(({ copy }, i) => ({ id:copy, name:plan.picks[i].name, type:'FRAME' })) })
+      continue
+    }
     entries.push({ prior: plan.registered, page: report.destination })
   }
   for (const entry of entries.sort((a, b) => a.prior.length - b.prior.length)) {
     check(hash(entry.prior) === hash(registered), 'invalid-promotion-history')
     registered.push({ id: entry.page.id, name: entry.page.name })
   }
-  return { registered, unresolved }
+  return { registered, unresolved, copies }
 }
 
 export function checkGrant(ctx, grant, transport) {

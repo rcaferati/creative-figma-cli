@@ -12,13 +12,14 @@ import { derivationSummary } from './derive-proof.mjs'
 import { derivationReview } from './derivation-history.mjs'
 import { resolveReturned } from './non-execution.mjs'
 import { dispatch } from './one-shot.mjs'
-import { inspect, viewportBaseline } from './journal.mjs'
+import { inspect, viewportBaseline, prepareHistory, observedHistory } from './journal.mjs'
 import { creation } from './drafts.mjs'
 import { checkPrepared, writeAttempt } from './write-attempt.mjs'
 import { verifyDrafts } from './verify-drafts.mjs'
-import { describeLayout } from './layout-plan.mjs'
+import { describeLayout, layoutEligibility, layoutProperties } from './layout-plan.mjs'
 import { comparisonHTML, assignmentStates } from './layout-report.mjs'
-import { assertDecodable, sameRaster } from './pixel-diff.mjs'
+import { assertDecodable } from './pixel-diff.mjs'
+import { protectedInk } from './verify-copy.mjs'
 import { compare, compareObservation, evidence, restore, save } from './revision-evidence.mjs'
 
 const hash = data => digest(JSON.stringify(data))
@@ -47,7 +48,7 @@ export function baseline(root, from, name) {
   const { data, pngs } = verifyDrafts(request, result)
   check(data.pageName === ctx.plan.page && equal(data.order, order), 'invalid-review')
   if (ctx.plan.derive) {
-    const { proof } = derivationReview(ctx, draft, data, { derivedAfter: receipt.derivedAfter })
+    const { proof } = derivationReview(ctx, draft, data, { derivedAfter: receipt.derivedAfter, pngs })
     check(equal(JSON.parse(get('derivation.json')), proof) &&
       equal(receipt.derivations, derivationSummary(proof)), 'review-changed')
   }
@@ -123,9 +124,10 @@ export function editable({ id: frame, layers }) {
   const result = []
   for (const layer of layers) {
     const { id, name, type } = layer
-    if (id === frame || type === 'FRAME') continue
+    if (id === frame) continue
     const { editable: properties } = editEligibility(frame, index, layer)
-    if (properties.length) result.push({ id, name, properties })
+    const { editable: layout } = layoutEligibility(frame, index, layer)
+    if (properties.length || layout.length) result.push({ id, name, properties, layout })
   }
   return result
 }
@@ -158,12 +160,13 @@ export function previewRevision(root, input) {
   if (batch) check(Object.keys(input).every(k => ['from','baseline','edits'].includes(k)), 'unexpected-options')
   const { frame, node, property, value } = input
   const edit = batch ? describeLayout(base, input.edits, describe) :
-    ['x', 'y', 'width'].includes(property) ? describeLayout(base, [{ frame, node, property, value }], describe) :
+    layoutProperties.includes(property) ? describeLayout(base, [{ frame, node, property, value }], describe) :
       describe(base, input)
   const { title, page, referenceId, binding } = base.ctx.plan
   const plan = { action: 'revise', version: 1, operation: randomUUID(), parentOperation: from,
     ...(binding && { binding }),
     parentDigest: base.ctx.digest, baseline: name, reviewHash: base.reviewHash, title, page, referenceId,
+    ...(base.ctx.plan.appendTo && { appendTo: base.ctx.plan.appendTo }),
     ...(base.ctx.plan.derive && { derive: true }),
     ...(base.ctx.plan.sources && { sources: base.ctx.plan.sources }),
     pageId: base.request.pageId, order: base.data.order,
@@ -193,12 +196,12 @@ export function loadRevision(root, operation) {
     : describe(base, plan.edit)
   check(plan.parentDigest === base.ctx.digest && plan.reviewHash === base.reviewHash &&
     parent.title === plan.title && parent.page === plan.page && parent.referenceId === plan.referenceId &&
-    parent.derive === plan.derive && equal(parent.sources, plan.sources) &&
+    parent.appendTo === plan.appendTo && parent.derive === plan.derive && equal(parent.sources, plan.sources) &&
     plan.pageId === base.request.pageId && equal(base.data.order, plan.order) &&
     plan.effect === (batch ? 'set-coordinated-properties' : 'set-one-property') &&
     equal(plan.edit, described), 'plan-changed')
   return { ...base.ctx, dir, plan, digest, request: base.request, reviewed: base.data,
-    ...(batch && { reviewedPngs: base.pngs }) }
+    reviewedPngs: base.pngs }
 }
 
 function prepare(ctx, result, persist = true) {
@@ -206,16 +209,20 @@ function prepare(ctx, result, persist = true) {
   const { edit } = ctx.plan
   const targets = new Set()
   if (Array.isArray(edit)) {
-    // A coordinated correction depends on the exact composition reviewed.
-    check(equal(sample.data, ctx.reviewed) && sameRaster(sample.pngs, ctx.reviewedPngs), 'stale-target')
+    protectedInk(ctx.reviewed, sample.data, ctx.reviewedPngs, sample.pngs, 'stale-target')
     for (const item of edit) targets.add(item.frame)
   } else {
     const { frame, node } = edit
-    check(equal(dependencies(sample.data, frame, node), dependencies(ctx.reviewed, frame, node)), 'stale-target')
+    if (!equal(dependencies(sample.data, frame, node), dependencies(ctx.reviewed, frame, node))) {
+      protectedInk(ctx.reviewed, sample.data, ctx.reviewedPngs, sample.pngs, 'stale-target')
+    }
     targets.add(frame)
   }
   try { for (const id of targets) assertDecodable(sample.pngs[ctx.request.frameIds.indexOf(id)]) }
-  catch { throw new Error('unsupported-before-render') }
+  catch (error) {
+    if (error.code === 'render-limit' || error.code === 'render-unavailable') throw error
+    throw new Error('unsupported-before-render')
+  }
   if (persist) return save(join(ctx.dir, 'before'), sample)
 }
 
@@ -245,10 +252,11 @@ export async function verifyRevision(root, operation, runtime, prior = viewportB
   const ctx = loadRevision(root, operation)
   check(existsSync(join(ctx.dir, 'issued.json')), 'revision-not-issued')
   const before = restore(ctx)
+  prepareHistory(ctx, prior)
   const result = await dispatch(ctx, { ...runtime, request: ctx.request,
     grant: undefined, prepare: undefined, source: undefined })
   if (ctx.plan.binding) checkBinding(ready(root).binding, ctx.plan.binding)
-  const after = evidence(ctx, result)
+  const after = observedHistory(ctx, evidence(ctx, result))
   const directory = join(ctx.dir, 'after-' + randomUUID())
   const afterHash = save(directory, after)
   if (existsSync(join(ctx.dir, 'refusal.json'))) return resolveReturned(ctx, basename(directory))
@@ -271,15 +279,22 @@ export async function verifyRevision(root, operation, runtime, prior = viewportB
     once(directory, 'comparison.html', Buffer.from(html))
     changes.comparisonHash = digest(html)
   }
+  const matched = equal(before.data, ctx.reviewed)
+  let roundedReviewInk
+  if (!matched && (Array.isArray(edit) || !equal(dependencies(before.data, edit.frame, edit.node),
+    dependencies(ctx.reviewed, edit.frame, edit.node)))) {
+    roundedReviewInk = protectedInk(ctx.reviewed, before.data, ctx.reviewedPngs, before.pngs, 'stale-target')
+  }
   const visible = changes.comparisons?.map(c => c.pixels.changedPixels) ?? [changes.pixels.changedPixels]
   const rendering = visible.every(Boolean) ? 'changed' : visible.some(Boolean) ? 'partly-unchanged' : 'unchanged'
   const report = { status: 'verified', operation, at: stamp(), directory, afterHash,
     execution: 'confirmed', rendering,
+    ...(after.history && { verifiedHistory:after.history.steps }),
     ...(ctx.plan.binding && { binding: ctx.plan.binding, browserObservation: browserObservation(ctx) }),
     parentOperation: ctx.plan.parentOperation, pageId: ctx.plan.pageId,
     ...(Array.isArray(edit) ? { digest: ctx.digest } : { frame: edit.frame }),
     beforeDirectory: join(ctx.dir, 'before'), acknowledged: existsSync(join(ctx.dir, 'changed.json')),
-    matchedOriginalReview: equal(before.data, ctx.reviewed), ...changes }
+    matchedOriginalReview: matched || !!roundedReviewInk, ...(roundedReviewInk && { roundedReviewInk }), ...changes }
   once(directory, 'verified.json', report)
   return report
 }

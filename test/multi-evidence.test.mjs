@@ -53,7 +53,7 @@ test('each source requires its own matching layers and native PNG in the pinned 
   assert.throws(() => comparePromotion(ctx, before, after), /protected-state-changed/)
 })
 
-test('an off-page reference cannot become a promotion destination', async () => {
+test('a destination on a reference page must show the pinned frame in its original position', async () => {
   const { ctx, result } = await setup()
   const { id, name } = ctx.index.pages[1]
   const destination = { id, name, stamp: '', tags: [], draft: null }

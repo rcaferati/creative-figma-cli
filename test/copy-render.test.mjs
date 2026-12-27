@@ -6,9 +6,9 @@ import { crc32, deflateSync } from 'node:zlib'
 import { digest } from '../src/local.mjs'
 import { once } from '../src/plan.mjs'
 import { pixelDiff } from '../src/pixel-diff.mjs'
-import { comparePromotion, hash, roundedSourceInk } from '../src/promotion-evidence.mjs'
+import { checkSelection, comparePromotion, hash, renderProof, roundedSourceInk } from '../src/promotion-evidence.mjs'
 import { compareObservation, recordWriterView, save } from '../src/revision-evidence.mjs'
-import { verifyRenderedCopy } from '../src/verify-copy.mjs'
+import { verifyCopy, verifyRenderedCopy } from '../src/verify-copy.mjs'
 import { temporaryHome } from './support/home.mjs'
 
 function chunk(name, payload) {
@@ -86,8 +86,8 @@ test('the absolute limit still applies when the frame could allow more than 64 c
 const picks = [{ source: '1:1' }]
 const step = 2 ** -13 // One float32 step at x=1024
 
-for (const resident of [false, true]) {
-  test('promotion rechecks bound source ink to the original permit across views, resident=' + resident, t => {
+for (const resident of [false, true]) for (const drift of [false,true]) {
+  test(`promotion rechecks source ink across views, resident=${resident}, preflight drift=${drift}`, t => {
     const { root: dir, cleanup } = temporaryHome('cf-ink-')
     t.after(cleanup)
     const operation = randomUUID(), parentOperation = randomUUID()
@@ -106,8 +106,15 @@ for (const resident of [false, true]) {
           absoluteRenderBounds: { x: 1024, y: 0, width: 32, height: 16 } }
       ] }
     }
-    const before = { scope, data: { frames: [frame(1)] }, pngs: [image], reference: null }
+    const before = { scope, data: { pageId:plan.pageId, order:['1:1'], frames: [frame(1)] }, pngs: [image], reference: null }
+    plan.order = before.data.order
+    plan.registered = []
     const ctx = { dir, plan, index, registered: [], request: { frameIds: ['1:1'] }, approved: before }
+    const approved = structuredClone(before.data)
+    const original = approved.frames[0]
+    if (drift) original.layers[1].absoluteRenderBounds.x -= step
+    plan.picks[0].layerHash = hash(original)
+    ctx.approved = { ...before, data: approved }
     once(dir, 'issued.json', { operation, documentResident: resident, before: save(join(dir, 'before'), before) })
     const destination = { id: '2:0', name: 'Canon', stamp: operation, tags: [{ id: '2:1', operation, source: '1:1' }],
       draft: { pageId: '2:0', pageName: 'Canon', order: ['2:1'], frames: [{ ...frame(2), png: image.toString('base64') }] } }
@@ -121,7 +128,7 @@ for (const resident of [false, true]) {
       (a, b) => comparePromotion(ctx, a, b))
     once(directory, 'verified.json', { operation, parentOperation, directory, afterHash, status: 'verified', ...observe() })
     const ink = sample.data.frames[0].layers[1].absoluteRenderBounds
-    for (const zoom of [1, 2]) {
+    if (!drift) for (const zoom of [1, 2]) {
       sample.scope.view = { ...view, zoom }
       ink.x = 1024 + step
       assert.deepEqual(observe(baseline).roundedSourceInk, ['1:2'])
@@ -134,6 +141,26 @@ for (const resident of [false, true]) {
       layer.id = '2:2'
       assert.equal(observe(baseline).roundedSourceInk, undefined)
     }
+    if (!drift) return
+    // The approved tree can also predate the first live observation.
+    // Preserve its original hash and independently reconstruct both reads.
+    sample.scope.view = view
+    assert.deepEqual(checkSelection(ctx, before), ['1:2'])
+    assert.deepEqual(observe().roundedSourceInk, ['1:2'])
+    const second = 'after-' + randomUUID()
+    const pair = [{ receipt:baseline, afterHash }, {receipt:second, afterHash:save(join(dir,second),sample)}]
+    const audit = () => renderProof(dir, plan, ack, scope, pair)
+    assert.throws(audit)
+    once(dir, 'approved-1.json', original)
+    assert.deepEqual(audit().roundedSourceInk, ['1:2'])
+    ink.x += step
+    assert.throws(() => observe(), /stale-source/)
+    ink.x -= step
+    assert.throws(() => checkSelection(ctx, {...before, pngs:[png([[5]],400)]}), /stale-source/)
+    original.layers[1].opacity = .8
+    assert.throws(() => checkSelection(ctx, before), /stale-source/)
+    plan.picks[0].layerHash = hash(original)
+    assert.throws(audit, /stale-source/)
   })
 }
 
@@ -239,4 +266,60 @@ test('high-coordinate source ink can round by one float32 step only with matchin
     change(altered.frames[0].layers[3])
     assert.throws(() => roundedSourceInk(original, altered, picks), /protected-state-changed/)
   }
+})
+
+// A painted edge misses both the frame and child interval proofs. The
+// opposite edge agrees exactly relative to its reconstructed origin.
+function labelPair(changes = []) {
+  const args = inputs(changes, { x: 23000 })
+  const local = Math.fround(490.55)
+  for (const [i, frame] of args.slice(0,2).entries()) {
+    const root = frame.layers[0]
+    const flat = { visible:true, opacity:1, isMask:false, effects:[], rotation:0 }
+    const transform = (x,y) => [[1,0,x],[0,1,y]]
+    Object.assign(root, flat, { width:1000, height:400, relativeTransform:transform(root.x,0),
+      absoluteBoundingBox:{x:root.x,y:0,width:1000,height:400} })
+    const x = Math.fround(root.x + local)
+    const start = i ? x + 1 : 491.548583984375
+    frame.layers.push({ ...flat, type:'TEXT', id:(i+1)+':2', parentId:root.id, x:local, y:40,
+      characters:'8', fontSize:14, hasMissingFont:false, width:20, height:20,
+      relativeTransform:transform(local,40),
+      absoluteBoundingBox:{x,y:40,width:20,height:20},
+      absoluteRenderBounds:{x:start,y:42,width:x+18-start,height:16} })
+  }
+  return args
+}
+
+test('an ambiguous translated edge requires an independent, exact local crop and a valid whole export', () => {
+  const args = labelPair([[1]])
+  assert.throws(() => verifyCopy(...args), /copy-bounds-mismatch/)
+  const result = verifyRenderedCopy(...args)
+  assert.deepEqual(result.paintReview, ['1:2'])
+  assert.equal(result.pixels.changedPixels, 1)
+  assert.equal(result.pixels.renderEvidence.classification, 'bounded-edge')
+  // Even a single otherwise admissible pixel in the crop vetoes it.
+  assert.throws(() => verifyRenderedCopy(...labelPair([[46]])), /render-difference/)
+  assert.throws(() => verifyRenderedCopy(...labelPair([[39]])), /render-difference/)
+  assert.throws(() => verifyRenderedCopy(...labelPair([[1],[2],[3]])), /copy-pixels-mismatch/)
+})
+
+test('matching exports cannot rescue structural edits or untrustworthy evidence', () => {
+  for (const change of [
+    n => { n.characters='9' }, n => { n.fontSize+=0.001 }, n => { n.x+=0.001 },
+    n => { n.relativeTransform[0][2]+=0.0001 }, n => { n.absoluteBoundingBox.x+=1/512 },
+    n => { n.absoluteRenderBounds.x+=1/512 }, n => { n.absoluteRenderBounds.y+=1e-7 },
+    n => { n.absoluteRenderBounds.width+=1/512 }, n => { n.absoluteRenderBounds.x+=1e-8 }
+  ]) {
+    const args = labelPair()
+    change(args[1].layers[1])
+    assert.throws(() => verifyRenderedCopy(...args), /copy-/,String(change))
+  }
+  for (const key of ['visible','isMask','hasMissingFont','opacity']) {
+    const args = labelPair()
+    for (const f of args.slice(0,2)) f.layers[1][key] = key === 'opacity' ? 0 : !f.layers[1][key]
+    assert.throws(() => verifyRenderedCopy(...args), /copy-bounds-mismatch/)
+  }
+  const corrupt = labelPair()
+  corrupt[3][corrupt[3].length-1] ^= 1
+  assert.throws(() => verifyRenderedCopy(...corrupt), /render-unavailable/)
 })

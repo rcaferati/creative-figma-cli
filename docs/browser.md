@@ -85,7 +85,7 @@ With a verified exploration in the bound file, opt into a document resident for 
 ```sh
 creative-figma resident start --from "$ID" --document
 # Save the returned resident UUID as RESIDENT. Check documentResident and browserVerified.
-creative-figma explore --title "$TITLE" --page "Second direction" --sources "$SOURCE" --recipe ./second.mjs
+creative-figma explore --title "$TITLE" --destination "$PAGE_ID" --sources "$SOURCE" --recipe ./second.mjs
 # Set SECOND to plan.operation. In Manual mode the operator uses approve.
 creative-figma apply --operation "$SECOND" --recipe ./second.mjs
 creative-figma review --operation "$ID"

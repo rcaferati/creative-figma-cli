@@ -1,3 +1,5 @@
+import { editValue } from './layout-plan.mjs'
+
 // Reuse the ordered wire acknowledgment for live and journal checks.
 export function expectedRevision(edit) {
   const ack = ({ node, property, value }) => ({ node, property, value })
@@ -12,8 +14,8 @@ export function assignmentStates(edits, data) {
     const layer = byId.get(node)
     const same = layer?.type === type && path[0] === node && path.at(-1) === frame &&
       path.slice(1).every((id, i) => byId.get(path[i])?.parentId === id)
-    const state = !same ? 'ambiguous' : layer[property] === value ? 'applied' :
-      layer[property] === before ? 'untouched' : 'ambiguous'
+    const state = !same ? 'ambiguous' : editValue(layer, property) === value ? 'applied' :
+      editValue(layer, property) === before ? 'untouched' : 'ambiguous'
     return { frame, node, property, state }
   })
 }

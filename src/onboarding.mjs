@@ -28,7 +28,17 @@ export function onboarding(platform = process.platform) {
     version: 1,
     principle: 'Maximize expressive freedom. Minimize uncertainty about the consequences of actions.',
     skill: cli + ' skill',
-    editing: 'Revise or promote a verified draft while it is open. Use the reviewed IDs. ' + preserveView,
+    editing: 'Edit the existing design first. Add frames to its page by ID. Create a separate page only when requested. Never rebuild a blocked edit. ' + preserveView,
+    continueWork: {
+      inspect: cli + ' context --operation ID',
+      focus: cli + ' focus --operation ID --node NODE',
+      edit: cli + ' revise --from ID --baseline review-UUID --edits-file changes.json',
+      afterRevision: 'Use context on the revision. Review its parentOperation and take the fresh baseline before the next edit.',
+      refresh: cli + ' review --operation PARENT_ID' + pin,
+      add: cli + ' explore --title "My design" --destination PAGE_ID --recipe FILE' + pin,
+      copy: cli + ' promote --from ID --baseline review-UUID --frame FRAME_ID --destination PAGE_ID' + pin,
+      destination: 'Read the file index or use the verified context pageId. Never infer a target from focus or create a fallback page.'
+    },
     authorization: { default: defaultMode, status: cli + ' auth status', verification: 'automatic',
       autonomous: 'Apply verified proposals in this configured workspace without per-write prompts.',
       scoped: 'Apply only within the configured file, existing page or author session until expiry.',
@@ -58,11 +68,12 @@ export function onboarding(platform = process.platform) {
         effect: 'Choose a separate absolute CREATIVE_FIGMA_HOME on a local drive. Setup opens dedicated Chrome. Sign in personally, open the exact Design file, then bind by key and leave the editor in the background.' }
         : { actor: 'operator', command: cli + ' setup --title "My design"',
         effect: 'Prepare the local bridge and verify the connection. If the bridge is missing, setup may bring Figma forward to import it. Use setup --manual to skip the file picker.' },
-      { actor: 'agent', command: cli + ' explore --title "My design" --page "Drafts" --blank --recipe last-light' + pin,
-        alternative: cli + ' explore --title "My design" --page "Drafts" --from-node NODE_ID --recipe last-light' + pin,
-        derive: cli + ' explore --title "My design" --page "Drafts" --derive --sources ID,ID --recipe stack-sources' + pin,
-        sources: cli + ' explore --title "My design" --page "Drafts" --sources ID,ID --recipe FILE' + pin,
-        effect: 'Capture read-only evidence for a blank file, one top-level reference or an ordered set of up to 16 sources. Save a local proposal.' },
+      { actor: 'agent', command: cli + ' explore --title "My design" --destination PAGE_ID --recipe last-light' + pin,
+        separatePage: cli + ' explore --title "My design" --page "Drafts" --blank --recipe last-light' + pin,
+        alternative: cli + ' explore --title "My design" --destination PAGE_ID --from-node NODE_ID --recipe last-light' + pin,
+        derive: cli + ' explore --title "My design" --destination PAGE_ID --derive --sources ID,ID --recipe stack-sources' + pin,
+        sources: cli + ' explore --title "My design" --destination PAGE_ID --sources ID,ID --recipe FILE' + pin,
+        effect: 'Add frames on an existing page. Use the page ID from the file index. Attach references when helpful. Save a local proposal.' },
       { actor: 'agent', command: cli + ' apply --operation ID --recipe last-light' + pin,
         effect: 'Follow the proposal’s next step. Check the live target, authorize one exact operation under the current policy and independently verify it. Omit --recipe for revision and promotion.' },
       { actor: 'agent', command: cli + ' context --operation ID',
@@ -151,7 +162,10 @@ export function hint(code) {
     case 'invalid-reference-mode':
     case 'recipe-required':
     case 'invalid-arguments': return 'creative-figma guide'
-    case 'document-not-blank': return 'Choose a top-level reference with --from-node or use an empty single-page file.'
+    case 'invalid-destination':
+    case 'invalid-page-name':
+    case 'destination-exists':
+    case 'document-not-blank': return 'Check the file index. For additions use --destination PAGE_ID. For an existing draft use context and revise. Never create a fallback page.'
     case 'invalid-source-list': return 'Choose 1 to 16 distinct node IDs in order, separated by commas.'
     case 'invalid-focus-source': return 'Choose exactly one verified --operation ID or --receipt ID.'
     case 'invalid-focus-range': return 'Use --depth 0 through 4, --limit 1 through 100 and --offset from the previous nextOffset.'

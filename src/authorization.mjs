@@ -68,6 +68,7 @@ export function authorizationStatus(root) {
 
 function allowedPage(plan, id) {
   if (!id) return true
+  if (plan.action === 'explore') return plan.appendTo === id
   if (plan.action === 'revise') return plan.pageId === id
   return plan.action === 'promote' && plan.destination?.create === false && plan.destination.id === id
 }

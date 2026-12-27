@@ -20,6 +20,30 @@ These commands read the local journal in the same private home that ran the oper
 
 The journal checks local records and evidence. It cannot tell you whether the document changed after the observation. A missing home means an empty history. Check the home before concluding an operation never ran.
 
+### Understanding the evidence
+
+Read `outcomes.classification` alongside the status, restriction and next action. The classification explains the evidence and grants no authority.
+
+| Classification | Meaning |
+| --- | --- |
+| `verified` | The applicable checks passed. See the receipt for what was examined. |
+| `verified-with-variance` | The proof accounts for a measured difference such as a rounded painted edge or a bounded pixel difference. |
+| `mismatch` | The observer found a concrete discrepancy such as edited text, a reused layer ID or a confirmed render conflict. Inspect the affected work. |
+| `insufficient-evidence` | The available observation cannot establish equivalence. This includes ambiguous bounds and unavailable reads. An older receipt may still be valid. |
+| `not-applicable` | There was no executed write to verify. |
+
+The verifier compares layer identities, editable values, styles and local transforms before it checks the computed bounds of a copy. It reconstructs positions from the hierarchy. Where rounding could explain a difference, the verifier can compare bounded regions from independently captured exports. A small difference on an opaque, high-contrast edge requires corroborating geometry. Missing evidence, clipped samples, clusters of changed pixels, and changes to protected artwork cannot pass this check.
+
+Large images use a streaming decoder above 8 MiB of decoded scanlines. The per-image safety limits are 12 MiB encoded, 256 MiB of decoded scanlines and 65,536 pixels per axis. A crop check can examine up to 64 regions totaling 1,048,576 pixels. A full promotion still checks the whole export.
+
+- `render-limit` means an image exceeded a processing limit.
+- `render-unavailable` means the observer could not establish a valid visual comparison.
+- `render-difference` means the observed pixels disagreed beyond the permitted edge variation.
+
+A disputed, acknowledged native derivation automatically gets a second read when the structural evidence permits isolation. Preserve both observations. Use `reconcile` on the original operation for a fresh check. Never repeat the creation.
+
+An unreadable or ambiguous journal can lack this field. Preserve all evidence. A missing classification never clears a hold. Never retry a write to resolve a verification issue.
+
 | Status | What to do |
 | --- | --- |
 | `prepared` | No write attempt has started. A live check or approval prompt can still be in progress. Check the active process and original expiry before proceeding. |
@@ -67,7 +91,13 @@ An unavailable observer can leave an earlier valid receipt in force. Look for `o
 
 Inspect the outcomes for execution, structure, rendering, protection, the latest observation and the restriction on further work. A recovered interruption remains in history. The current verdict takes precedence. A later verified revision can have a localized conflict when a fresh read proves a change inside the draft and still matches every protected reference, unaffected frame, layer identity and parent. A new proposal must prove independence. An unknown outcome, an incomplete first verification or conflicting protected evidence keeps the file on hold.
 
-The observer accepts a continuous sequence of verified appends to one destination across different drafts in the same bound file. The old destination must exactly match the next starting state, including tags, native layers and pixels. A gap, a foreign edit or an unverified append breaks the chain. An older operation can direct you to its latest successor without rerunning the old write. An unrelated page title can change between sessions on a bound file. The page IDs, order and names of dependencies stay pinned.
+The observer accepts a continuous sequence of verified appends to one destination across different drafts in the same bound file. The old destination must match the next starting state under the same protected paint checks, including tags, native layers and pixels. A gap, a foreign edit or an unverified append breaks the chain. An older operation can direct you to its latest successor without rerunning the old write. An unrelated page title can change between sessions on a bound file. The page IDs, order and names of dependencies stay pinned.
+
+## Rechecking a shared page
+
+The first independent check still requires the entire protected state. During a later read, a verified addition or an edit to a different batch can explain why the page changed. The CLI checks file identity, the order of operations, each starting capture, and the live roots against their receipts. Appended batches need matching completion markers. A new batch on an approval page must also reproduce its native layers and exported pixels.
+
+A successful check keeps the original receipt, saves the current observation in the private journal and lists the intervening receipts in `verifiedHistory`. A gap, changed membership or unexplained edit prevents that explanation. Reconcile the original operation to check an older hold. A failed first verification still needs direct proof of the original effect.
 
 ## Checking an earlier edit
 
@@ -76,6 +106,12 @@ Suppose two approved revisions moved a label first to x = 2 and then to x = 3. C
 The same check covers successive promotions from the same draft to the same destination. Each verified result must match the next starting capture, including layers, renders, references and prior copies. The active page, selection and camera may differ between independently verified operations.
 
 An older CLI may already have recorded a mismatch. Check `status` and follow the successor command if one is shown. A fresh successful check of the linked result can clear that hold. `inspect` keeps the original `latestAttempt` and identifies the successful check in `resolvedBy`. Missing evidence, unrelated writes and unexplained changes cannot clear a hold.
+
+## Continuing on a shared page
+
+Keep the existing page ID when adding frames or promoting to a shared destination. The CLI checks the document binding, the creator's receipt, each batch marker and the order of subsequent verified copies. It can follow work from several independent drafts. A page name alone cannot establish that history. Missing receipts, substituted roots and reordered copies stop the operation.
+
+For an append, the original sibling trees and order stay pinned to the permit. When an eligible shape's computed paint bounds differ slightly, verification requires unchanged editable data and matching independently captured pixels. If an export is unavailable, exact tree comparison still works. Older permits keep their original checks. A lost reply always calls for a read-only check of the existing operation.
 
 ## Render review
 
@@ -159,3 +195,30 @@ If `authorization-busy` persists after a crash, keep automatic work paused. Afte
 For a confirmed creation with a small discrepancy confined to translated painted bounds, the CLI can make a second independent read. Both captures must agree in full. The journal checks both hashes and reconstructs the derivation against its original sources. Exact structure and a localized paint discrepancy result in `created-unverified` with `restriction: affected-designs`. That page and its inputs cannot be used for further work until the discrepancy is resolved. The page can establish its place in the document history. It cannot stand in for a verified draft.
 
 Other proposals must prove independence and still pass their usual live checks. Unknown execution, changing observations, missing evidence, incorrect layout, altered paths or changed styles keep the document hold. Use read-only reconciliation for the existing operation. Never repeat creation to clear a hold.
+
+### What a painted edge can prove
+
+An absolute render rectangle measures where pixels fall. A text layer’s content, font, size, local transform and parent are independently checked editable properties. A render cannot override a difference in those properties.
+
+For pinned references, the CLI can retain a scale-one export before issuing a permit. A later shape paint measurement can qualify for the same rounding check as a protected sibling only if the original tree and fresh export prove it. The journal keeps the original digest and records the changed bounds. Missing image evidence requires exact tree equality. Changing a name, path, style or layout still fails even if the pixels look identical.
+
+For a translated copy, the verifier checks both painted edges in the same coordinate system. It can reconstruct each child origin from its parent and compare the two possible rounding intervals relative to those origins. The source and destination may round opposite edges in opposite directions.
+
+A rotated child can use its unchanged rigid transform when all four projected corners independently explain both layout boxes. For a translated native derivation, the edges of a filled rectangle, ellipse or vector can round separately. This check requires a proven layout origin on both sides, no strokes, effects or mask, and two pairs of rounding intervals consistent with the editable size. At least one far edge must round directly from that size. The residual must be below one step, with the step capped at 1/256 px. A changed path, transform or style still fails.
+
+A narrower visual check applies only when an edge remains ambiguous. At least one edge on the affected axis must still agree, the residual and span must each be smaller than one float32 step, and the step cannot exceed 1/256 px. Both independent exports must agree exactly across the layout and painted bounds plus a two-pixel margin. Blank, out-of-frame and unsupported samples do not count. Promotions still require their ordinary whole-frame comparison. Derived copies require an earlier verified, non-derived source in the same bound document with the exact pinned subtree. A successful visual check records the affected source IDs in `paintReview`.
+
+An older pair of observations can show `disputedBounds: 0` after an upgrade. That means the saved measurements now agree. Only a fresh read-only reconciliation of the original operation can clear the hold. A recovered draft remains separate from promotion.
+
+### Testing the verifier offline
+
+From a source checkout with the locked dependencies installed, run the following commands.
+
+```sh
+npm run --silent test:verifier
+npm run --silent test:verifier -- --seed 0x5eedc0de --cases 100000
+```
+
+The generator uses the seed and case index to build related native trees. It measures fractional children independently at positive and negative canvas locations near powers of two. Checks include identity, direct and inverse translations, a second route to the same destination, native derivation, selected shape rereads, rigid rotations and isolated pixel changes. Up to 4,096 scenarios also exercise selection, previous entries, promotion and paired verification. The workflow tests in the main suite exercise revisions, lost replies and journal validation. The generator constructs the expected outcome before the verifier sees the data.
+
+The JSON report counts individual checks. `falseRefusalRate` divides rejected valid checks by all valid checks. `missedMutationRate` divides accepted alterations by the alterations tested. A rejected control invalidates that mutation trial. The command fails on either kind of error, invalid controls or a crash. Reuse the seed and case count to reproduce the examples. These rates describe this generated distribution only. The suite has no connection to a live editor or private journal.

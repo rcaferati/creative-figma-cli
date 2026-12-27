@@ -55,9 +55,11 @@ export function codeFromEditor(role, signal) {
 }
 
 export async function prepareExplore(root, values, runtime) {
-  const { title, page, index, reference, blank, 'from-node': node, sources } = values
+  const { title, page, destination: appendTo, index, reference, blank, 'from-node': node, sources } = values
   const explicit = index !== undefined || reference !== undefined
-  check(Number(explicit) + Number(blank === true) + Number(node !== undefined) + Number(sources !== undefined) === 1 &&
+  const withoutSource = appendTo !== undefined && !explicit && node === undefined && sources === undefined
+  check(!(appendTo !== undefined && (page !== undefined || blank)), 'invalid-destination')
+  check(Number(explicit) + Number(blank === true || withoutSource) + Number(node !== undefined) + Number(sources !== undefined) === 1 &&
     (!explicit || (index && reference)), 'invalid-reference-mode')
   check(values.recipe !== 'stack-sources' || values.derive, 'invalid-reference-mode')
   check(!values.derive || values.recipe !== 'last-light', 'invalid-reference-mode')
@@ -65,7 +67,7 @@ export async function prepareExplore(root, values, runtime) {
   try { options = JSON.parse(values.options ?? '{}') } catch { throw new Error('invalid-recipe-options') }
   check(values.derive === undefined || (values.derive === true && (explicit || sources !== undefined)),
     'invalid-reference-mode')
-  const input = { title, page, options, recipe: resolveRecipe(values.recipe), ...(values.derive && { derive: true }) }
+  const input = { title, page, ...(appendTo !== undefined && { appendTo }), options, recipe: resolveRecipe(values.recipe), ...(values.derive && { derive: true }) }
   validateExplore(input)
   if (explicit) return preview(root, { ...input, index, reference })
 
@@ -122,7 +124,7 @@ export async function exploreCommand([action, ...args]) {
     : promoting ? ['from', 'baseline', 'frame', 'new-page', 'destination', 'apply', 'status']
     : revising ? ['from', 'baseline', 'frame', 'node', 'property', 'value', 'edits', 'edits-file', 'apply', 'verify']
     : reviewing || reconciling || action === 'inspect' || action === 'context' ? ['operation']
-    : ['title', 'page', 'index', 'reference', 'recipe', 'options', 'apply', 'blank', 'from-node', 'sources', 'derive']
+    : ['title', 'page', 'destination', 'index', 'reference', 'recipe', 'options', 'apply', 'blank', 'from-node', 'sources', 'derive']
   if (promoting || revising || reviewing || reconciling) flags.push('session')
   if (action === 'explore' || promoting || revising || reviewing || reconciling) flags.push('background-key')
   const { values: parsed, tokens } = parseArgs({ args, tokens: true, allowPositionals: false,

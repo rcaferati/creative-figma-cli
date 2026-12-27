@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { once, stamp } from './plan.mjs'
 import { reason } from './socket.mjs'
+import { paintFailure } from './ink-review.mjs'
 import { diagnosticFields } from './one-shot.mjs'
 
 export const kinds = {
@@ -15,7 +16,7 @@ export function failureFields(error, observing) {
   const preparing = ['init-required', 'bridge-not-idle', 'unsafe-bridge-file', 'unsafe-private-directory',
     'different-manifest', 'different-plugin', 'pending-promotion', 'plan-changed', 'invalid-reference'].includes(code)
   return { reason: code, ...(observing && code === 'copy-pixels-mismatch' && error.renderCheck && { renderCheck: error.renderCheck }),
-    ...(observing && code === 'copy-bounds-mismatch' && error.inkReview && { inkReview: error.inkReview }),
+    ...(observing && paintFailure(code) && error.inkReview && { inkReview: error.inkReview }),
     ...(observing && error.recheckCapture && { recheckCapture: error.recheckCapture }),
     ...(error.assignments && { assignments: error.assignments }), ...(preparing ? { stage: 'prepare', role: observing ? 'observer' : 'writer' }
     : observing ? { stage: 'verify', role: 'observer' } : {}), ...diagnosticFields(error) }

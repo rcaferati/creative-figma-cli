@@ -1,19 +1,24 @@
+import { join } from 'node:path'
+import { checkReference, pinReference } from './reference-ink.mjs'
+import { verify } from './verify.mjs'
+import { inspect as journalEntry } from './journal.mjs'
 import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { check } from './commands.mjs'
 import { fontFields } from './font-diagnostics.mjs'
-import { copyFields } from './verify-copy.mjs'
+import { assertDecodable } from './pixel-diff.mjs'
+import { copyFields, protectedInk } from './verify-copy.mjs'
 import { digest, stageAuthor } from './local.mjs'
 import { checkpoint as retainCheckpoint } from './browser-proof.mjs'
 import { listen } from './receiver.mjs'
-import { checkGrant, once, stamp } from './plan.mjs'
+import { checkGrant, once, read, stamp } from './plan.mjs'
 import { derivationTools } from '../bridge/derive.mjs'
 import { roundStamps } from '../bridge/rounds.mjs'
-import { checkDerivedParent, extendRounds, roundBases } from './rounds.mjs'
+import { checkDerivedParent, extendIndexChildren, extendRounds, roundBases } from './rounds.mjs'
 import { checkClaims } from './derive-proof.mjs'
 import { transfer } from '../bridge/transfer.mjs'
 import { evidenceTransfer } from './evidence-transfer.mjs'
-import { oneShot, draw, inspect } from '../bridge/once.mjs'
+import { oneShot, draw, inspect, appendEvidence, referenceImages } from '../bridge/once.mjs'
 import { readers as stagedReaders } from '../bridge/readers.mjs'
 import { expectedRevision } from './layout-report.mjs'
 import { recordWriterView } from './revision-evidence.mjs'
@@ -68,7 +73,7 @@ export function bundle(job, source, browser = false) {
       : '(f,j,s,p,c) => (' + capture + ')(f,j,c,' + observe + ',' + inspectDrafts + ')'
   }
   return '(' + oneShot + ')(figma,JSON.parse(' + encode(encode(job)) + '),' + observe + ',' + task +
-    ',' + encode(blockedReasons) + ',' + roundStamps + ',' + transfer + (browser ? ',transport' : '') + ')\n'
+    ',' + encode(blockedReasons) + ',' + roundStamps + ',' + transfer + ',' + appendEvidence + ',' + referenceImages + (browser ? ',transport' : '') + ')\n'
 }
 
 async function readBody(req) {
@@ -100,20 +105,150 @@ export function checkedIndex(ctx, actual) {
   return { ...actual, pages }
 }
 
-function checkState(ctx, state, newPage, destination, reviewRequest) {
-  check(equal(state?.reference, ctx.reference), 'reference-changed')
+// A recipe on a shared page owns only the roots it returned. Pin the
+// complete original sibling trees and order before issuing the sole permit.
+// Compare them on completion AND independent read (also after a lost reply).
+function siblingImageBytes(images) {
+  check(Array.isArray(images), 'destination-changed')
+  let bytes = 0
+  for (const image of images) {
+    if (image === null) continue
+    check(typeof image === 'string' && image.length <= 16 * 1024 * 1024 &&
+      Buffer.byteLength(image) === image.length, 'invalid-draft-frames')
+    bytes += image.length
+  }
+  // Up to two padding bytes per independent base64 string.
+  check(bytes <= 32 * 1024 * 1024 + 4 * images.length, 'payload-too-large')
+  return bytes
+}
+
+function appendSnapshot(ctx, state, result) {
+  const { roots, trees } = state.append ?? {}
+  const order = result?.order ?? []
+  const id = ctx.plan.appendTo
+  verify({ kind:'children', target:id }, { kind:'children', target:id, children:roots })
+  if (state.index.pageId === id) check(equal(state.index.children, roots), 'destination-changed')
+  const members = result?.members ?? []
+  const previous = roots.slice(0, roots.length - members.length)
+  const added = roots.slice(previous.length)
+  check(Array.isArray(trees) && previous.length === trees.length &&
+    equal(added.map(n => n.id), members) && equal(added.filter(n => n.type === 'FRAME').map(n => n.id), order) &&
+    added.every(n => ['FRAME','COMPONENT','COMPONENT_SET'].includes(n.type)), 'destination-changed')
+  for (const [i, tree] of trees.entries()) {
+    verify({ kind:'layers', target:previous[i].id }, tree)
+    check(tree.layers[0].name === previous[i].name && tree.layers[0].type === previous[i].type, 'destination-changed')
+  }
+  const images = state.append.images ?? trees.map(() => null)
+  check(Array.isArray(images) && images.length === trees.length, 'destination-changed')
+  siblingImageBytes(images)
+  return { roots:previous, trees, images }
+}
+
+const appendHash = ({ roots, trees }) => digest(JSON.stringify({ roots, trees }))
+
+function sameSiblings(before, after, reason) {
+  check(equal(before.roots, after.roots) && before.trees.length === after.trees.length, reason)
+  for (const [i, tree] of before.trees.entries()) {
+    const other = after.trees[i]
+    const a = before.images[i], b = after.images[i]
+    if (equal(tree, other) && (!a || !b || a === b)) continue
+    // Only a freshly witnessed root can explain a remeasurement.
+    try {
+      const request = { kind:'render', target:tree.target }
+      const render = (t, png) => verify(request, { ...t, kind:'render', png }).png
+      const left = render(tree, a), right = render(other, b)
+      assertDecodable(left)
+      const scope = t => ({ frames:[{ id:t.target, layers:t.layers }] })
+      protectedInk(scope(tree), scope(other), [left], [right], reason)
+    } catch { throw new Error(reason) }
+  }
+}
+
+function pinSiblings(ctx, data) {
+  const snapshot = appendSnapshot(ctx, data)
+  const bytes = JSON.stringify(snapshot)
+  once(ctx.dir, 'siblings.json', bytes)
+  return { appendHash:appendHash(snapshot), siblingHash:digest(bytes) }
+}
+
+function checkSiblings(ctx, state, result, permit) {
+  const current = appendSnapshot(ctx, state, result)
+  if (permit.siblingHash === undefined) {
+    // Earlier versions saved no images. Their exact pins remain mandatory.
+    check(appendHash(current) === permit.appendHash, 'destination-changed')
+    return
+  }
+  const saved = read(join(ctx.dir, 'siblings.json'))
+  check(digest(JSON.stringify(saved)) === permit.siblingHash &&
+    appendHash(saved) === permit.appendHash, 'destination-changed')
+  sameSiblings(saved, current, 'destination-changed')
+}
+
+function checkState(ctx, state, newPage, destination, reviewRequest, result) {
+  if (!equal(state?.reference, ctx.reference)) {
+    if (ctx.plan.action === 'explore') {
+      ctx.referenceChanges = []
+      ctx.roundedReferenceInk = checkReference(ctx, state?.reference, state?.referenceImages, ctx.referenceChanges)
+    } else {
+      const capture = state?.before ?? result
+      const renders = (capture?.source ?? capture)?.reference
+      if (renders) {
+        const inputs = Array.isArray(renders) ? renders : [renders]
+        const trees = state.reference?.sources ?? [state.reference]
+        check(inputs.length === trees.length && inputs.every((r,i) => r.target === trees[i]?.target &&
+          equal(r.layers,trees[i].layers)), 'reference-changed')
+        checkReference(ctx, state.reference, inputs.map(r => r.png))
+      } else {
+        // A writer's final snapshot has no PNG. Only the exact previously
+        // witnessed preflight state can stand until the independent read.
+        check(ctx.issuedReference && equal(ctx.issuedReference,state.reference), 'reference-changed')
+      }
+    }
+  }
+  if (ctx.history) ctx.batchStamps = state.rounds?.filter(s => s.kind === 'batch') ?? []
   state = { ...state, index: checkedIndex(ctx, state.index) }
   const expected = structuredClone(ctx.index)
-  if (newPage) expected.pages.push({ id: newPage, name: ctx.plan.page })
+  const { plan } = ctx
+  if (plan.appendTo) {
+    check(!newPage || newPage === plan.appendTo, 'wrong-draft')
+    if (plan.action === 'explore') {
+      if (!newPage) appendSnapshot(ctx, state)
+      else if (!reviewRequest || journalEntry(ctx.paths.base, plan.operation).status !== 'verified') {
+        const permit = read(join(ctx.dir, 'issued.json'))
+        checkSiblings(ctx, state, result, permit)
+      }
+    }
+    // The pinned index is the state *before* this batch. Follow-up tasks
+    // capture all siblings independently and protect them during each edit.
+    if (newPage && plan.appendTo === expected.pageId) {
+      const keys = result?.order ?? plan.order
+      check(equal(state.index.children.filter(n => keys.includes(n.id)).map(n => n.id), keys), 'draft-changed')
+      expected.children = state.index.children
+    }
+  } else if (newPage) expected.pages.push({ id: newPage, name: plan.page })
   if (newPage && ctx.registered) expected.pages.push(...ctx.registered)
   if (ctx.plan.destination?.create && destination) {
     check(/^\d+:\d+$/.test(destination.id) && !expected.pages.some(p => p.id === destination.id) &&
       destination.name === ctx.plan.destination.name, 'invalid-destination')
     expected.pages.push({ id: destination.id, name: destination.name })
   }
+  if (newPage && plan.appendTo !== expected.pageId) extendIndexChildren(ctx, expected, state.index.children)
+  if (plan.destination?.id === expected.pageId && (plan.referenceId !== null || plan.appendTo) && plan.action === 'promote') {
+    // An explicitly chosen destination can also be the indexed page. Admit exactly
+    // the planned suffix. All preceding frames still have full layer/PNG checks.
+    const copies = result?.copies
+    const extra = state.index.children.slice(expected.children.length)
+    if (extra.length) {
+      check(extra.length === plan.picks.length && extra.every((n,i) => n.type === 'FRAME' &&
+        n.name === plan.picks[i].name && (copies ? copies[i].copy === n.id :
+          destination?.tags?.[i + expected.children.length]?.id === n.id &&
+          destination.tags[i + expected.children.length].operation === plan.operation)), 'destination-changed')
+      expected.children.push(...extra)
+    }
+  }
   if (newPage && state.index?.pages?.length > expected.pages.length) {
     extendRounds(ctx, state, expected, newPage, reviewRequest)
-  } else if (ctx.plan.derive && ctx.plan.parentOperation) {
+  } else if ((plan.appendTo || plan.derive) && plan.parentOperation) {
     checkDerivedParent(ctx, state)
   }
   check(equal(state.index, expected), 'index-changed')
@@ -130,6 +265,9 @@ function validateCreation(plan, result) {
     new Set([result.pageId, ...result.frameIds]).size === result.frameIds.length + 1 &&
     equal(result.order, plan.options.reverse ? result.frameIds.slice().reverse() : result.frameIds),
   'invalid-creation')
+  if (plan.appendTo) check(result.pageId === plan.appendTo && Array.isArray(result.members) &&
+    result.members.every(id) && new Set(result.members).size === result.members.length &&
+    equal(result.members.filter(n => result.frameIds.includes(n)), result.order), 'invalid-creation')
   checkClaims(plan, result)
 }
 
@@ -164,7 +302,9 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
   let transferred = 0, discarded = 0
   check(!write || deferred === !link, 'invalid-task')
   let runner, turn = 0, finished = false
-  let staged, detached = false, baseline, decision, poll = 0, waiting = false
+  let staged, detached = false, baseline, baselineSiblings, decision, poll = 0, waiting = false
+  const baselineHash = data => digest(JSON.stringify(source && plan.appendTo
+    ? { ...data, append:{ marker:data.append.marker } } : data))
   const approval = new AbortController()
   if (link) check(!driver && (source ? link.recipeHash === plan.recipeHash && link.stagedSource === source : request), 'invalid-task')
   check(revision || promotion ? request && !source && plan.parentOperation && Boolean(prepare) === Boolean(grant)
@@ -287,7 +427,8 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         step('capture-baseline')
         checkState(ctx, data, request?.pageId)
         prepare?.(data.before, false)
-        baseline = digest(JSON.stringify(data))
+        baseline = baselineHash(data)
+        if (source && plan.appendTo) baselineSiblings = appendSnapshot(ctx, data)
         await desktop.checkContext()
         active('checking')
         // The document-bound plugin now guards the file, selection and view.
@@ -330,12 +471,22 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         phase = 'authorizing'
         step('authorize')
         checkState(ctx, data, request?.pageId)
-        if (deferred) check(baseline === digest(JSON.stringify(data)), 'stale-baseline')
+        if (source && plan.appendTo && link) {
+          check(link.appendPin?.operation === plan.operation, 'stale-baseline')
+          sameSiblings(link.appendPin.snapshot, appendSnapshot(ctx, data), 'stale-baseline')
+        }
+        if (deferred) {
+          check(baseline === baselineHash(data), 'stale-baseline')
+          if (baselineSiblings) sameSiblings(baselineSiblings, appendSnapshot(ctx, data), 'stale-baseline')
+        }
         writerPages = data.index.pages
         const before = prepare ? prepare(data.before) : undefined
         if (link) link.check(ctx)
         else if (!detached) await desktop.checkContext()
         active('authorizing')
+        const siblings = source && plan.appendTo ? pinSiblings(ctx, data) : undefined
+        const pins = source && data.referenceImages ? pinReference(ctx, data.referenceImages) : undefined
+        if (!source) ctx.issuedReference = data.reference
         const permission = checkGrant(ctx, grant, { session, backgroundKey })
         const until = Math.min(permission.until, Date.now() + 10000)
         // Persist before replying. After this point a lost response cannot
@@ -344,6 +495,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         refusal = randomUUID()
         once(dir, 'issued.json', { at: stamp(), operation: plan.operation, deadline: until, before, checkpoint,
           refusal,
+          ...siblings, ...pins,
           ...(link?.documentResident === true && !plan.binding && (revision || promotion) && { documentResident: true }),
           ...(plan.binding && { binding: plan.binding, instance: ctx.instance }) })
         phase = 'issued'
@@ -375,7 +527,12 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         const frames = (plan.derive ? data.result?.draft : data.result)?.frames
         check(images.length === request.frameIds.length && Array.isArray(frames) &&
           frames.length === images.length, 'invalid-draft-frames')
-        check(transferred + Buffer.byteLength(JSON.stringify(data)) <= 32 * 1024 * 1024, 'payload-too-large')
+        // Sibling witnesses travel via the bounded evidence stream. Keep
+        // the original frame budget independent of these optional images.
+        const extra = plan.appendTo && data.state?.append?.images
+          ? siblingImageBytes(data.state.append.images) : 0
+        const references = data.state?.referenceImages ? siblingImageBytes(data.state.referenceImages) : 0
+        check(transferred + Buffer.byteLength(JSON.stringify(data)) - extra - references <= 32 * 1024 * 1024, 'payload-too-large')
         for (const [i, frame] of frames.entries()) {
           check(frame.id === request.frameIds[i] && frame.png === null, 'invalid-draft-frames')
           frame.png = images[i]
@@ -402,7 +559,14 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
       } else checkState(ctx, data.state, source || discovery ? data.result.pageId : request.pageId,
         promotion ? data.result.destination : undefined,
         !write && plan.action === 'explore' ? (discovery && !data.result.missing
-          ? { pageId: data.result.pageId, frameIds: data.result.frameIds } : request) : undefined)
+          ? { pageId: data.result.pageId, frameIds: data.result.frameIds } : request) : undefined, data.result)
+      if (link && request?.baseline && plan.appendTo) {
+        const snapshot = appendSnapshot(ctx, data.state)
+        if (link.appendPin) {
+          check(link.appendPin.operation === plan.operation, 'stale-baseline')
+          sameSiblings(link.appendPin.snapshot, snapshot, 'stale-baseline')
+        } else link.appendPin = { operation:plan.operation, snapshot }
+      }
       if (revision || promotion) {
         const view = write ? data.view : promotion ? data.result.source.view : data.result.view
         check(data.state.index.pages.some(page => page.id === view?.page), 'invalid-view')
@@ -438,8 +602,13 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
   }
   const server = link ? link.listen(receive, fail) : await listen(receive, number)
   function task() {
-    const ids = request?.observe ? [] : roundBases(ctx)
-    return { basePageId: ctx.index.pageId ?? null, ...(ids.length && { roundBaseIds: ids }), title: plan.title, page: plan.page, referenceId: plan.referenceId,
+    const additions = [], roundBatches = []
+    const ids = request?.observe ? [] : roundBases(ctx,
+      !plan.appendTo && plan.action === 'explore' && request ? additions : undefined, roundBatches)
+    for (const batch of ctx.history?.batches ?? []) {
+      if (!roundBatches.some(item => item.operation === batch.operation)) roundBatches.push(batch)
+    }
+    return { ...(roundBatches.length && { roundBatches }), ...(additions.length && { additions }), ...(plan.appendTo && { appendTo:plan.appendTo }), basePageId: ctx.index.pageId ?? null, ...(ids.length && { roundBaseIds: ids }), title: plan.title, page: plan.page, referenceId: plan.referenceId,
       ...(plan.derive && { derive: true }),
       ...(plan.sources && { sourceIds: plan.sources.map(pin => pin.target) }),
       operation: plan.operation, url: server.url, ticket, proof,

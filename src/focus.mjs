@@ -66,7 +66,7 @@ export function focusFrames(frames, options = {}) {
   }
   const target = { ...summary(id), path: path.reverse() }
   for (const key of ['visible', 'locked', 'opacity', 'layoutMode', 'rotation', 'characters',
-    'fontName', 'fontSize', 'textStyleId', 'textAlignHorizontal', 'textAutoResize', 'mainComponentId']) {
+    'fontName', 'fontSize', 'cornerRadius', 'strokeWeight', 'textStyleId', 'textAlignHorizontal', 'textAutoResize', 'mainComponentId']) {
     if (Object.hasOwn(layer, key)) target[key] = layer[key]
   }
   const descendants = []

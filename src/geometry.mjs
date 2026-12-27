@@ -4,16 +4,16 @@ import { check } from './commands.mjs'
 // Translating a Figma frame can round both edges of an absolute box to
 // float32. Keep the unchanged axis exact, including when the copy is at the
 // same coordinates on a different page. Never relax local sizes or styles.
-export function translated(box, seen, dx, dy, childAxis, dw = 0, reason = 'copy-bounds-mismatch') {
+export function translated(box, seen, dx, dy, childAxis, dw = 0, reason = 'copy-bounds-mismatch', dh = 0) {
   const expected = { ...box }
   for (const [axis, size, delta] of [['x', 'width', dx], ['y', 'height', dy]]) {
-    const resize = axis === 'x' ? dw : 0
+    const resize = axis === 'x' ? dw : dh
     if (!delta && !resize) continue
     const extent = box[size] + resize
     const start = box[axis] + delta
     const scale = Math.max(1, Math.abs(start), Math.abs(box[axis]), Math.abs(box[size]), Math.abs(extent))
     const tolerance = Math.min(1 / 1024, scale * 2 ** -21)
-    check(Number.isFinite(seen?.[axis]) && Number.isFinite(seen[size]) &&
+    check(Number.isFinite(seen?.[axis]) && Number.isFinite(seen[size]) && seen[size] >= 0 && extent >= 0 &&
       ((Math.abs(seen[axis] - start) <= tolerance && Math.abs(seen[size] - extent) <= tolerance) ||
         !resize && childAxis?.(axis, size, tolerance, delta)),
     reason)
@@ -46,45 +46,188 @@ function samePaintedEdge(source, copy, delta, inkLimit) {
     Math.fround(source + direction * a) === source && Math.fround(copy - direction * b) === copy)
 }
 
-// At 8192 px a float32 step reaches 1/1024 px. Reconstruct both child
-// origins from their parents. Never infer movement from the disputed ink.
-export function roundedChild(node, seen, ancestor, key, derived, axis, size, tolerance, delta) {
+// Derive both origins from the layout tree. A paint rectangle can never
+// supply its own translation, nor increase the precision budget.
+// Project all four corners of a fixed local rectangle into the containing
+// frame. Only a rigid transform with an independently known parent origin
+// can explain a rounded world box. Require both axes and extents to match.
+function rigidBox(child, parent) {
+  const m = child.relativeTransform
+  if (!Array.isArray(m) || m.length !== 2 ||
+      !m.every(row => Array.isArray(row) && row.length === 3 && row.every(Number.isFinite))) return false
+  const [[a,b,x],[c,d,y]] = m
+  if (x !== child.x || y !== child.y || a !== d || b !== -c ||
+      Math.abs(a*a + c*c - 1) > 2 ** -22 || !(child.width > 0 && child.height > 0)) return false
+  const box = child.absoluteBoundingBox
+  for (const [axis, size, u, v] of [['x','width',a,b],['y','height',c,d]]) {
+    const w = u * child.width, h = v * child.height
+    const left = parent.absoluteBoundingBox[axis] + child[axis] + Math.min(0,w) + Math.min(0,h)
+    const extent = Math.abs(w) + Math.abs(h)
+    if (box[axis] !== Math.fround(left) || box[size] !== Math.fround(extent)) return false
+  }
+  return true
+}
+
+function origins(node, seen, ancestor, axis) {
   const a = node.absoluteBoundingBox?.[axis]
   const b = seen.absoluteBoundingBox?.[axis]
-  if (!Number.isFinite(a) || !Number.isFinite(b) || Math.max(Math.abs(a), Math.abs(b)) < 8192) return false
+  if (!ancestor || !Number.isFinite(a) || !Number.isFinite(b)) return
   for (const [child, parent] of [[node, ancestor.node], [seen, ancestor.seen]]) {
-    if (!parent?.absoluteBoundingBox || !equal(child.relativeTransform, [[1, 0, child.x], [0, 1, child.y]]) ||
-        !equal(parent.relativeTransform, [[1, 0, parent.x], [0, 1, parent.y]]) ||
-        child.absoluteBoundingBox[axis] !== Math.fround(parent.absoluteBoundingBox[axis] + child[axis])) return false
+    if (!parent?.absoluteBoundingBox || !equal(parent.relativeTransform, [[1, 0, parent.x], [0, 1, parent.y]])) return
+    if (equal(child.relativeTransform, [[1, 0, child.x], [0, 1, child.y]])) {
+      if (child.absoluteBoundingBox[axis] !== Math.fround(parent.absoluteBoundingBox[axis] + child[axis])) return
+    } else if (!rigidBox(child, parent)) return
   }
+  return { a, b, step: Math.min(1 / 16, 2 ** (Math.floor(Math.log2(Math.max(Math.abs(a), Math.abs(b)))) - 23)) }
+}
+
+function measured(box, axis, size) {
+  return box?.[size] > 0 && [box[axis], box[size], box[axis] + box[size]]
+    .every(v => Number.isFinite(v) && Math.fround(v) === v)
+}
+
+function endpoints(rect, axis, size) {
+  if (measured(rect, axis, size)) return [rect[axis] + rect[size]]
+  // A width stored in single precision can lose the low bits of the
+  // start coordinate. Require the reconstructed edge to reproduce the
+  // recorded width exactly. Never round an arbitrary observed position.
+  const start = rect[axis], span = rect[size]
+  if (!(span > 0) || Math.fround(start) !== start || Math.fround(span) !== span) return []
+  const sum = start + span
+  // When the box crosses zero its width can be less precise than either
+  // endpoint. Probe the center and both limits of the width's rounding
+  // interval. Each witness must reproduce the exact observed width.
+  return [sum, sum - halfStep(span, -1), sum + halfStep(span, 1)].map(Math.fround)
+    .filter(v => Number.isFinite(v) && v > start && Math.fround(v - start) === span)
+}
+
+function sharedEdges(src, dst, axis, size, movement, limit) {
+  return samePaintedEdge(src[axis], dst[axis], movement, limit) &&
+    endpoints(src, axis, size).some(a => endpoints(dst, axis, size)
+      .some(b => samePaintedEdge(a, b, movement, limit)))
+}
+
+// A common endpoint witness, independent of shape-specific paint math.
+// The exact editable extent must fit BOTH measured endpoint intervals.
+// Require at least one direct reconstruction, never infer a size from ink.
+function anchoredSpan(node, seen, { a, b, step }, axis, size) {
+  const src = node.absoluteRenderBounds, dst = seen.absoluteRenderBounds
+  const span = node[size]
+  return (node.type === 'ELLIPSE' || node.type === 'RECTANGLE' ||
+      (node.type === 'VECTOR' && node.vectorPaths?.length)) &&
+    node.visible === true && node.isMask === false && !node.rotation && node.effects?.length === 0 &&
+    span > 0 && span === node.absoluteBoundingBox[size] && span === seen.absoluteBoundingBox[size] &&
+    src?.[axis] === a && dst?.[axis] === b && Math.abs(src[size] - dst[size]) < step &&
+    measured(src, axis, size) && measured(dst, axis, size) &&
+    (a + src[size] === Math.fround(a + span) || b + dst[size] === Math.fround(b + span)) &&
+    samePaintedEdge(a, a + src[size], span, step) && samePaintedEdge(b, b + dst[size], span, step)
+}
+
+// Use the independently verified origin at each parent, not an epsilon
+// multiplied by depth. The uncertainty in the child displacement consists
+// of the inherited displacement plus rounding at this addition on each tree.
+export function corroboratedSpan(node, seen, ancestor, dx, dy) {
+  if (!ancestor || (!dx && !dy) || node.opacity !== 1 || node.dashPattern?.length ||
+      (node.arcData && (node.arcData.innerRadius !== 0 || node.arcData.startingAngle !== 0 ||
+        node.arcData.endingAngle !== Math.fround(2 * Math.PI)))) return false
+  const strokes = node.strokes
+  if (!Array.isArray(strokes) || (strokes.length ?
+    (node.strokeAlign !== 'INSIDE' || !strokes.every(s => s.visible === true && s.opacity === 1 && s.type === 'SOLID') ||
+      !(node.strokeWeight > 0 && node.strokeWeight * 2 < Math.min(node.width,node.height))) : !node.fills?.length)) return false
+  for (const [axis, size, delta] of [['x','width',dx],['y','height',dy]]) {
+    const layout = origins(node, seen, ancestor, axis)
+    if (!layout) return false
+    const { a, b } = layout
+    const inherited = ancestor.seen.absoluteBoundingBox[axis] - ancestor.node.absoluteBoundingBox[axis] - delta
+    const residual = b - a - delta
+    const uncertainty = Math.max(halfStep(a,1),halfStep(a,-1)) + Math.max(halfStep(b,1),halfStep(b,-1))
+    if (Math.abs(residual - inherited) > uncertainty || Math.abs(residual) > 1 / 16 ||
+        !localSpanFits(node,seen,layout,axis,size)) return false
+    if (!delta && (a !== b || node.absoluteRenderBounds[axis] !== seen.absoluteRenderBounds[axis] ||
+        node.absoluteRenderBounds[size] !== seen.absoluteRenderBounds[size])) return false
+  }
+  return true
+}
+
+function localSpanFits(node, seen, layout, axis, size) {
+  // An unchanged orthogonal span can be reported verbatim, even if its
+  // far endpoint is not representable on this grid.
+  const a = node.absoluteRenderBounds, b = seen.absoluteRenderBounds
+  if (a?.[axis] === layout.a && b?.[axis] === layout.b && a[size] === node[size] && b[size] === node[size] &&
+      node[size] === node.absoluteBoundingBox[size] && node[size] === seen.absoluteBoundingBox[size]) return true
+  return anchoredSpan(node,seen,layout,axis,size)
+}
+
+export function roundedChild(node, seen, ancestor, key, derived, axis, size, tolerance, delta) {
+  const layout = origins(node, seen, ancestor, axis)
+  if (!layout) return false
+  const { a, b, step } = layout
   // One representable step at the proven layout position, never at the
   // possibly much larger effect bounds. Both edge intervals still must meet.
-  const scale = Math.max(Math.abs(a), Math.abs(b))
-  const inkLimit = Math.min(1 / 16, Math.max(1 / 512, 2 ** (Math.floor(Math.log2(scale)) - 23)))
+  const far = Math.max(Math.abs(a), Math.abs(b)) >= 8192
+  const inkLimit = far ? Math.max(1 / 512, step) : step
   const src = node[key], dst = seen[key]
-  if (key === 'absoluteBoundingBox') return src[size] === dst[size] && (derived || Math.abs((b - a) - delta) <= inkLimit)
-  if (derived) {
+  const offset = (b - a) - delta
+  // Every ancestor is checked in preorder. Rounding at several successive
+  // parents can exceed one step at the leaf. Require the actual float32
+  // sums on BOTH sides, including the last edge of the parent chain.
+  const inherited = Math.abs(offset) <= 1 / 16 &&
+    ancestor.node.absoluteBoundingBox[axis] !== ancestor.seen.absoluteBoundingBox[axis]
+  if (key === 'absoluteBoundingBox') return src[size] === dst[size] &&
+    ((derived && far) || Math.abs(offset) <= inkLimit || inherited)
+  // Figma also reports an unpainted frame's layout box verbatim. Its
+  // origin and extent are measured, but their sum need not be a float32.
+  if ((node.type === 'FRAME' || node.rotation && rigidBox(node, ancestor.node) && rigidBox(seen, ancestor.seen)) &&
+      src[axis] === a && dst[axis] === b &&
+      src[size] === dst[size] && src[size] === node.absoluteBoundingBox[size] &&
+      dst[size] === seen.absoluteBoundingBox[size]) return true
+  // Preserve the established derived-fill proof. Other paint that is
+  // consistent with the layout span must also pass an independent crop.
+  if (derived && far && step <= 1 / 256 && Math.abs(offset) <= step &&
+      node.strokes?.length === 0 && node.fills?.length &&
+      anchoredSpan(node, seen, layout, axis, size)) return true
+  if (derived && far) {
     const left = Math.fround(b + (src[axis] - a))
     const right = Math.fround(b + (src[axis] + src[size] - a))
     if (dst[axis] === left && (Math.abs(dst[size] - src[size]) <= tolerance || dst[size] === right - left)) return true
   }
-  // Stroked paths can quantize again when the renderer expands the
-  // path at the already rounded child origin. Check both independent
-  // origins, the local offsets of both painted edges and the span. A
-  // full extra grid step is a different measurement, even at a tie.
-  const step = Math.min(1 / 16, 2 ** (Math.floor(Math.log2(scale)) - 23))
-  const offset = (b - a) - delta
-  if (key === 'absoluteRenderBounds' && offset !== 0 && Math.abs(offset) <= step &&
-      node.type === 'VECTOR' && node.strokeWeight > 0 && Number.isFinite(node.strokeWeight) &&
+  // First test page translation. Some renderers expand paint relative to
+  // an already rounded child. Test that second coordinate system as a
+  // whole, never mixing the left edge from one with the right of another.
+  const span = Math.abs(dst[size] - src[size])
+  if (span <= inkLimit && sharedEdges(src, dst, axis, size, delta, inkLimit)) return true
+  if (key !== 'absoluteRenderBounds' || offset === 0 || span > step) return false
+  // Opposite half-step errors can change the span by an entire step.
+  // Both endpoint intervals must intersect, including midpoint parity.
+  if ((Math.abs(offset) <= step || inherited) && sharedEdges(src, dst, axis, size, b - a, step)) return true
+  if (!far || Math.abs(offset) > step || !measured(src, axis, size) || !measured(dst, axis, size)) return false
+
+  // Preserve the previously verified stroke-expansion case. It has an
+  // extra quantization stage and requires an independently pinned path.
+  if (node.type === 'VECTOR' && node.strokeWeight > 0 && Number.isFinite(node.strokeWeight) &&
       Array.isArray(node.strokes) && node.strokes.some(paint => paint.visible !== false) && node.vectorPaths?.length &&
-      !node.effects?.length && [src, dst].every(box => box[size] > 0 &&
-        [box[axis], box[size], box[axis] + box[size]].every(v => Number.isFinite(v) && Math.fround(v) === v))) {
+      !node.effects?.length) {
     const left = (dst[axis] - b) - (src[axis] - a)
     const span = dst[size] - src[size]
     if (Math.max(Math.abs(left), Math.abs(left + span), Math.abs(span)) < step) return true
   }
-  return [src, dst].every(box => box[size] > 0 && Math.fround(box[size]) === box[size]) &&
-    Math.abs(dst[size] - src[size]) <= inkLimit &&
-    samePaintedEdge(src[axis], dst[axis], delta, inkLimit) &&
-    samePaintedEdge(src[axis] + src[size], dst[axis] + dst[size], delta, inkLimit)
+  return false
+}
+
+// A narrow residual after both mathematical proofs failed. Never enough
+// on its own. One edge still needs overlapping intervals. The other must
+// differ by less than a grid step, with one known origin-rounding event.
+export function ambiguousPaint(node, seen, ancestor, axis, size, delta) {
+  const layout = origins(node, seen, ancestor, axis)
+  if (!layout || !delta) return false
+  const { a, b, step } = layout
+  const src = node.absoluteRenderBounds, dst = seen.absoluteRenderBounds
+  const offset = (b - a) - delta
+  if (!offset || Math.max(Math.abs(a), Math.abs(b)) < 8192 || step > 1 / 256 || Math.abs(offset) > step ||
+      !measured(src, axis, size) || !measured(dst, axis, size)) return false
+  const left = (dst[axis] - b) - (src[axis] - a)
+  const span = dst[size] - src[size]
+  if (Math.max(Math.abs(left), Math.abs(left + span), Math.abs(span)) >= step) return false
+  return samePaintedEdge(src[axis], dst[axis], b - a, step) ||
+    samePaintedEdge(src[axis] + src[size], dst[axis] + dst[size], b - a, step)
 }

@@ -2,11 +2,12 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { temporaryHome } from './home.mjs'
 import { join } from 'node:path'
 import { simulate } from './driver.mjs'
-import { initialize } from '../../src/local.mjs'
+import { randomUUID } from 'node:crypto'
+import { record, paths, initialize } from '../../src/local.mjs'
 import { start } from '../../src/session.mjs'
 import { run } from '../../src/main.mjs'
 import { parse } from '../../src/commands.mjs'
-import { preview } from '../../src/plan.mjs'
+import { preview, verifiedRead } from '../../src/plan.mjs'
 import { apply, prepareExplore, review } from '../../src/explore.mjs'
 
 // Use the same cross-page starting points for the revision, promotion and
@@ -76,6 +77,13 @@ export function editor(figma) {
   return stats
 }
 
+// The simulated editor has no Desktop file key. Model two distinct
+// documents by pinning the same read records to different file hashes.
+export function pinRead(root, id, documentHash) {
+  const { record:original, data } = verifiedRead(root, id, ['index','layers','sources'])
+  return record(paths(root), { ...original, id:randomUUID(), documentHash }, { data }).id
+}
+
 export async function setup(t, options = {}) {
   const { root, cleanup } = temporaryHome('cf-draw-')
   initialize(root)
@@ -116,6 +124,10 @@ export async function setup(t, options = {}) {
   writeFileSync(recipe, 'export ' + drawTwin.toString())
   const input = { title, page: 'Draft 01', index: index.id, ...source, recipe,
     options: { caption: 'Hello ', reverse: !!options.reverse } }
+  if (options.documentHash) {
+    input.index = pinRead(root, input.index, options.documentHash)
+    if (input.reference) input.reference = pinRead(root, input.reference, options.documentHash)
+  }
   const { plan, digest } = preview(root, input)
   const operation = plan.operation
   const grant = { operation, approve: digest }

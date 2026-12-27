@@ -8,11 +8,11 @@ export async function capture(figma, job, check, observe, inspectDrafts, onGuard
     selection: figma.currentPage.selection.map(n => n.id), center: v.center, zoom: v.zoom, bounds: v.bounds }))
   function scope() {
     check()
-    if (!page || page.removed || page.name !== job.page || page.id === basePageId ||
-        (check?.tags ? check.tags.read(page, 'creative-figma-operation') : page.getPluginData('creative-figma-operation')) !== job.parentOperation) throw Error('wrong-draft')
+    if (!page || page.removed || page.name !== job.page || (job.appendTo ? page.id !== job.appendTo : page.id === basePageId) ||
+        (check?.tags ? check.tags.read(page, 'creative-figma-operation' + (job.appendTo ? '-' + job.parentOperation : '')) : page.getPluginData('creative-figma-operation' + (job.appendTo ? '-' + job.parentOperation : ''))) !== job.parentOperation) throw Error('wrong-draft')
     return page.children.map(n => n.id)
   }
-  if (!page || page.id === basePageId) throw Error('wrong-draft')
+  if (!page || (job.appendTo ? page.id !== job.appendTo : page.id === basePageId)) throw Error('wrong-draft')
   if (page.id !== figma.currentPage.id) await page.loadAsync()
   const roots = scope()
   const additional = []
@@ -45,7 +45,7 @@ export async function capture(figma, job, check, observe, inspectDrafts, onGuard
     reference = await observe(figma, { kind: 'render', target: job.referenceId })
     check()
   }
-  const draft = await inspectDrafts(figma, { ...job.request, basePageId }, fn => guards.push(fn))
+  const draft = await inspectDrafts(figma, { ...job.request, basePageId, ...(job.appendTo && { appendTo:job.appendTo }) }, fn => guards.push(fn))
   function unchanged() {
     if (JSON.stringify(scope()) !== JSON.stringify(roots)) throw Error('draft-changed')
     for (const guard of guards) guard()
@@ -68,7 +68,7 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
   for (const edit of edits) {
     if (!edit || !Array.isArray(edit.path) || edit.path.length < 2 || edit.path[0] !== edit.node ||
         !job.request.frameIds.includes(edit.frame) || edit.node === edit.frame ||
-        !['characters', 'opacity', 'x', 'y', 'width'].includes(edit.property)) throw Error('unsafe-target')
+        !['characters', 'opacity', 'x', 'y', 'width', 'height', 'name', 'fill', 'fontSize', 'cornerRadius', 'strokeWeight'].includes(edit.property)) throw Error('unsafe-target')
     if (!targets.has(edit.node)) targets.set(edit.node, { values: {} })
     const values = targets.get(edit.node).values
     if (edit.property in values || edit.before === edit.value) throw Error('unsafe-target')
@@ -80,7 +80,7 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
   const page = figma.root.children.find(p => p.id === job.request.pageId)
   // The target is the verified draft, regardless of which page the user is
   // viewing. An active page is already loaded. Never select it or navigate.
-  if (!page || page.id === job.basePageId) throw Error('wrong-draft')
+  if (!page || (job.appendTo ? page.id !== job.appendTo : page.id === job.basePageId)) throw Error('wrong-draft')
   if (page.id !== figma.currentPage.id) await page.loadAsync()
   check()
 
@@ -97,20 +97,29 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
         node.type === 'TEXT' && (mixed(node.fontName) || mixed(node.fontSize))) throw Error('unsafe-target')
     const x = box.x + ('x' in values ? values.x - node.x : 0)
     const y = box.y + ('y' in values ? values.y - node.y : 0)
+    const height = 'height' in values ? values.height : node.height
     const width = 'width' in values ? values.width : node.width
     for (const parent of parents) {
       const bounds = parent.absoluteBoundingBox
       if (!bounds || !(box.x >= bounds.x && box.y >= bounds.y &&
           box.x + node.width <= bounds.x + bounds.width && box.y + node.height <= bounds.y + bounds.height &&
           x >= bounds.x && y >= bounds.y && x + width <= bounds.x + bounds.width &&
-          y + node.height <= bounds.y + bounds.height)) throw Error('unsafe-target')
+          y + height <= bounds.y + bounds.height)) throw Error('unsafe-target')
     }
+  }
+
+  function current(node, property) {
+    if (property !== 'fill') return node[property]
+    const paints = node.fills
+    if (!Array.isArray(paints) || paints.length !== 1 || paints[0].type !== 'SOLID' ||
+        node.fillStyleId || node.boundVariables?.fills || paints[0].boundVariables?.color) throw Error('unsafe-target')
+    return '#' + ['r','g','b'].map(k => Math.round(255 * paints[0].color[k]).toString(16).padStart(2, '0')).join('')
   }
 
   function validate(edit, target) {
     const node = target.node
     if (!node || node.removed || node.id !== edit.node || node.type !== edit.type ||
-        node[edit.property] !== edit.before || (coordinated && node.name !== edit.name)) throw Error('stale-target')
+        current(node, edit.property) !== edit.before || (coordinated && node.name !== edit.name)) throw Error('stale-target')
     let item = node
     const parents = []
     for (const id of edit.path) {
@@ -128,12 +137,14 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
     }
     if (!item || item.id !== page.id || edit.path[edit.path.length - 1] !== edit.frame) throw Error('wrong-draft')
     const property = edit.property
-    if (property === 'characters') {
+    if (property === 'characters' || property === 'fontSize') {
       const font = node.fontName
       if (node.autoRename || node.hasMissingFont || mixed(font) || !font || node.type !== 'TEXT' ||
           (target.font && (font.family !== target.font.family || font.style !== target.font.style))) throw Error('unsafe-target')
     }
-    const layout = property === 'x' || property === 'y' || property === 'width'
+    const layout = property !== 'characters' && property !== 'opacity'
+    if (property === 'fontSize' && node.textStyleId || property === 'strokeWeight' && node.strokeStyleId ||
+        property === 'name' && node.autoRename) throw Error('unsafe-target')
     if (!coordinated) {
       if (layout) throw Error('unsafe-target')
       return
@@ -141,7 +152,8 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
     if (mixed(node.boundVariables) || (node.boundVariables && node.boundVariables[property]) ||
         !(['TEXT', 'RECTANGLE', 'ELLIPSE', 'POLYGON', 'STAR', 'VECTOR'].includes(node.type) ||
           layout && node.type === 'FRAME' && node.layoutMode === 'NONE')) throw Error('unsafe-target')
-    if (property === 'width' && (node.layoutSizingHorizontal !== 'FIXED' ||
+    if ((property === 'width' || property === 'height') &&
+        ((property === 'width' ? node.layoutSizingHorizontal : node.layoutSizingVertical) !== 'FIXED' ||
         typeof node.resizeWithoutConstraints !== 'function' ||
         !(node.type === 'RECTANGLE' || node.type === 'FRAME' && node.children.length === 0))) throw Error('unsafe-target')
     if (layout) geometry(node, parents, target.values)
@@ -155,8 +167,8 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
   }
   function validateAll() {
     check()
-    if (page.removed || page.name !== job.page || page.id !== job.request.pageId || page.id === job.basePageId ||
-        (check?.tags ? check.tags.read(page, 'creative-figma-operation') : page.getPluginData('creative-figma-operation')) !== job.parentOperation) throw Error('wrong-draft')
+    if (page.removed || page.name !== job.page || page.id !== job.request.pageId || (job.appendTo ? page.id !== job.appendTo : page.id === job.basePageId) ||
+        (check?.tags ? check.tags.read(page, 'creative-figma-operation' + (job.appendTo ? '-' + job.parentOperation : '')) : page.getPluginData('creative-figma-operation' + (job.appendTo ? '-' + job.parentOperation : ''))) !== job.parentOperation) throw Error('wrong-draft')
     for (const edit of edits) validate(edit, targets.get(edit.node))
   }
 
@@ -165,7 +177,7 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
   // A text revision validates its target before capturing the whole frame.
   // Resolve temporary font flags here too, then revalidate every target.
   if (check.fonts) {
-    const text = [...targets.values()].filter(t => 'characters' in t.values && t.node?.type === 'TEXT')
+    const text = [...targets.values()].filter(t => ('characters' in t.values || 'fontSize' in t.values) && t.node?.type === 'TEXT')
     if (text.some(t => t.node.hasMissingFont)) {
       await check.fonts(() => text.map(({ node }) => ({
         id: node.id, type: node.type, fontName: node.fontName, hasMissingFont: node.hasMissingFont,
@@ -177,7 +189,7 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
   validateAll()
   const fonts = new Map()
   for (const target of targets.values()) {
-    if (!('characters' in target.values)) continue
+    if (!('characters' in target.values || 'fontSize' in target.values)) continue
     const font = target.node.fontName
     target.font = { family: font.family, style: font.style }
     fonts.set(JSON.stringify(target.font), target.font)
@@ -202,7 +214,7 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
   validateAll()
   for (const guard of guards) guard()
   step('authorize')
-  const baseline = { reference: state.reference, index: state.index, rounds: state.rounds, before }
+  const baseline = { ...state, before }
   if (job.validationOnly === true) return baseline
   const permit = await post('authorize', baseline)
   step('recheck-baseline')
@@ -229,18 +241,28 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
   for (const edit of edits) {
     active()
     const node = targets.get(edit.node).node
-    if (node.removed || node[edit.property] !== edit.before) throw Error('stale-target')
+    if (node.removed || current(node, edit.property) !== edit.before) throw Error('stale-target')
     if (edit.property === 'characters') node.characters = edit.value
     else if (edit.property === 'opacity') node.opacity = edit.value
     else if (edit.property === 'x') node.x = edit.value
     else if (edit.property === 'y') node.y = edit.value
-    else node.resizeWithoutConstraints(edit.value, node.height)
-    if (node[edit.property] !== edit.value) throw Error('stale-target')
+    else if (edit.property === 'width') node.resizeWithoutConstraints(edit.value, node.height)
+    else if (edit.property === 'height') node.resizeWithoutConstraints(node.width, edit.value)
+    else if (edit.property === 'fill') {
+      const color = {}
+      for (const [i,k] of ['r','g','b'].entries()) color[k] = Math.fround(parseInt(edit.value.slice(i*2+1, i*2+3), 16) / 255)
+      node.fills = [{ ...node.fills[0], color }]
+    } else if (edit.property === 'name') node.name = edit.value
+    else if (edit.property === 'fontSize') node.fontSize = edit.value
+    else if (edit.property === 'cornerRadius') node.cornerRadius = edit.value
+    else if (edit.property === 'strokeWeight') node.strokeWeight = edit.value
+    else throw Error('unsafe-target')
+    if (current(node, edit.property) !== edit.value) throw Error('stale-target')
   }
   const result = edits.map(edit => {
     const node = targets.get(edit.node).node
-    if (node.removed || node[edit.property] !== edit.value) throw Error('stale-target')
-    return { node: node.id, property: edit.property, value: node[edit.property] }
+    if (node.removed || current(node, edit.property) !== edit.value) throw Error('stale-target')
+    return { node: node.id, property: edit.property, value: current(node, edit.property) }
   })
   return coordinated ? { edits: result } : result[0]
 }

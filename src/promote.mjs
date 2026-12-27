@@ -1,3 +1,4 @@
+import { sharedDestination } from './rounds.mjs'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { readPrivate } from './private-platform.mjs'
@@ -10,10 +11,9 @@ import { digest, privateDir, ready } from './local.mjs'
 import { once, promotionHistory, promotionReceipt, read, stamp, uuid } from './plan.mjs'
 import { baseline, loadRevision, preflightPrepared } from './revise.mjs'
 import { compare, compareObservation, loadSample, restore, save } from './revision-evidence.mjs'
-import { sameDestination } from './destination.mjs'
-import { sameCopyProof, checkDestination, checkCapacity, checkSelection, comparePromotion, destinationFrames, hash, placement, sample } from './promotion-evidence.mjs'
+import { confirmPair, needsConfirmation, checkDestination, checkCapacity, checkSelection, comparePromotion, destinationFrames, hash, placement, sample } from './promotion-evidence.mjs'
 import { dispatch } from './one-shot.mjs'
-import { inspect, needsAttention, viewportBaseline } from './journal.mjs'
+import { inspect, needsAttention, viewportBaseline, prepareHistory, observedHistory } from './journal.mjs'
 import { writeAttempt } from './write-attempt.mjs'
 import { comparisonHTML } from './layout-report.mjs'
 import { assertDecodable } from './pixel-diff.mjs'
@@ -71,9 +71,10 @@ function target(base, destination, newPage, registered = base.ctx.registered) {
     check(newPage !== data.pageName && !pages.some(p => p.name === newPage), 'destination-exists')
     return { create: true, id: null, name: newPage }
   }
-  const page = pages.find(p => p.id === destination)
-  check(page && page.id !== ctx.index.pageId && page.id !== data.pageId &&
-    !ctx.plan.sources?.some(pin => pin.path[0].id === page.id), 'invalid-destination')
+  const page = pages.find(p => p.id === destination) ?? sharedDestination(ctx, destination)
+  const baseSource = ctx.plan.sources ? ctx.plan.sources.some(pin => pin.path[0].id === destination) :
+    ctx.plan.referenceId !== null
+  check(page && (page.id !== ctx.index.pageId || baseSource || (ctx.plan.appendTo && ctx.plan.referenceId === null)) && page.id !== data.pageId, 'invalid-destination')
   return { create: false, id: page.id, name: page.name }
 }
 
@@ -97,6 +98,7 @@ export async function previewPromotion(root, input, runtime) {
     ...(binding && { binding }),
     parentOperation: ctx.plan.operation, parentDigest: ctx.digest, from, baseline: name,
     reviewHash: base.reviewHash, title, page, pageId: request.pageId, referenceId, order: data.order,
+    ...(ctx.plan.appendTo && { appendTo: ctx.plan.appendTo }),
     ...(ctx.plan.derive && { derive: true }),
     ...(ctx.plan.sources && { sources: ctx.plan.sources }),
     registered: ctx.registered, picks: selected(base, input.frame), destination }
@@ -110,6 +112,9 @@ export async function previewPromotion(root, input, runtime) {
     if (binding) checkBinding(ready(root).binding, binding)
     checkSelection(job, current)
     prior = current.scope.destination
+    if (![...ctx.index.pages, ...ctx.registered].some(p => p.id === destination.id)) {
+      check(sharedDestination(ctx, destination.id, prior), 'invalid-destination')
+    }
   }
   const { frames } = destinationFrames(prior)
   destination.hash = hash(prior)
@@ -144,13 +149,16 @@ function load(root, operation) {
   // successfully created page may already be in the current registry.
   const spec = target(base, dest.create ? undefined : dest.id, dest.create ? dest.name : undefined, plan.registered)
   const prior = dest.create ? null : read(join(dir, 'destination.json'))
+  if (!dest.create && ![...ctx.index.pages, ...plan.registered].some(p => p.id === dest.id)) {
+    check(sharedDestination(ctx, dest.id, prior, true), 'invalid-destination')
+  }
   const { frames } = destinationFrames(prior)
   const picks = selected(base, plan.picks.map(p => p.source).join(','))
   check(plan.effect === 'append-editable-copies' &&
     ctx.digest === plan.parentDigest && ctx.plan.operation === plan.parentOperation &&
     plan.reviewHash === base.reviewHash && plan.title === ctx.plan.title && plan.page === ctx.plan.page &&
     plan.referenceId === ctx.plan.referenceId && plan.pageId === request.pageId && equal(plan.order, base.data.order) &&
-    plan.derive === ctx.plan.derive && equal(plan.sources, ctx.plan.sources) &&
+    plan.appendTo === ctx.plan.appendTo && plan.derive === ctx.plan.derive && equal(plan.sources, ctx.plan.sources) &&
     equal(dest, { ...spec, hash: hash(prior), order: frames.map(f => f.id) }) &&
     equal(placement(frames, picks), plan.picks), 'plan-changed')
   return { ...ctx, plan, digest, dir, request, approved: base, registered: plan.registered }
@@ -166,6 +174,7 @@ function prepare(ctx, result, persist = true) {
   if (persist) {
     for (const pick of ctx.plan.picks) {
       const i = ctx.request.frameIds.indexOf(pick.source)
+      if (hash(before.data.frames[i]) !== pick.layerHash) once(ctx.dir, 'approved-' + (i + 1) + '.json', ctx.approved.data.frames[i])
       if (digest(before.pngs[i]) !== pick.pngHash) once(ctx.dir, 'approved-' + (i + 1) + '.png', ctx.approved.pngs[i])
     }
     return save(join(ctx.dir, 'before'), before)
@@ -203,7 +212,7 @@ async function observation(ctx, root, runtime, before, prior, acknowledged) {
   const result = await observe(ctx, runtime)
   if (ctx.plan.binding) checkBinding(ready(root).binding, ctx.plan.binding)
   if (!acknowledged && nonExecution(ctx.dir, ctx.plan)) return { stopped: true }
-  const after = sample(ctx, result)
+  const after = observedHistory(ctx, sample(ctx, result))
   const directory = join(ctx.dir, 'after-' + randomUUID())
   const afterHash = save(directory, after)
   if (!acknowledged && !prior) {
@@ -230,20 +239,20 @@ export async function reconcile(root, operation, runtime, prior = viewportBaseli
   if (nonExecution(ctx.dir, ctx.plan)) return resolved
   const before = restore(ctx)
   const acknowledged = existsSync(join(ctx.dir, 'promoted.json'))
+  prepareHistory(ctx, prior)
   const first = await observation(ctx, root, runtime, before, prior, acknowledged)
   if (first.stopped) return resolved
   let observed = first, renderCheck
-  const needsConfirmation = ({ changes }) => changes.roundedSourceInk || changes.copies.some(c => c.pixelChanges)
-  if (needsConfirmation(first)) {
+  if (needsConfirmation(first.changes)) {
     // Only another observation, never a second writer. An exact fresh
     // result can recover a transient mismatch. Any non-exact result must
     // be independently reproducible with all protected data intact.
-    check(acknowledged, 'copy-pixels-mismatch')
     observed = await observation(ctx, root, runtime, before, prior, acknowledged)
-    if (needsConfirmation(observed)) {
-      check(equal(first.after.data, observed.after.data), 'protected-state-changed')
-      check(sameCopyProof(first.changes.copies, observed.changes.copies) &&
-        sameDestination(first.after.scope.destination, observed.after.scope.destination), 'copy-pixels-mismatch')
+    check(!observed.stopped && equal(first.changes.destination, observed.changes.destination) &&
+      equal(first.changes.copies.map(c => c.copy), observed.changes.copies.map(c => c.copy)), 'confirmation-mismatch')
+    if (needsConfirmation(observed.changes)) {
+      check(acknowledged || !observed.changes.copies.some(c => c.pixelChanges), 'promotion-unconfirmed')
+      confirmPair(first, observed)
       renderCheck = [first, observed].map(({ directory, afterHash }) => ({ receipt: basename(directory), afterHash }))
       if (observed.changes.copies.some(c => c.renderEvidence?.classification === 'mismatch')) {
         const failure = new Error('copy-pixels-mismatch')
@@ -264,6 +273,7 @@ export async function reconcile(root, operation, runtime, prior = viewportBaseli
   const report = { status: 'verified', operation, digest: ctx.digest, at: stamp(), directory, afterHash,
     execution: 'confirmed', rendering: copies.some(c => c.pixelChanges) ? 'bounded-edge' : 'exact',
     ...(renderCheck && { renderCheck }),
+    ...(after.history && { verifiedHistory:after.history.steps }),
     ...(first !== observed && { recovery: { mode: 'read-only', observations: 2, replayed: false } }),
     ...(ctx.plan.binding && { binding: ctx.plan.binding, browserObservation: browserObservation(ctx) }),
     parentOperation: ctx.plan.parentOperation, from: ctx.plan.from, baseline: ctx.plan.baseline,
