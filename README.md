@@ -150,4 +150,6 @@ Desktop setup imports the bundled Creative Figma Bridge. When using Chrome, work
 
 To uninstall the command, run `npm uninstall -g creative-figma`. This leaves the local journal, browser profile and Desktop plugin registration in place.
 
-Licensed under the [MIT License](LICENSE). This project has no affiliation with or endorsement from Figma.
+[Privacy notice](https://github.com/rcaferati/creative-figma-cli/blob/main/PRIVACY.md) · [MIT License](LICENSE)
+
+This project has no affiliation with or endorsement from Figma.
