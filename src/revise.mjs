@@ -4,6 +4,7 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { readPrivate } from './private-platform.mjs'
 import { basename, join } from 'node:path'
 import { isDeepStrictEqual as equal } from 'node:util'
+import { checkScope } from './evidence-limits.mjs'
 import { check } from './commands.mjs'
 import { checkBinding, readiness } from './browser-home.mjs'
 import { digest, privateDir, ready } from './local.mjs'
@@ -206,6 +207,7 @@ export function loadRevision(root, operation) {
 
 function prepare(ctx, result, persist = true) {
   const sample = evidence(ctx, result)
+  checkScope(sample.scope)
   const { edit } = ctx.plan
   const targets = new Set()
   if (Array.isArray(edit)) {

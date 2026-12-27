@@ -1,3 +1,4 @@
+import { taskTimeout } from './task-budget.mjs'
 import { channel as diagnostics } from 'node:diagnostics_channel'
 import { EventEmitter } from 'node:events'
 import { check } from './commands.mjs'
@@ -199,7 +200,7 @@ export function browserRuntime(root, editor, binding, lifetime, noteWrite = () =
     async function pump() {
       let reply = null, operation
       while (!cancelled) {
-        const message = await step(reply, 100000)
+        const message = await step(reply, taskTimeout)
         if (cancelled || message === null) return
         check(message.valid === true, 'browser-context-changed')
         const permit = message.endpoint.endsWith('/authorize')

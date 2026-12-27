@@ -1,3 +1,4 @@
+import { readTimeout } from './task-budget.mjs'
 import { fork } from 'node:child_process'
 import { parseArgs } from 'node:util'
 import { check, validate } from './commands.mjs'
@@ -37,7 +38,7 @@ function startOwner(base, background) {
   })
 }
 
-export async function browserRequest(root, request, timeout = 240000) {
+export async function browserRequest(root, request, timeout = readTimeout) {
   const { base, workspace, binding } = browserHome(root) ?? {}
   check(base, 'browser-setup-required')
   const result = await reuse(address(base), { ...request, workspace, binding, build: browserBuild() }, { timeout, bytes: 2097152 })

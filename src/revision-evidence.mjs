@@ -2,13 +2,14 @@ import { isDeepStrictEqual as equal } from 'node:util'
 import { lstatSync, mkdirSync } from 'node:fs'
 import { win32, join } from 'node:path'
 import { readPrivate } from './private-platform.mjs'
+import { checkReceipt, receiptLimit } from './evidence-limits.mjs'
 import { check } from './commands.mjs'
 import { digest, privateDir } from './local.mjs'
 import { once, read, sourcePins, uuid } from './plan.mjs'
 import { checkReference } from './reference-ink.mjs'
 import { verify } from './verify.mjs'
 import { verifyDrafts } from './verify-drafts.mjs'
-import { protectedInk, roundedSourceInk } from './verify-copy.mjs'
+import { compareScope, protectedInk, roundedSourceInk } from './verify-copy.mjs'
 import { compareLayout } from './layout-proof.mjs'
 import { sameDestination } from './destination.mjs'
 import { sameRaster } from './pixel-diff.mjs'
@@ -97,7 +98,7 @@ function verifyReferences(ctx, observed) {
 
 export function evidence(ctx, result) {
   const { request, plan } = ctx
-  const { draft, view, roots, additional, reference } = result
+  const { draft, view, roots, additional, additionalInk, reference } = result
   const { data, pngs } = verifyDrafts(request, draft)
   check(data.pageName === plan.page && equal(data.order, plan.order) &&
     Array.isArray(roots) && new Set(roots).size === roots.length &&
@@ -108,7 +109,7 @@ export function evidence(ctx, result) {
   // The receiver checks membership against the live, verified page list.
   // The saved base index intentionally excludes later drafts and promotions.
   check(validView(view), 'invalid-view')
-  const scope = { view, roots, additional, reference: ref.data, index: ctx.index, parentOperation: plan.parentOperation }
+  const scope = { view, roots, additional, ...(additionalInk && { additionalInk }), reference: ref.data, index: ctx.index, parentOperation: plan.parentOperation }
   return { data, scope, pngs, reference: ref.png, ...(ref.changes?.length && { referenceChanges:ref.changes }) }
 }
 
@@ -136,6 +137,7 @@ export function save(dir, sample) {
   mkdirSync(dir, { mode: 0o700 })
   const files = {}
   function saveFile(name, bytes) {
+    checkReceipt(name, bytes)
     once(dir, name, bytes)
     files[name] = digest(bytes)
   }
@@ -161,7 +163,7 @@ export function loadSample(ctx, name, manifestHash) {
   const files = read(join(dir, 'files.json'))
   check(manifestHash === digest(JSON.stringify(files)), 'before-evidence-changed')
   function bytes(name) {
-    const data = readPrivate(join(dir, name))
+    const data = readPrivate(join(dir, name), 'before-evidence-changed', receiptLimit(name))
     check(files[name] === digest(data), 'before-evidence-changed')
     return data
   }
@@ -225,19 +227,18 @@ function originalObservation(ctx, baseline) {
 function checkProtected(ctx, before, original, after) {
   function surroundings({ view, destination, ...rest }) { return rest }
   // The full destination (including every copied ID) lives in scope.
-  check(equal(surroundings(original.scope), surroundings(after.scope)) &&
-    sameDestination(original.scope.destination, after.scope.destination) &&
+  compareScope(surroundings(original.scope), surroundings(after.scope))
+  check(sameDestination(original.scope.destination, after.scope.destination) &&
     sameRaster(original.pngs, after.pngs) && sameRaster(original.reference, after.reference), 'protected-state-changed')
   if (!equal(original.data, after.data)) {
-    // Only the promotion's selected source ink may round. Anchor both
-    // observations to the immutable pre-write tree to prevent gradual drift.
+    // Anchor every protected frame independently to prevent gradual drift.
     if (ctx.plan.action === 'revise') {
       protectedInk(original.data, after.data, original.pngs, after.pngs, 'protected-state-changed')
       return
     }
     check(ctx.plan.action === 'promote', 'protected-state-changed')
-    roundedSourceInk(before.data, original.data, ctx.plan.picks)
-    roundedSourceInk(before.data, after.data, ctx.plan.picks)
+    protectedInk(before.data, original.data, before.pngs, original.pngs, 'protected-state-changed')
+    protectedInk(before.data, after.data, before.pngs, after.pngs, 'protected-state-changed')
   }
 }
 
@@ -273,16 +274,19 @@ export function compareObservation(ctx, before, after, baseline, strict) {
   // would hide fresh evidence or make validation depend on the current camera.
   const verified = strict(before, { ...after, scope: { ...after.scope, view: initial } })
   if (ctx.plan.action === 'revise' && verified.roundedControlInk) {
-    const approved = ctx.reviewed ?? reviewedSnapshot(join(ctx.dir, '..', '..'), ctx.plan).data
+    const approved = ctx.reviewed ? { data:ctx.reviewed, pngs:ctx.reviewedPngs }
+      : reviewedSnapshot(join(ctx.dir, '..', '..'), ctx.plan)
     const controls = new Set(verified.roundedControlInk)
     for (const [i, frame] of after.data.frames.entries()) {
-      const saved = approved.frames[i]
+      const saved = approved.data.frames[i]
       for (const [j, node] of frame.layers.entries()) {
         if (!controls.has(node.id) || saved?.layers[j]?.id !== node.id) continue
         const prior = saved.layers[j]
         if (!equal(prior.absoluteRenderBounds, before.data.frames[i].layers[j].absoluteRenderBounds)) {
+          const png = approved.pngs?.[i]
+          const witness = Buffer.isBuffer(png) && sameRaster(png, after.pngs[i]) ? [[png], [after.pngs[i]]] : []
           roundedSourceInk({ frames: [{ id: frame.id, layers: [prior] }] },
-            { frames: [{ id: frame.id, layers: [node] }] }, [{ source: frame.id }])
+            { frames: [{ id: frame.id, layers: [node] }] }, [{ source: frame.id }], ...witness)
         }
       }
     }

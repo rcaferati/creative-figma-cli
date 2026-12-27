@@ -29,6 +29,8 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
       if (figma.editorType !== 'figma' || (transport ? !transport.valid() : figma.command !== 'pair') ||
           figma.root.name !== job.title || view() !== initial) throw Error('context-changed')
     }
+    transfer.monitor(check, post)
+    let previous
     async function snapshot(onGuard) {
       check()
       const request = job.sourceIds ? { kind: 'sources', targets: job.sourceIds }
@@ -42,7 +44,8 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
       check()
       const index = await observe(figma, { kind: 'index', basePageId: job.basePageId }, undefined, (onGuard || job.roundBaseIds || job.roundBatches) && pin)
       check()
-      const append = job.appendTo && await appendEvidence(figma, job, observe, check, pin)
+      const append = job.appendTo && await appendEvidence(figma, job, observe, check, pin, !onGuard && previous)
+      if (onGuard && job.options && append) previous = append
       const images = reference && !job.parentOperation
         ? await referenceImages(figma, reference, job.derive, observe, check, pin) : undefined
       const rounds = await roundStamps(figma, check, job.roundBaseIds, onGuard, job.roundBatches)
@@ -90,6 +93,12 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
       }
     }
     const result = await task(figma, job, snapshot, post, check, step)
+    if (transport && job.preflight && !job.edit) {
+      check()
+      await post('checkpoint', { result })
+      check()
+    }
+    if (job.preflight && (!transport || job.edit)) await post('captured', {})
     step('capture-result')
     const state = await snapshot()
     check()
@@ -99,10 +108,6 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
       const v = figma.viewport
       completion.view = { page: figma.currentPage.id, selection: figma.currentPage.selection.map(n => n.id),
         center: v.center, zoom: v.zoom, bounds: v.bounds }
-    }
-    if (transport && job.preflight && !job.edit) {
-      await post('checkpoint', completion)
-      check()
     }
     await post('complete', completion)
   } catch (e) {
@@ -183,6 +188,8 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
     }
     throw error
   }
+  const finishBy = permit.finishBy ?? Date.now() + 180000
+  if (!Number.isFinite(finishBy) || Date.now() >= finishBy) throw Error('bridge-timeout')
   const protectedIds = new Set(before.append?.roots.map(root => root.id))
   let target = existing
   if (!target) {
@@ -213,6 +220,7 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
   })
   function currentDraft() {
     check()
+    if (Date.now() >= finishBy) throw Error('bridge-timeout')
     if (target.removed || target.name !== job.page || (!existing && !documentResident && target.id === figma.currentPage.id) ||
         (check.tags ? check.tags.read(target, operationKey) : target.getPluginData(operationKey)) !== job.operation) throw Error('wrong-draft')
     if (documentResident && figma.currentPage.id !== page.id) protect(figma.currentPage)
@@ -373,6 +381,11 @@ export async function inspect(figma, job, snapshot, post, check, inspectDrafts) 
     }
     return children.filter(n => !appended.has(n.id))
   }
+  if (job.request.observedFrame) {
+    if (!check.tags || !job.appendTo || !job.derive || job.parentOperation) throw Error('invalid-task')
+    return inspectDrafts(figma, { basePageId, pageId:job.appendTo, appendTo:job.appendTo,
+      frameIds:[job.request.observedFrame] }, verify => { check.afterRead = verify })
+  }
   if (job.request.discover === true) {
     // Include both collisions on name and duplicates of the operation tag.
     // A copied or renamed page must never be chosen by position.
@@ -453,7 +466,7 @@ export async function inspect(figma, job, snapshot, post, check, inspectDrafts) 
 
 // Serialized into both readers and writers. A page can host many independent
 // batches. Never rely on its name, its selection or its original owner's tag.
-export async function appendEvidence(figma, job, observe, check, pin) {
+export async function appendEvidence(figma, job, observe, check, pin, previous) {
   const page = figma.root.children.find(p => p.id === job.appendTo)
   if (!page || page.removed || page.name !== job.page) throw Error('invalid-destination')
   if (page.id !== figma.currentPage.id) await page.loadAsync()
@@ -475,7 +488,7 @@ export async function appendEvidence(figma, job, observe, check, pin) {
         JSON.stringify(marker.frameIds) !== JSON.stringify(job.request.frameIds)) throw Error('wrong-draft')
     return { marker }
   }
-  const added = new Set(marker ? marker.members : [])
+  const added = new Set(marker ? marker.members : job.request?.observedFrame ? [job.request.observedFrame] : [])
   const trees = [], images = []
   // Include an independent scale-one witness only for roots with eligible
   // paint. Never drop a tree, even if the optional render budget runs out.
@@ -484,8 +497,18 @@ export async function appendEvidence(figma, job, observe, check, pin) {
   for (const root of roots) {
     if (added.has(root.id)) continue
     const tree = await observe(figma, { kind:'layers', target:root.id }, undefined, pin)
-    trees.push(tree)
     check()
+    // Only the final capture in this one writer can reuse the permit's
+    // snapshot. Re-read and guard EVERY tree. An observer always starts cold.
+    const i = trees.length
+    if (previous && previous.roots[i]?.id === root.id &&
+        JSON.stringify(tree) === JSON.stringify(previous.trees[i])) {
+      trees.push({ unchanged:root.id })
+      images.push(null)
+      if (check.progress) await check.progress('append', trees.length, roots.length - added.size)
+      continue
+    }
+    trees.push(tree)
     let png = null
     const node = children.get(root.id)
     if (budget > 0 && typeof node?.exportAsync === 'function' &&
@@ -501,6 +524,7 @@ export async function appendEvidence(figma, job, observe, check, pin) {
       }
     }
     images.push(png)
+    if (check.progress) await check.progress('append', trees.length, roots.length - added.size)
   }
   return { roots, trees, marker, images }
 }

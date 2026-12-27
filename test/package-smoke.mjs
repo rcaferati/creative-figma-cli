@@ -37,7 +37,7 @@ test('packed executable, detached worker and follow-up processes work outside th
       assert.doesNotMatch(entry.path, /\.node$|\/node_modules\//)
       continue
     }
-    assert.match(entry.path, /^(README\.md$|AGENTS\.md$|LICENSE$|package\.json$|(bin|src|desktop|bridge|docs|examples|skills)\/)/)
+    assert.match(entry.path, /^(README\.md$|PRIVACY\.md$|AGENTS\.md$|LICENSE$|package\.json$|(bin|src|desktop|bridge|docs|examples|skills)\/)/)
     assert.doesNotMatch(entry.path, /(\.sock|\.tgz|\.env|receipt\.json|manifest\.json|code\.js)$/)
     assert.doesNotMatch(entry.path, /(?:^|\/)(?:\.|(?:chrome-profile|profile|rehearsal|grants?|sessions?|operations|reads|private)\/)/i)
     assert.doesNotMatch(entry.path, /(?:^|\/)(?:browser|target|issued|started|plan)\.json$|\.(?:pem|key)$/i)

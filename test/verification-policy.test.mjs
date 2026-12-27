@@ -3,6 +3,7 @@ import test from 'node:test'
 import { crc32, deflateSync } from 'node:zlib'
 import { compare } from '../src/revision-evidence.mjs'
 import { checkCapacity, checkSelection } from '../src/promotion-evidence.mjs'
+import { protectedInk, roundedSourceInk } from '../src/verify-copy.mjs'
 import { sameRaster } from '../src/pixel-diff.mjs'
 import { digest } from '../src/local.mjs'
 import { transfer } from '../bridge/transfer.mjs'
@@ -126,7 +127,134 @@ test('preflight projects the next copy before allowing any destination to overfl
   const frame = { id: '1:1', layers: Array(10000).fill({}) }
   const source = { draft: { frames: [frame] }, additional: [] }
   const captured = count => ({ source, destination: { draft: { frames: Array(count).fill(frame) } } })
-  checkCapacity(ctx, captured(3))
-  assert.throws(() => checkCapacity(ctx, captured(4)), /destination-full/)
-  assert.throws(() => checkCapacity(ctx, captured(24)), /destination-full/)
+  checkCapacity(ctx, captured(7))
+  assert.throws(() => checkCapacity(ctx, captured(8)), /destination-full/)
+  assert.throws(() => checkCapacity(ctx, captured(64)), /destination-full/)
+})
+
+test('stationary clipped frames require identical pixels, exact layout and compatible endpoint intervals', () => {
+  const box = { x:27665, y:5031.2431640625, width:262, height:193.51319885253906 }
+  const node = { id:'1:2', type:'FRAME', visible:true, opacity:1, isMask:false, clipsContent:true,
+    cornerRadius:0, rotation:0, effects:[], strokes:[], fills:[{ type:'SOLID', visible:true, opacity:1 }],
+    width:box.width, height:box.height, relativeTransform:[[1,0,0],[0,1,0]],
+    absoluteBoundingBox:box, absoluteRenderBounds:{...box, height:193.513671875} }
+  const scope = n => ({frames:[{id:'1:1',layers:[n]}]})
+  const initial = scope(node), fresh = scope({...node, absoluteRenderBounds:box})
+  const compare = (a,b,png=pngAt()) => protectedInk(a,b,[pngAt()],[png],'changed')
+  assert.deepEqual(compare(initial,fresh),[node.id])
+  assert.deepEqual(compare(fresh,initial),[node.id])
+  assert.throws(() => roundedSourceInk(initial,fresh,[{source:'1:1'}]),/protected-state-changed/)
+  assert.throws(() => compare(initial,fresh,pngAt([1,1])),/changed/)
+  assert.throws(() => protectedInk(initial,fresh,[null],[null],'changed'),/changed/)
+  for (const change of [{ clipsContent:false },{ rotation:1 },{ effects:[{}] },{ isMask:true }]) {
+    assert.throws(() => compare(scope({...node,...change}),scope({...node,...change,absoluteRenderBounds:box})),/changed/)
+  }
+  for (const change of [{height:box.height+1}, {absoluteRenderBounds:{...box,height:193.51416015625}},
+    {absoluteRenderBounds:{...box,y:box.y+1/2048}}]) {
+    assert.throws(() => compare(fresh,scope({...node,...change})),/changed/)
+  }
+})
+
+test('a centered stroke can round its opposing edges only with its native paint anchor and full pixels', () => {
+  const node = { id:'1:2', type:'VECTOR', rotation:0, isMask:false, effects:[], visible:true,
+    vectorPaths:[{data:'M 0 0 L 12 0'}], strokeAlign:'CENTER', strokeCap:'ROUND', strokes:[{}],
+    strokeWeight:Math.fround(1.44), absoluteBoundingBox:{x:100,y:5254.5,width:12,height:0},
+    absoluteRenderBounds:{x:100,y:5253.7802734375,width:12,height:1.439453125} }
+  const next = {...node,absoluteRenderBounds:{...node.absoluteRenderBounds,y:5253.77978515625,height:1.4404296875}}
+  const source = '1:1'
+  const sample = n => ({data:{frames:[{id:source,layers:[n]}]},pngs:[pngAt()]})
+  const approved = sample(node)
+  const pick = { source, layerHash:digest(JSON.stringify(approved.data.frames[0])), pngHash:digest(approved.pngs[0]) }
+  const ctx = { plan:{picks:[pick]}, approved, request:{frameIds:[source]} }
+  assert.deepEqual(checkSelection(ctx,sample(next)),[node.id])
+  assert.throws(() => roundedSourceInk(approved.data,sample(next).data,[pick]),/protected-state-changed/)
+  assert.throws(() => checkSelection(ctx,{...sample(next),pngs:[pngAt([2,2])]}),/stale-source/)
+  for (const change of [{strokeWeight:2},{vectorPaths:[]},{effects:[{}]},
+    {absoluteRenderBounds:{...next.absoluteRenderBounds,height:1.44140625}}]) {
+    assert.throws(() => checkSelection(ctx,sample({...next,...change})),/stale-source/)
+  }
+})
+
+test('plain rectangle drift needs exact layout edges in an independent matching render', () => {
+  const node = {id:'1:2', type:'RECTANGLE', rotation:0, isMask:false, visible:true,
+    fills:[{visible:true}], strokes:[], effects:[],
+    absoluteBoundingBox:{x:238.71499633789062,y:5125.95556640625,width:1.4500000476837158,height:11.600000381469727},
+    absoluteRenderBounds:{x:238.71502685546875,y:5125.95556640625,width:1.45001220703125,height:11.60009765625}}
+  const frame = n => ({frames:[{id:'1:1',layers:[n]}]})
+  const next = {...node,absoluteRenderBounds:{...node.absoluteRenderBounds,x:238.71499633789062,width:1.4499969482421875}}
+  const check = (a,b) => protectedInk(frame(a),frame(b),[pngAt()],[pngAt()],'changed')
+  assert.deepEqual(check(node,next),[node.id])
+  assert.deepEqual(check(next,node),[node.id])
+  assert.throws(()=>check(node,{...next,absoluteRenderBounds:{...next.absoluteRenderBounds,x:238.71498107910156}}),/changed/)
+  assert.throws(()=>check(node,{...next,opacity:0.5}),/changed/)
+})
+
+import { compareScope } from '../src/verify-copy.mjs'
+import { rasterDigest } from '../src/pixel-diff.mjs'
+import { stagedTransfer, limits } from '../bridge/transfer.mjs'
+
+test('protected sibling measurements use independent scale-one pixels on every observation', async () => {
+  const measure = async (width, image, change = {}) => {
+    const frame = shot(2, 1, null, 0, 16384, width).data.frames[0]
+    const [root, path] = frame.layers
+    root.name = 'Sibling'
+    Object.assign(path, { vectorPaths:[{data:'M 0 0 L 12 0'}] }, change)
+    const result = { additional:[{kind:'layers',target:frame.id,layers:frame.layers}],
+      additionalImages:[image.toString('base64')] }
+    const receive = evidenceTransfer({ captures:'read' })
+    const { body } = await transfer('complete',{result},async (route,text) =>
+      receive('/'+route,JSON.parse(text),'bound'))
+    return body.result
+  }
+  const saved = await measure(10, pngAt())
+  const later = await measure(10 + 1/512, pngAt(null,0))
+  assert.deepEqual(saved.additionalInk,[rasterDigest(pngAt())])
+  assert.deepEqual(compareScope(saved,later),[req.node])
+  assert.deepEqual(compareScope({additional:saved.additional},saved),[])
+  assert.throws(()=>compareScope(saved,{additional:later.additional}),/protected-state-changed/)
+  for (const altered of [
+    await measure(10,pngAt([1,2])), await measure(10+1/512,pngAt(),{opacity:0.1}),
+    await measure(11,pngAt()), { ...later, additional:[] }
+  ]) assert.throws(()=>compareScope(saved,altered),/protected-state-changed/)
+  const before = shot(2), after = shot(2,0.5,[7,15])
+  Object.assign(before.scope,saved)
+  Object.assign(after.scope,later)
+  assert.deepEqual(compare(opacity,before,after).roundedSiblingInk,[req.node])
+  after.scope.additional[0].layers[1].opacity = 0.4
+  assert.throws(()=>compare(opacity,before,after),/scope-changed/)
+})
+
+test('the observer binds a separate draft to the same complete snapshot, including discovery', async () => {
+  const send = (wire, calls) => async (route, text) => {
+    calls.push(route)
+    return wire('/'+route, JSON.parse(text),'bound')
+  }
+  for (const transport of [transfer, (await import('node:vm')).runInNewContext(stagedTransfer)]) {
+    for (const nested of [true,false]) {
+      const draft = {pageId:'1:2',frames:[{data:'a'.repeat(limits.part)}]}
+      const input = {result:nested ? {draft,checkpoint:'id'} : draft,state:{append:{trees:[]}}}
+      const calls = []
+      const output = await transport('complete',input,send(evidenceTransfer({batch:true}),calls))
+      assert.deepEqual(output.body,input)
+      assert.deepEqual(calls,['part','part','batch','complete'])
+    }
+  }
+})
+
+test('missing, crossed, oversized and untrusted side transfers fail closed', async () => {
+  const draft = {pageId:'1:2',frames:[]}
+  const message = {state:{append:{trees:[]}},result:{batch:'1:2'}}
+  const fail = /unexpected-bridge-message|invalid-draft-frames/
+  assert.throws(()=>evidenceTransfer()('/batch',draft,'bound'),fail)
+  assert.throws(()=>evidenceTransfer({batch:true})('/complete',message,'bound'),fail)
+  assert.throws(()=>evidenceTransfer()('/complete',{result:{additionalInk:[]}},'bound'),fail)
+  assert.throws(()=>evidenceTransfer({captures:'read'})('/complete',{result:{witnesses:1}},'bound'),fail)
+  for (const next of [['/batch',draft,'bound'],['/complete',message,'issued'],
+    ['/complete',{...message,result:{batch:'2:2'}},'bound'],['/authorize',{},'bound']]) {
+    const receiver=evidenceTransfer({batch:true})
+    receiver('/batch',draft,'bound')
+    assert.throws(()=>receiver(...next),fail)
+  }
+  const huge = { ...draft,frames:[{s:'x'.repeat(limits.frame)}] }
+  await assert.rejects(transfer('complete',{...message,result:huge},()=>assert.fail('sent')),/payload-too-large/)
 })

@@ -1,3 +1,4 @@
+import { observedResult } from './observed-append.mjs'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -20,8 +21,8 @@ export function browserObservation({ dir, plan, instance }) {
   return instance === issued.instance ? 'issuing-editor' : 'different-editor'
 }
 
-// The writer has finished its native work and checked the result and state.
-// Commit a private ID witness BEFORE acknowledging the task. Like the other
+// A finished native result identifies what to inspect after an interruption.
+// This ID witness never proves state, completion or verification. Like the other
 // journal records this is evidence against mistakes, not a hostile local user.
 export function checkpoint(ctx, result) {
   const { plan, dir, instance } = ctx
@@ -62,12 +63,16 @@ export function associations(root, binding) {
     if (!exists(base)) continue
     for (const operation of readdirSync(privateDir(base)).filter(uuid)) {
       const dir = privateDir(join(base, operation))
-      if (!exists(file(dir))) continue
+      const recovered = join(dir,'recovered.json')
+      const observed = action === 'explore' && !exists(file(dir)) && exists(recovered) && read(recovered)
+      if (!exists(file(dir)) && !observed?.observation) continue
       const { plan, digest } = read(join(dir, 'plan.json'))
       if (!equal(plan.binding, binding)) continue
       check(plan.operation === operation && plan.action === action && digest === hash(plan), 'draft-checkpoint-invalid')
       const ack = join(dir, action === 'explore' ? 'created.json' : 'promoted.json')
-      const { result, checkpoint } = proof(dir, plan, read(join(dir, 'issued.json')), exists(ack) && read(ack))
+      const issued = read(join(dir, 'issued.json'))
+      const { result, checkpoint } = observed ? observedResult(dir,plan,issued,observed)
+        : proof(dir, plan, issued, exists(ack) && read(ack))
       if (action === 'explore') {
         const { pageId, frameIds, derivations, members } = result
         const suffix = plan.appendTo ? '-' + operation : ''

@@ -10,7 +10,7 @@ import { loadSample, validView } from './revision-evidence.mjs'
 import { checkDestination, sameDestination, selectedFrame, selectedPNG } from './destination.mjs'
 import { unavailableRead } from './observation.mjs'
 import { sameRaster } from './pixel-diff.mjs'
-import { roundedSourceInk } from './verify-copy.mjs'
+import { compareScope, protectedInk } from './verify-copy.mjs'
 
 const hash = value => digest(JSON.stringify(value))
 const valid = condition => check(condition, 'invalid-journal')
@@ -29,10 +29,12 @@ export function validateRefusal(dir, plan, issued) {
 function unchanged(before, after, plan) {
   const { view, destination, ...scope } = after.scope
   const { view: initial, destination: prior, ...original } = before.scope
-  if (!validView(initial) || !validView(view) || !equal(original, scope) || !sameDestination(prior, destination) ||
+  try { compareScope(original, scope) } catch { return false }
+  if (!validView(initial) || !validView(view) || !sameDestination(prior, destination) ||
       !sameRaster(before.reference, after.reference) || !sameRaster(before.pngs, after.pngs)) return false
   if (plan.action === 'revise') return equal(before.data, after.data)
-  roundedSourceInk(before.data, after.data, plan.picks)
+  try { protectedInk(before.data, after.data, before.pngs, after.pngs, 'protected-state-changed') }
+  catch { return false }
   return true
 }
 
@@ -127,8 +129,8 @@ function evidence(dir, plan, observation, instance, at) {
   for (const pick of plan.picks) {
     const i = before.data.frames.findIndex(frame => frame.id === pick.source)
     valid(i >= 0)
-    approved.frames[i] = selectedFrame(dir, pick, i, before.data.frames[i])
-    selectedPNG(dir, pick, i, before.pngs[i])
+    const png = selectedPNG(dir, pick, i, before.pngs[i])
+    approved.frames[i] = selectedFrame(dir, pick, i, before.data.frames[i], png, before.pngs[i])
   }
   const captures = entries.filter(n => n.startsWith('after-')).sort().map(name => {
     valid(uuid(name.slice(6)))
@@ -137,8 +139,8 @@ function evidence(dir, plan, observation, instance, at) {
     const afterHash = hash(read(join(folder, 'files.json')))
     const after = loadSample(ctx, name, afterHash)
     valid(unchanged(before, after, plan))
-    roundedSourceInk(approved, after.data, plan.picks)
-    return { name, afterHash, rounded: roundedSourceInk(before.data, after.data, plan.picks).length }
+    protectedInk(approved, after.data, before.pngs, after.pngs, 'protected-state-changed')
+    return { name, afterHash, rounded: protectedInk(before.data, after.data, before.pngs, after.pngs, 'protected-state-changed').length }
   })
   valid(captures.some(c => c.name === observation))
   if (!issued.refusal) valid(captures.some(c => c.name !== observation && c.afterHash === issued.before))

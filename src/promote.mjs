@@ -124,7 +124,7 @@ export async function previewPromotion(root, input, runtime) {
   const dir = join(privateDir(join(ctx.paths.base, 'promotions'), true), plan.operation)
   mkdirSync(dir, { mode: 0o700 })
   const result = { plan, digest: hash(plan) }
-  if (prior) once(dir, 'destination.json', prior)
+  if (prior) once(dir, 'destination.json', JSON.stringify(prior) + '\n')
   once(dir, 'plan.json', result)
   return result
 }

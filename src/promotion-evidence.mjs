@@ -1,13 +1,14 @@
 import { isDeepStrictEqual as equal } from 'node:util'
 import { join } from 'node:path'
 import { proof as browserProof } from './browser-proof.mjs'
+import { limits, jsonSize as size } from './evidence-limits.mjs'
 import { check } from './commands.mjs'
 import { sameRaster } from './pixel-diff.mjs'
 import { digest } from './local.mjs'
 import { read, uuid } from './plan.mjs'
 import { destinationFrames, checkDestination, checkAppend, selectedFrame, selectedPNG, sameDestination } from './destination.mjs'
 import { evidence, referenceTrees, restore, loadSample, compareObservation } from './revision-evidence.mjs'
-import { protectedInk, roundedSourceInk, verifyRenderedCopy } from './verify-copy.mjs'
+import { compareScope, protectedInk, roundedSourceInk, verifyRenderedCopy } from './verify-copy.mjs'
 
 export { roundedSourceInk, destinationFrames, checkDestination }
 export const hash = value => digest(JSON.stringify(value))
@@ -43,47 +44,48 @@ export function sample(ctx, result) {
 // Reserve room for new IDs, position-dependent number lengths and PNG
 // variation. This is an admission estimate. Always enforce actual read limits.
 export function checkCapacity(ctx, raw) {
-  const mib = 1024 * 1024
-  const size = data => Buffer.byteLength(JSON.stringify(data))
   const frames = raw.destination?.draft?.frames ?? []
   let bytes = size(raw.destination)
   let layers = frames.reduce((sum, f) => sum + f.layers.length, 0)
-  check(frames.length + ctx.plan.picks.length <= 24, 'destination-full')
+  check(frames.length + ctx.plan.picks.length <= limits.frames, 'destination-full')
   for (const pick of ctx.plan.picks) {
     const frame = raw.source.draft.frames.find(f => f.id === pick.source)
     check(frame, 'wrong-frame')
     layers += frame.layers.length
     const estimate = size(frame) + frame.layers.length * 32 + 4096
-    check(estimate <= 30 * mib, 'destination-full')
+    check(estimate <= limits.frame, 'destination-full')
     bytes += estimate
   }
   const reference = size(ctx.reference)
   const source = size(raw.source)
-  check(layers <= 40000 && bytes <= 64 * mib && bytes + source + reference +
-    size(ctx.index) < 156 * mib && bytes + reference + size(raw.source.additional) +
-    size(ctx.index) < 95 * mib, 'destination-full')
+  // The envelope includes the source, index and pinned references. It
+  // strictly contains the stored scope and its projected destination.
+  check(layers <= limits.layers && bytes + source + reference +
+    size(ctx.index) + limits.reserve <= limits.transfer, 'destination-full')
 }
 
 export function checkSelection(ctx, live) {
   const rounded = []
   for (const pick of ctx.plan.picks) {
     const index = ctx.request.frameIds.indexOf(pick.source)
-    check(index >= 0 &&
-      (digest(live.pngs[index]) === pick.pngHash ||
-        (ctx.approved.pngs?.[index] && digest(ctx.approved.pngs[index]) === pick.pngHash &&
-          sameRaster(live.pngs[index], ctx.approved.pngs[index]))), 'stale-source')
+    check(index >= 0 && Buffer.isBuffer(live.pngs[index]), 'stale-source')
+    const observedPNG = live.pngs[index]
+    const approvedPNG = digest(observedPNG) === pick.pngHash ? observedPNG : ctx.approved.pngs?.[index]
+    check(Buffer.isBuffer(approvedPNG) && digest(approvedPNG) === pick.pngHash &&
+      sameRaster(observedPNG, approvedPNG), 'stale-source')
     const approved = ctx.approved.data.frames[index], observed = live.data.frames[index]
     if (equal(observed, approved)) continue
     check(approved?.id === pick.source && hash(approved) === pick.layerHash, 'stale-source')
     try {
-      rounded.push(...roundedSourceInk({ frames:[approved] }, { frames:[observed] }, [pick]))
+      rounded.push(...roundedSourceInk({ frames:[approved] }, { frames:[observed] }, [pick],
+        [approvedPNG], [observedPNG]))
     } catch { throw new Error('stale-source') }
   }
   return rounded
 }
 
 export function placement(frames, picks) {
-  check(frames.length + picks.length <= 24, 'destination-full')
+  check(frames.length + picks.length <= limits.frames, 'destination-full')
   const ends = frames.map(f => {
     const node = f.layers[0]
     const box = node.absoluteBoundingBox || node
@@ -104,9 +106,9 @@ export function comparePromotion(ctx, before, after, { reportMismatch = false } 
   const { destination: prior, ...beforeScope } = before.scope
   const { destination: dest, ...afterScope } = after.scope
   check(equal(beforeScope.view, afterScope.view), 'context-changed')
-  check(equal(beforeScope, afterScope) && sameRaster(before.reference, after.reference) && sameRaster(before.pngs, after.pngs),
-  'protected-state-changed')
-  const sinceRead = roundedSourceInk(before.data, after.data, plan.picks)
+  const siblings = compareScope(beforeScope, afterScope)
+  check(sameRaster(before.reference, after.reference), 'protected-state-changed')
+  const sinceRead = protectedInk(before.data, after.data, before.pngs, after.pngs, 'protected-state-changed')
   const sinceApproval = checkSelection(ctx, before)
   // Do not allow two individually small changes to accumulate.
   if (sinceApproval.length && sinceRead.length) checkSelection(ctx, after)
@@ -157,6 +159,7 @@ export function comparePromotion(ctx, before, after, { reportMismatch = false } 
   })
   return { destination: { id: dest.id, name: dest.name }, copies, previousEntries: count,
     ...(rounded.length && { roundedSourceInk: rounded }),
+    ...(siblings.length && { roundedSiblingInk: siblings }),
     ...(priorChanges.length && { roundedPriorInk: priorChanges }),
     unchangedSources: before.data.frames.map(f => f.id), referenceUnchanged: true, viewUnchanged: true,
     unchangedSourceLayers: before.data.frames.reduce((total, f) => total + f.layers.length, 0) }
@@ -170,7 +173,7 @@ export function sameCopyProof(a, b) {
 }
 
 export function needsConfirmation(changes) {
-  return Boolean(changes.roundedSourceInk?.length || changes.roundedPriorInk?.length ||
+  return Boolean(changes.roundedSiblingInk?.length || changes.roundedSourceInk?.length || changes.roundedPriorInk?.length ||
     changes.copies.some(c => c.pixelChanges || c.roundedVectorInk?.length || c.roundedShapeInk?.length))
 }
 
@@ -191,6 +194,8 @@ function witness(dir, plan, ack, changes) {
 // cannot authorize drift or substitute a different copy on a later read.
 export function confirmPair(first, second) {
   const a = first.changes, b = second.changes
+  const controls = ({ view, destination, ...scope }) => scope
+  compareScope(controls(first.after.scope), controls(second.after.scope))
   protectedInk(first.after.data, second.after.data, first.after.pngs, second.after.pngs, 'protected-state-changed')
   check(sameCopyProof(a.copies, b.copies) && sameDestination(first.after.scope.destination, second.after.scope.destination),
     a.copies.some(c => c.pixelChanges) || b.copies.some(c => c.pixelChanges)
@@ -212,8 +217,8 @@ export function renderProof(dir, plan, ack, scope, pair, baseline) {
   ctx.approved = { ...before, data: { ...before.data, frames: before.data.frames.slice() }, pngs: before.pngs.slice() }
   for (const pick of plan.picks) {
     const i = frameIds.indexOf(pick.source)
-    ctx.approved.data.frames[i] = selectedFrame(dir, pick, i, before.data.frames[i])
     ctx.approved.pngs[i] = selectedPNG(dir, pick, i, before.pngs[i])
+    ctx.approved.data.frames[i] = selectedFrame(dir, pick, i, before.data.frames[i], ctx.approved.pngs[i], before.pngs[i])
   }
   let previous
   for (const { receipt, afterHash } of pair) {

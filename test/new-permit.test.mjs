@@ -54,3 +54,50 @@ for (const drift of ['none', 'camera', 'source', 'destination', 'rounds', 'compo
     assert.equal(refused, entered ? 0 : 1)
   })
 }
+
+for (const scenario of ['slow', 'timeout', 'changed source', 'changed destination', 'lost load']) {
+  test('new promotion page uses one start permit during ' + scenario, async t => {
+    let now = 0, clones = 0
+    t.mock.method(Date, 'now', () => now)
+    const owner = { id:'1:1', name:'Drafts', getPluginData:()=>'parent' }
+    const source = { id:'1:2', parent:owner, type:'FRAME', getPluginData:()=>'', clone() {
+      clones++
+      return { id:'2:2', type:'FRAME', parent:owner, setPluginData() {} }
+    } }
+    owner.children = [source]
+    const root = { children:[owner] }
+    const editor = { root, currentPage:owner, createPage() {
+      const page = { id:'2:1', children:[], setPluginData(k,v) { this[k]=v }, getPluginData(k) { return this[k] },
+        appendChild(node) { this.children.push(node); node.parent=this },
+        async loadAsync() {
+          assert.equal(this['creative-figma-promotion'],'op')
+          now += scenario === 'timeout' ? 180000 : 10001
+          if (scenario === 'changed source') source.locked = true
+          if (scenario === 'changed destination') this.children.push({ id:'4:1' })
+          if (scenario === 'lost load') throw Error('lost')
+        } }
+      root.children.push(page)
+      return page
+    } }
+    const job = { page:owner.name, request:{ pageId:owner.id }, operation:'op', parentOperation:'parent',
+      destination:{ create:true, name:'Approved' }, picks:[{ source:source.id, x:0, y:0 }] }
+    const snapshot = async () => ({ index:{ pages:root.children.map(({id,name})=>({id,name})) },
+      rounds:root.children.slice(1).map(p=>({ pageId:p.id, operation:'op', promotion:true })) })
+    const sent = []
+    const post = async route => {
+      sent.push(route)
+      return { operation:'op', deadline:10000, finishBy:180000, refusal:'unused' }
+    }
+    const capture = async (...args) => {
+      args.at(-1)(()=>{},'source')
+      return { source:{ additional:[], roots:[source.id] }, destination:null }
+    }
+    const run = promote(editor,job,snapshot,post,()=>{},()=>{},capture)
+    if (scenario === 'slow') assert.equal((await run).copies.length,1)
+    else await assert.rejects(run, { timeout:/bridge-timeout/, 'changed source':/unsafe-target/,
+      'changed destination':/destination-changed/, 'lost load':/lost/ }[scenario])
+    assert.deepEqual(sent,['authorize'])
+    assert.equal(root.children.length,2)
+    assert.equal(clones,scenario === 'slow' ? 1 : 0)
+  })
+}

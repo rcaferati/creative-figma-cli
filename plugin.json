@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "creative-figma",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Use Creative Figma CLI to draw editable designs, revise layers and verify every write independently. Requires the creative-figma command.",
   "author": {
     "name": "Rafael Caferati"

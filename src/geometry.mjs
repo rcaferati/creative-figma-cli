@@ -46,6 +46,34 @@ function samePaintedEdge(source, copy, delta, inkLimit) {
     Math.fround(source + direction * a) === source && Math.fround(copy - direction * b) === copy)
 }
 
+// A filled, clipped frame can expose either its exact layout extent or
+// the difference of two rounded absolute edges after an editor restart.
+// Only use this with an independently identical raster and unchanged tree.
+export function remeasuredClip(node, seen) {
+  const { absoluteBoundingBox:box, relativeTransform:m } = node
+  const a = node.absoluteRenderBounds, b = seen?.absoluteRenderBounds
+  if (node.type !== 'FRAME' || !box || !a || !b || node.visible !== true ||
+      node.isMask !== false || node.clipsContent !== true || node.rotation !== 0 ||
+      node.opacity !== 1 || !Number.isFinite(node.cornerRadius) || node.cornerRadius < 0 ||
+      node.cornerRadius > Math.min(box.width, box.height)/2 || node.strokes?.length !== 0 ||
+      node.effects?.length !== 0 || !node.fills?.some(f => f.type === 'SOLID' && f.visible && f.opacity === 1) ||
+      m?.[0]?.[0] !== 1 || m[0][1] !== 0 || m?.[1]?.[0] !== 0 || m[1][1] !== 1 ||
+      !equal(box, seen.absoluteBoundingBox) || (!equal(a, box) && !equal(b, box))) return false
+  const measured = equal(a,box) ? b : a
+  if (Object.keys(measured).length !== 4) return false
+  return [['x','width'],['y','height']].every(([axis,size]) => {
+    const start = box[axis], span = box[size], extent = measured[size]
+    return start === measured[axis] && span === node[size] && span > 0 && extent > 0 &&
+      Math.fround(extent) === extent && Math.fround(span) === span &&
+      (extent === span || samePaintedEdge(start, start + extent, span, 1 / 64) ||
+        // An outward-rounded clip can use the next representable endpoint
+        // even if nearest rounding chose the lower value. Require exact
+        // origin and an upper float whose predecessor lies below the edge.
+        (extent > span && Math.fround(start + extent) === start + extent &&
+          extent - span < Math.min(1 / 64, 2 * halfStep(start + extent, -1))))
+  })
+}
+
 // Derive both origins from the layout tree. A paint rectangle can never
 // supply its own translation, nor increase the precision budget.
 // Project all four corners of a fixed local rectangle into the containing
@@ -196,6 +224,18 @@ export function roundedChild(node, seen, ancestor, key, derived, axis, size, tol
   // whole, never mixing the left edge from one with the right of another.
   const span = Math.abs(dst[size] - src[size])
   if (span <= inkLimit && sharedEdges(src, dst, axis, size, delta, inkLimit)) return true
+  // A translated label can straddle a power of two. The far endpoint
+  // then has a coarser grid than the origin. Opposite rounding directions
+  // can produce a width delta larger than one origin step. Prove EACH
+  // endpoint by interval overlap, with the existing cap on paint movement.
+  if (derived && far && key === 'absoluteRenderBounds' && offset === 0 &&
+      node.type === 'TEXT' && !node.rotation && !node.effects?.length &&
+      measured(src, axis, size) && measured(dst, axis, size)) {
+    const end = Math.max(Math.abs(src[axis]+src[size]), Math.abs(dst[axis]+dst[size]))
+    const endStep = 2 ** (Math.floor(Math.log2(end)) - 23)
+    if (endStep > step && endStep <= 1/256 && span <= endStep &&
+        sharedEdges(src, dst, axis, size, delta, endStep)) return true
+  }
   if (key !== 'absoluteRenderBounds' || offset === 0 || span > step) return false
   // Opposite half-step errors can change the span by an entire step.
   // Both endpoint intervals must intersect, including midpoint parity.

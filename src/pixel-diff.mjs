@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { createInflate, inflateSync, crc32 } from 'node:zlib'
 import { Worker, workerData, MessageChannel, receiveMessageOnPort } from 'node:worker_threads'
 
@@ -133,7 +134,39 @@ function streamTask(task) {
   }
 }
 
-async function scan({ a, b, regions, cells, translated }) {
+// Hash restored rows, including the color profile and dimensions. Equal
+// pixels survive PNG filter and compression changes. Never hash a crop.
+function rasterHasher(a) {
+  const hash = createHash('sha256').update(JSON.stringify([a.width, a.height, a.color]))
+  const rgba = a.channels === 3 && Buffer.alloc(a.width * 4, 255)
+  return {
+    row(pixels, offset) {
+      const row = pixels.subarray(offset + 1, offset + a.stride)
+      if (!rgba) return hash.update(row)
+      for (let i = 0, j = 0; i < row.length; i += 3, j += 4) {
+        rgba[j] = row[i]; rgba[j+1] = row[i+1]; rgba[j+2] = row[i+2]
+      }
+      hash.update(rgba)
+    },
+    finish: () => hash.digest('hex')
+  }
+}
+
+export function rasterDigest(png) {
+  const a = image(png)
+  if (a.size > small) return streamTask({ a, fingerprint:true })
+  const { pixels } = decode(a)
+  const hash = rasterHasher(a)
+  for (let i = 0; i < a.size; i += a.stride) hash.row(pixels, i)
+  return hash.finish()
+}
+
+async function scan({ a, b, regions, cells, translated, fingerprint }) {
+  if (fingerprint) {
+    const hash = rasterHasher(a)
+    for await (const row of windows(a)) hash.row(row.pixels, a.stride)
+    return hash.finish()
+  }
   if (regions) {
     const samples = [await sampleRows(a, regions, 'x', 'y'), await sampleRows(b, regions, 'u', 'v')]
     return compareSamples(samples, regions)
@@ -217,6 +250,13 @@ function compare(before, after, regions, translated) {
     return { left: Math.floor(x), top: Math.floor(y), right: Math.ceil(x + width), bottom: Math.ceil(y + height) }
   }).sort((a, b) => a.left - b.left)
   const a = image(before)
+  // Byte identity still requires a complete decode. Avoid inflating and
+  // comparing the same large export twice while the host is busy.
+  if (Buffer.isBuffer(after) && before.equals(after)) {
+    if (a.size > small) streamTask({ a })
+    else decode(a)
+    return counter(a, cells, translated).result()
+  }
   const b = image(after)
   const left = a.size <= small && decode(a)
   const right = b.size <= small && decode(b)

@@ -1,10 +1,11 @@
 import { parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads'
 import variant from '@jitl/quickjs-wasmfile-release-sync'
 import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core'
+import { taskTimeout, phaseLimit } from './task-budget.mjs'
 import { recipeFacade } from './recipe-facade.mjs'
 
 const { source, input, counter, messageBytes } = workerData
-let turn = 0, deadline, total, failed
+let turn = 0, deadline, total, failed, resumed, activeMs = 120000
 function stop(code) {
   failed ??= code
   throw Error(failed)
@@ -14,8 +15,12 @@ function stop(code) {
 // without blocking the CLI, the resident HTTP listener or Figma.
 function receive(request) {
   if (failed) stop(failed)
+  // Preserve the guest CPU limits. Waiting on Figma consumes the
+  // enclosing wall clock only, including the initial native preflight.
+  if (turn) activeMs -= performance.now() - resumed
+  if (activeMs <= 0) stop('recipe-runtime-timeout')
   parentPort.postMessage(request)
-  const until = turn ? total : performance.now() + 300000
+  const until = turn ? total : performance.now() + taskTimeout
   while (Atomics.load(counter, 0) === turn) {
     if (Atomics.wait(counter, 0, turn, until - performance.now()) === 'timed-out') {
       stop('recipe-runtime-timeout')
@@ -24,8 +29,9 @@ function receive(request) {
   if (Atomics.load(counter, 0) !== ++turn) stop('recipe-runtime-failed')
   const { message } = receiveMessageOnPort(parentPort) ?? {}
   if (typeof message !== 'string') stop('recipe-runtime-failed')
-  if (turn === 1) total = performance.now() + 120000
-  deadline = Math.min(total, performance.now() + 2000)
+  resumed = performance.now()
+  if (turn === 1) total = resumed + phaseLimit
+  deadline = Math.min(total, resumed + Math.min(activeMs, 2000))
   return message
 }
 

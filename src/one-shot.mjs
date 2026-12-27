@@ -1,7 +1,8 @@
+import { taskBudget } from './task-budget.mjs'
 import { join } from 'node:path'
 import { checkReference, pinReference } from './reference-ink.mjs'
 import { verify } from './verify.mjs'
-import { inspect as journalEntry } from './journal.mjs'
+import { inspect as journalEntry, checkBrowserWrites, checkDesktopWrites } from './journal.mjs'
 import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { check } from './commands.mjs'
@@ -16,8 +17,9 @@ import { derivationTools } from '../bridge/derive.mjs'
 import { roundStamps } from '../bridge/rounds.mjs'
 import { checkDerivedParent, extendIndexChildren, extendRounds, roundBases } from './rounds.mjs'
 import { checkClaims } from './derive-proof.mjs'
-import { transfer } from '../bridge/transfer.mjs'
-import { evidenceTransfer } from './evidence-transfer.mjs'
+import { stagedTransfer } from '../bridge/transfer.mjs'
+import { checkAdmission, checkReceipt, limits, jsonSize } from './evidence-limits.mjs'
+import { evidenceTransfer, destinationStream } from './evidence-transfer.mjs'
 import { oneShot, draw, inspect, appendEvidence, referenceImages } from '../bridge/once.mjs'
 import { readers as stagedReaders } from '../bridge/readers.mjs'
 import { expectedRevision } from './layout-report.mjs'
@@ -26,7 +28,7 @@ import { capture, revise } from '../bridge/revise.mjs'
 import { promote, readPromotion, inspectPromotion } from '../bridge/promote.mjs'
 
 const secret = () => randomBytes(32).toString('hex')
-const blockedReasons = ['index-changed', 'browser-font-unavailable', 'context-changed', 'stale-baseline', 'permit-expired', 'destination-exists', 'placement-failed', 'payload-too-large',
+const blockedReasons = ['index-changed', 'browser-font-unavailable', 'context-changed', 'stale-baseline', 'permit-expired', 'bridge-timeout', 'destination-exists', 'placement-failed', 'payload-too-large',
   'wrong-draft', 'invalid-draft-frames', 'invalid-order', 'draft-changed', 'reference-changed',
   'stale-target', 'locked-target', 'unsafe-target', 'invalid-destination', 'destination-changed',
   'invalid-derivation', 'stale-source', 'placement-uncertain',
@@ -73,7 +75,7 @@ export function bundle(job, source, browser = false) {
       : '(f,j,s,p,c) => (' + capture + ')(f,j,c,' + observe + ',' + inspectDrafts + ')'
   }
   return '(' + oneShot + ')(figma,JSON.parse(' + encode(encode(job)) + '),' + observe + ',' + task +
-    ',' + encode(blockedReasons) + ',' + roundStamps + ',' + transfer + ',' + appendEvidence + ',' + referenceImages + (browser ? ',transport' : '') + ')\n'
+    ',' + encode(blockedReasons) + ',' + roundStamps + ',' + stagedTransfer + ',' + appendEvidence + ',' + referenceImages + (browser ? ',transport' : '') + ')\n'
 }
 
 async function readBody(req) {
@@ -164,9 +166,21 @@ function sameSiblings(before, after, reason) {
   }
 }
 
-function pinSiblings(ctx, data) {
-  const snapshot = appendSnapshot(ctx, data)
+export function expandSiblings(pinned, append) {
+  check(Array.isArray(append?.trees) && append.trees.length === pinned.trees.length &&
+    Array.isArray(append.images) && append.images.length === pinned.images.length, 'destination-changed')
+  for (const [i, entry] of append.trees.entries()) {
+    if (!Object.hasOwn(entry ?? {}, 'unchanged')) continue
+    check(equal(entry, { unchanged:pinned.roots[i].id }) && append.images[i] === null &&
+      equal(pinned.roots[i], append.roots?.[i]), 'destination-changed')
+    append.trees[i] = pinned.trees[i]
+    append.images[i] = null // no synthetic second PNG
+  }
+}
+
+function pinSiblings(ctx, snapshot) {
   const bytes = JSON.stringify(snapshot)
+  checkReceipt('siblings.json', bytes)
   once(ctx.dir, 'siblings.json', bytes)
   return { appendHash:appendHash(snapshot), siblingHash:digest(bytes) }
 }
@@ -295,7 +309,8 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
     check(ctx.instance, 'browser-target-required')
   }
   const privateProof = !!(plan.binding && write && !revision)
-  let proofHash, refusal, writerPages
+  const budget = taskBudget(plan)
+  let checkpointResult, refusal, writerPages, pinned
   const deferred = write && typeof grant === 'function'
   const split = link?.resident && !write && plan.action === 'explore' && request?.frameIds?.length > 2
   const images = []
@@ -337,7 +352,21 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
     check(phase === expected, 'unexpected-bridge-message')
   }
   step('listen')
-  const assemble = evidenceTransfer()
+  const assemble = evidenceTransfer({
+    batch:!write && plan.action === 'explore' && !!plan.appendTo,
+    captures:(revision || promotion) && (!write ? 'read' : deferred ? 'deferred' : 'direct')
+  })
+  const destination = destinationStream(plan.destination)
+  const counts = new Map()
+  function progress(kind, completed, total) {
+    const prior = counts.get(kind)
+    check(Number.isSafeInteger(completed) && Number.isSafeInteger(total) &&
+      completed > (prior?.completed ?? 0) && completed <= total && total <= 10000 &&
+      (!prior || total === prior.total), 'unexpected-bridge-message')
+    counts.set(kind, { completed, total })
+    link?.progress?.(completed, total)
+    deadline(budget.progress())
+  }
   const receive = async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Creative-Figma')
@@ -350,8 +379,36 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
       if (!res.writableEnded) fail(new Error('bridge-disconnected'))
     })
     try {
-      const { body: data, received } = assemble(req.url, await readBody(req), phase)
-      if (received) return reply({ received })
+      const { body: data, received, accepted } = assemble(req.url, await readBody(req), phase)
+      if (accepted) {
+        deadline(budget.progress())
+        return reply({ accepted })
+      }
+      if (received) {
+        deadline(budget.progress())
+        return reply({ received })
+      }
+      if (req.url === '/progress') {
+        check(['bound','rechecking','issued','witnessed'].includes(phase) && Object.keys(data).length === 3 &&
+          (data.kind === 'append' ? plan.appendTo && !plan.parentOperation :
+            (revision || promotion) && (data.kind === 'additional' ||
+              (data.kind === 'reference' && data.total === plan.sources?.length))), 'unexpected-bridge-message')
+        progress(data.kind, data.completed, data.total)
+        return reply({ completed:data.completed })
+      }
+      if (promotion && req.url === '/entry') {
+        check(phase === 'bound' || phase === 'rechecking', 'unexpected-bridge-message')
+        const accepted = destination.add(data)
+        progress('destination', data.index + 1, data.total)
+        return reply(accepted)
+      }
+      if (['/preflight', '/authorize', '/complete', '/checkpoint'].includes(req.url)) {
+        if (promotion) destination.finish((write ? data.before : data.result)?.destination, data)
+        counts.clear()
+        if (write && ['/preflight', '/authorize'].includes(req.url)) {
+          checkAdmission(data, source && plan.appendTo)
+        }
+      }
       if (link?.resident && !write && req.url === '/view-moved') {
         active('bound')
         check(equal(data, {}), 'unexpected-bridge-message')
@@ -360,13 +417,15 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         reply({ discarded:true })
         return fail(new Error('context-changed'))
       }
-      if (split && req.url === '/discard-frames') {
+      if (link?.resident && !write && (split || promotion || revision || plan.appendTo) && req.url === '/discard-frames') {
         active('bound')
         check(discarded < 2 && data?.attempt === discarded + 1 &&
           Object.keys(data).length === 1, 'invalid-draft-frames')
         images.length = 0
         transferred = 0
-        link.progress(0, request.frameIds.length)
+        counts.clear()
+        destination.reset()
+        if (split) link.progress(0, request.frameIds.length)
         return reply({ discarded:++discarded })
       }
       if (split && req.url === '/frame') {
@@ -379,6 +438,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         check(transferred <= 30 * 1024 * 1024, 'payload-too-large')
         images.push(png)
         link.progress(images.length, request.frameIds.length)
+        deadline(budget.progress())
         return reply({ accepted:id })
       }
       if (write && req.url === '/refuse') {
@@ -418,7 +478,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         active('pairing')
         phase = 'bound'
         step('wait-for-task')
-        deadline(90000)
+        deadline(budget.begin())
         return reply({ accept: true })
       }
       if (deferred && req.url === '/preflight') {
@@ -463,7 +523,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         if (typeof grant === 'function') return reply({ wait: true })
         checkGrant(ctx, grant, { session, backgroundKey })
         phase = 'rechecking'
-        deadline(90000)
+        deadline(budget.begin(baselineSiblings))
         return reply({ recheck: true })
       }
       if (write && req.url === '/authorize') {
@@ -484,9 +544,14 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         if (link) link.check(ctx)
         else if (!detached) await desktop.checkContext()
         active('authorizing')
-        const siblings = source && plan.appendTo ? pinSiblings(ctx, data) : undefined
+        pinned = source && plan.appendTo ? appendSnapshot(ctx, data) : undefined
+        const siblings = pinned && pinSiblings(ctx, pinned)
         const pins = source && data.referenceImages ? pinReference(ctx, data.referenceImages) : undefined
         if (!source) ctx.issuedReference = data.reference
+        // Capture can take minutes. A different operation may have been
+        // issued since preflight. Revalidate the same document at issuance.
+        if (plan.binding) checkBrowserWrites(paths.base, plan.binding, plan)
+        else checkDesktopWrites(paths.base, plan)
         const permission = checkGrant(ctx, grant, { session, backgroundKey })
         const until = Math.min(permission.until, Date.now() + 10000)
         // Persist before replying. After this point a lost response cannot
@@ -494,19 +559,29 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         const checkpoint = source || privateProof ? randomUUID() : undefined
         refusal = randomUUID()
         once(dir, 'issued.json', { at: stamp(), operation: plan.operation, deadline: until, before, checkpoint,
-          refusal,
+          refusal, ...(privateProof && { proofVersion:2 }),
           ...siblings, ...pins,
           ...(link?.documentResident === true && !plan.binding && (revision || promotion) && { documentResident: true }),
           ...(plan.binding && { binding: plan.binding, instance: ctx.instance }) })
         phase = 'issued'
         step('wait-for-result')
-        return reply({ operation: plan.operation, deadline: until, checkpoint, refusal })
+        const execution = budget.begin(pinned)
+        deadline(execution)
+        return reply({ operation: plan.operation, deadline: until, finishBy: Date.now() + execution, checkpoint, refusal })
       }
       // This channel exists only after a single-use permit and only for
       // the exact drawing. A duplicate or crossed batch can never be replayed.
+      if (write && !privateProof && req.url === '/captured') {
+        active('issued')
+        check(!checkpointResult && equal(data, {}) && (!runner || finished), 'unexpected-bridge-message')
+        checkpointResult = true
+        step('capture-result')
+        deadline(budget.begin(pinned))
+        return reply({ accepted:true })
+      }
       if (runner && req.url === '/recipe') {
         active('issued')
-        check(!finished && data?.seq === turn && Object.keys(data).length === 2 &&
+        check(!checkpointResult && !finished && data?.seq === turn && Object.keys(data).length === 2 &&
           (turn === 0 ? data.response === null : data.response && typeof data.response === 'object'), 'invalid-task')
         phase = 'executing'
         link.check(ctx)
@@ -515,6 +590,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         link.check(ctx)
         finished = !!batch.frames
         phase = 'issued'
+        deadline(budget.progress())
         return reply({ seq:turn++, ...batch })
       }
       if (runner) check(finished, 'invalid-task')
@@ -527,16 +603,14 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         const frames = (plan.derive ? data.result?.draft : data.result)?.frames
         check(images.length === request.frameIds.length && Array.isArray(frames) &&
           frames.length === images.length, 'invalid-draft-frames')
-        // Sibling witnesses travel via the bounded evidence stream. Keep
-        // the original frame budget independent of these optional images.
-        const extra = plan.appendTo && data.state?.append?.images
-          ? siblingImageBytes(data.state.append.images) : 0
-        const references = data.state?.referenceImages ? siblingImageBytes(data.state.referenceImages) : 0
-        check(transferred + Buffer.byteLength(JSON.stringify(data)) - extra - references <= 32 * 1024 * 1024, 'payload-too-large')
+        // The observer's protected page and references have their own cap.
+        // Apply the same full draft ceiling as the unsplit reader below.
+        if (data.state?.referenceImages) siblingImageBytes(data.state.referenceImages)
         for (const [i, frame] of frames.entries()) {
           check(frame.id === request.frameIds[i] && frame.png === null, 'invalid-draft-frames')
           frame.png = images[i]
         }
+        check(jsonSize(plan.derive ? data.result.draft : data.result) <= limits.frame, 'payload-too-large')
       }
       const discovery = !write && plan.action === 'explore' && request.discover === true
       if (discovery && data.result?.missing !== undefined) {
@@ -553,14 +627,39 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
           copies.every(c => /^\d+:\d+$/.test(c.copy)) && new Set(copies.map(c => c.copy)).size === copies.length,
         'promotion-unconfirmed')
       }
+      if (witnessing) {
+        // The writer has finished, but no postcondition has been verified.
+        // Persist the identity before exporting the potentially large page.
+        check(Object.keys(data).length === 1 && data.result, 'draft-checkpoint-invalid')
+        if (link) link.check(ctx)
+        else if (!detached) await desktop.checkContext()
+        active('confirming')
+        retainCheckpoint(ctx, data.result)
+        checkpointResult = data.result
+        phase = 'witnessed'
+        step('capture-result')
+        deadline(budget.begin(pinned))
+        return reply({ retained: true })
+      }
+      if (privateProof) check(equal(checkpointResult, data.result), 'draft-checkpoint-invalid')
+      if (pinned) expandSiblings(pinned, data.state?.append)
       if (write) check(equal(data.state?.index?.pages?.slice(0, writerPages.length), writerPages), 'index-changed')
       if (link && !write && request?.observe) {
         check(data.state === null && plan.action === 'explore', 'invalid-task')
+      } else if (request?.observedFrame) {
+        check(!write && plan.binding && plan.appendTo && plan.derive &&
+          !data.state.append?.marker && data.result.pageId === plan.appendTo &&
+          equal(data.result.order,[request.observedFrame]), 'draft-checkpoint-invalid')
+        const prior = read(join(dir, 'siblings.json'))
+        check(prior.images.every((png,i) => !png || data.state.append.images?.[i]), 'destination-changed')
+        checkState(ctx, data.state, plan.appendTo, undefined, undefined,
+          { members:[request.observedFrame], order:[request.observedFrame] })
       } else checkState(ctx, data.state, source || discovery ? data.result.pageId : request.pageId,
         promotion ? data.result.destination : undefined,
         !write && plan.action === 'explore' ? (discovery && !data.result.missing
           ? { pageId: data.result.pageId, frameIds: data.result.frameIds } : request) : undefined, data.result)
       if (link && request?.baseline && plan.appendTo) {
+        checkAdmission(data.state, true)
         const snapshot = appendSnapshot(ctx, data.state)
         if (link.appendPin) {
           check(link.appendPin.operation === plan.operation, 'stale-baseline')
@@ -574,13 +673,6 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
       if (link) link.check(ctx)
       else if (!detached) await desktop.checkContext()
       active('confirming')
-      if (witnessing) {
-        retainCheckpoint(ctx, data.result)
-        proofHash = digest(JSON.stringify(data))
-        phase = 'witnessed'
-        return reply({ retained: true })
-      }
-      if (privateProof) check(proofHash === digest(JSON.stringify(data)), 'draft-checkpoint-invalid')
       if (write && (revision || promotion)) recordWriterView(ctx, data.result, data.view)
       if (write) once(dir, promotion ? 'promoted.json' : revision ? 'changed.json' : 'created.json', data.result)
       if (discovery && data.result.missing && request.checkpoint) {
@@ -631,7 +723,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
       }
       phase = 'bound'
       step(write ? 'wait-for-task' : 'observe')
-      deadline(split ? 180000 : 90000)
+      deadline(budget.begin(link.appendPin?.snapshot))
       await link.submit(task())
       if (split) link.progress(0, request.frameIds.length)
       return await outcome.promise

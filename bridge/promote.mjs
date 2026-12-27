@@ -21,7 +21,7 @@ export async function inspectPromotion(figma, job, check, capture, observe, insp
   if (page.id !== figma.currentPage.id) await page.loadAsync()
   function metadata() {
     const current = destination()
-    if (!current || current.id !== page.id || current.children.length > 24) throw Error('invalid-destination')
+    if (!current || current.id !== page.id || current.children.length > (check.limits?.frames ?? 64)) throw Error('invalid-destination')
     const tags = current.children.map(n => {
       if (n.type !== 'FRAME' || n.removed || n.parent.id !== current.id) throw Error('invalid-destination')
       return { id: n.id, operation: (check?.tags ? check.tags.read(n, 'creative-figma-promotion') : n.getPluginData('creative-figma-promotion')) || '',
@@ -35,16 +35,20 @@ export async function inspectPromotion(figma, job, check, capture, observe, insp
   // Observe one entry at a time. Retain all guards through the last export,
   // including instance links and the page order, before accepting any entry.
   result.draft = frameIds.length ? { pageId: page.id, pageName: page.name, order: frameIds, frames: [] } : null
-  let count = 0, remaining = 64 * 1024 * 1024
+  let count = 0
   for (const id of frameIds) {
     const draft = await inspectDrafts(figma, { pageId: page.id, frameIds: [id], basePageId: job.basePageId, appendTo:page.id }, guard)
     const frame = draft.frames[0]
     if (draft.pageId !== page.id || draft.pageName !== result.name || draft.frames.length !== 1 ||
         frame?.id !== id || draft.order.length !== 1 || draft.order[0] !== id) throw Error('destination-changed')
     count += frame.layers.length
-    remaining -= JSON.stringify(frame).length
-    if (count > 40000 || remaining < 0) throw Error('payload-too-large')
-    result.draft.frames.push(frame)
+    if (count > (check.limits?.layers ?? 80000)) throw Error('payload-too-large')
+    if (check.entry && frameIds.length > 1) {
+      // Release each export after the host validates it. The native guards
+      // still recheck every captured tree and component before a mutation.
+      await check.entry({ pageId:page.id, index:result.draft.frames.length, total:frameIds.length, frame })
+      result.draft.frames.push(id)
+    } else result.draft.frames.push(frame)
   }
   guard(() => { if (JSON.stringify(metadata()) !== baseline) throw Error('destination-changed') })
   return { source, destination: result }
@@ -104,6 +108,13 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
     if (permit.operation !== job.operation || !Number.isFinite(permit.deadline)) throw Error('stale-baseline')
     if (Date.now() >= permit.deadline) throw Error('permit-expired')
   }
+  // Creation consumes the start permit. A slow load cannot renew it or
+  // authorize a second attempt. Subsequent steps share one execution clock.
+  const finishBy = permit.finishBy ?? Date.now() + 180000
+  function running() {
+    check()
+    if (!Number.isFinite(finishBy) || Date.now() >= finishBy) throw Error('bridge-timeout')
+  }
   let originals
   try {
     active()
@@ -112,6 +123,7 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
     for (const verify of guards) if (verify.components) await verify.components()
     for (const verify of guards) verify()
     originals = sources()
+    running()
     active()
   } catch (error) {
     // The only path allowed to return the unused permit. Never enclose
@@ -131,6 +143,7 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
     else page.setPluginData('creative-figma-promotion', job.operation)
     step('load-page')
     await page.loadAsync()
+    running()
     step('validate-destination')
     const expected = JSON.parse(JSON.stringify(state))
     expected.index.pages.push({ id: page.id, name: spec.name })
@@ -153,7 +166,6 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
   } else {
     page = figma.root.children.find(p => p.id === spec.id)
   }
-  if (spec.create) active()
   const copies = []
   // The operator may be viewing either page. A native clone can start on
   // the source or active page. Never move an existing frame as the copy.
@@ -165,6 +177,8 @@ export async function promote(figma, job, snapshot, post, check, step, inspectPr
     const original = originals[i]
     const pick = job.picks[i]
     step('clone-frame')
+    if (!spec.create && i === 0) active()
+    running()
     const copy = original.clone()
     if (!copy || copy.removed || copy.type !== 'FRAME' || !copy.id || known.has(copy.id) ||
         (copy.parent && copy.parent.id !== owner.id && copy.parent.id !== figma.currentPage.id)) {

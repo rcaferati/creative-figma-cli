@@ -829,9 +829,9 @@ test('a 9th destination entry is verified without relaxing the individual draft 
   assert.equal(d.permits(), 1)
 })
 
-test('a full destination refuses a 25th entry without moving prior work', async t => {
+test('a full destination refuses a 65th entry without moving prior work', async t => {
   const d = await draft(t)
-  while (d.approved.children.length < 24) {
+  while (d.approved.children.length < 64) {
     const entry = d.cover.clone()
     d.approved.appendChild(entry)
     entry.x = 100 * d.approved.children.length
@@ -1595,4 +1595,26 @@ test('a verified addition between two promotions connects only their recorded de
   assert.equal((await checkAgain(d,first.id,'superseded')).supersededBy,second.id)
   await checkAgain(d,second.id)
   assert.equal(d.permits(),3)
+})
+
+test('streaming a populated page retains every guard and a complete observation without repeating a permit', async t => {
+  const d = await draft(t)
+  for (let i=0; i<15; i++) {
+    const entry = d.cover.clone()
+    d.approved.appendChild(entry)
+    entry.x = 100 * d.approved.children.length
+  }
+  const ids = d.approved.children.map(n=>n.id)
+  const op = await d.propose(existing)
+  assert.deepEqual(op.plan.destination.order,ids)
+  assert.equal(d.permits(),0)
+  const report = await op.apply()
+  assert.equal(report.status,'verified')
+  assert.equal(report.previousEntries,ids.length)
+  assert.deepEqual(d.approved.children.slice(0,-1).map(n=>n.id),ids)
+  assert.equal(d.driver.endpoints.filter(p=>p==='/entry').length,ids.length*4+1)
+  assert.equal(d.permits(),1)
+  assert.equal((await op.recover()).status,'verified')
+  assert.equal(d.permits(),1)
+  assert.equal(inspect(d.root,op.id).status,'verified')
 })

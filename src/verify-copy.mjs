@@ -1,5 +1,5 @@
 import { verifyPaintCrops } from './paint-proof.mjs'
-import { translated, roundedChild, ambiguousPaint, corroboratedSpan } from './geometry.mjs'
+import { translated, roundedChild, ambiguousPaint, corroboratedSpan, remeasuredClip } from './geometry.mjs'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { check } from './commands.mjs'
 import { copyPixelDiff, sameRaster } from './pixel-diff.mjs'
@@ -49,10 +49,63 @@ export function verifyCopy(source, copy, { x, y }) {
   return verifyCopiedTree(source, copy, { x, y, parent: null })
 }
 
+// A centered round stroke can have two independently recomputed edges.
+// Only with a matching full render, require a second witness from layout
+// and stroke weight on every exceptional edge. Do not infer tolerance from
+// a changed style, a distant effect or an unconstrained paint rectangle.
+function strokeEdges(node, seen, axis, size, step) {
+  const box = node.absoluteBoundingBox, weight = node.strokeWeight
+  if (node.type !== 'VECTOR' || !box || !equal(box, seen.absoluteBoundingBox) ||
+      node.strokeAlign !== 'CENTER' || node.strokeCap !== 'ROUND' || node.rotation !== 0 ||
+      !Number.isFinite(weight) || weight <= 0 || node.effects?.length !== 0 ||
+      node.strokes?.length !== 1 || node.visible !== true || node.isMask !== false) return false
+  const a = node.absoluteRenderBounds, b = seen.absoluteRenderBounds
+  const layoutScale = Math.max(1, Math.abs(box.x), Math.abs(box.y), Math.abs(box.x + box.width), Math.abs(box.y + box.height))
+  const grid = Math.min(1 / 2048, 2 ** (Math.floor(Math.log2(layoutScale)) - 23))
+  const left = box[axis] - weight / 2, right = box[axis] + box[size] + weight / 2
+  function edge(first, second, expected) {
+    if (first === second) return true
+    return Math.fround(first) === first && Math.fround(second) === second &&
+      Math.abs(first - second) <= Math.min(2 * step, grid) &&
+      Math.abs(first - expected) <= grid && Math.abs(second - expected) <= grid
+  }
+  if (Math.abs(a[size] - b[size]) > Math.max(step, 1 / 2048) &&
+      !(box[size] === 0 && a[axis] + a[size]/2 === box[axis] && b[axis] + b[size]/2 === box[axis])) return false
+  return edge(a[axis], b[axis], left) && edge(a[axis] + a[size], b[axis] + b[size], right)
+}
+
+// A plain filled rectangle has an independent paint anchor. Require one
+// observation to match both world edges projected from the unchanged box.
+// The other may accumulate rounding at origin, span and far edge only.
+function rectangleEdges(node, seen, axis, size, step) {
+  const box = node.absoluteBoundingBox
+  if (node.type !== 'RECTANGLE' || !box || !equal(box, seen.absoluteBoundingBox) ||
+      node.rotation !== 0 || node.effects?.length !== 0 || node.strokes?.length !== 0 ||
+      !node.fills?.some(f => f.visible) || node.visible !== true || node.isMask !== false) return false
+  const a = node.absoluteRenderBounds, b = seen.absoluteRenderBounds
+  const start = box[axis], end = Math.fround(start + box[size])
+  const matches = ink => ink[axis] === start && ink[axis] + ink[size] === end
+  const limit = Math.min(3 * step, 1 / 8192)
+  return (matches(a) || matches(b)) && [a,b].every(ink =>
+    Math.fround(ink[axis] + ink[size]) === ink[axis] + ink[size] &&
+    Math.abs(ink[axis] - start) <= limit && Math.abs(ink[axis] + ink[size] - end) <= limit)
+}
+
 // One rule for remeasured, stationary paint. Callers must verify all
 // non-paint fields, the immutable tree and independent native pixels.
 // A distant effect cannot increase the budget beyond the layout's scale.
-export function roundedInk(node, seen) {
+export function roundedInk(node, seen, beforePNG, afterPNG) {
+  if (equal(node?.absoluteRenderBounds, seen?.absoluteRenderBounds)) return false
+  if (measuredShape(node, seen, false)) return true
+  return Buffer.isBuffer(beforePNG) && Buffer.isBuffer(afterPNG) &&
+    sameRaster(beforePNG, afterPNG) && witnessedInk(node, seen)
+}
+
+function witnessedInk(node, seen) {
+  return measuredShape(node, seen, true) || remeasuredClip(node, seen)
+}
+
+function measuredShape(node, seen, matchedPixels) {
   const a = node?.absoluteRenderBounds, b = seen?.absoluteRenderBounds
   if (!a || !b || equal(a, b) || node.type !== seen.type) return false
   if (node.type === 'VECTOR') {
@@ -71,12 +124,22 @@ export function roundedInk(node, seen) {
       : anchor < 1024 ? 1 / 8192 : 1 / 2048
     const step = Math.min(cap, 2 ** (Math.floor(Math.log2(scale)) - 23))
     if (Math.abs(a[axis] - b[axis]) > step || Math.abs(end - other) > step ||
-        Math.abs(a[size] - b[size]) > Math.max(step, 1 / 2048)) return false
+        Math.abs(a[size] - b[size]) > Math.max(step, 1 / 2048)) {
+      if (!matchedPixels || !(strokeEdges(node, seen, axis, size, step) ||
+          rectangleEdges(node, seen, axis, size, step))) return false
+    }
   }
   return true
 }
 
-export function roundedSourceInk(original, observed, picks) {
+// Never accept a flag from the caller as proof of identical pixels. A
+// partial observation (e.g. an individual layer) gets only strict rounding.
+export function roundedSourceInk(original, observed, picks, before, after) {
+  if (before === undefined && after === undefined) return compareSourceInk(original, observed, picks)
+  return protectedInk(original, observed, before, after, 'protected-state-changed', picks)
+}
+
+function compareSourceInk(original, observed, picks, matchedPixels) {
   const rounded = []
   const frames = observed.frames.map((frame, k) => {
     const source = original.frames[k]
@@ -84,7 +147,7 @@ export function roundedSourceInk(original, observed, picks) {
     const layers = frame.layers.map((node, i) => {
       const saved = source.layers[i]
       if (equal(saved?.absoluteRenderBounds, node.absoluteRenderBounds)) return node
-      check(roundedInk(saved, node), 'protected-state-changed')
+      check(matchedPixels ? witnessedInk(saved, node) : roundedInk(saved, node), 'protected-state-changed')
       rounded.push(node.id)
       return { ...node, absoluteRenderBounds: saved.absoluteRenderBounds }
     })
@@ -94,14 +157,40 @@ export function roundedSourceInk(original, observed, picks) {
   return rounded
 }
 
+// Scope contains only host-computed raster digests, bound by position to
+// ordered sibling trees and covered by the receipt hash. Legacy captures
+// without a pair of witnesses must match every native field exactly.
+export function compareScope(before, after, reason = 'protected-state-changed') {
+  const { additional:a = [], additionalInk:left, ...prior } = before
+  const { additional:b = [], additionalInk:right, ...current } = after
+  check(equal(prior, current) && Array.isArray(a) && Array.isArray(b) && a.length === b.length, reason)
+  for (const hashes of [left, right]) {
+    if (hashes !== undefined) check(Array.isArray(hashes) && hashes.length === a.length &&
+      hashes.every(h => h === null || (typeof h === 'string' && /^[a-f0-9]{64}$/.test(h))), reason)
+  }
+  const rounded = []
+  for (const [i, tree] of a.entries()) {
+    const witnessed = left?.[i] && right?.[i]
+    if (witnessed) check(left[i] === right[i], reason)
+    if (equal(tree, b[i])) continue
+    check(witnessed && tree.target === b[i]?.target && tree.layers[0]?.type === 'FRAME', reason)
+    const wrap = t => ({ frames:[{ ...t, id:t.target }] })
+    try {
+      rounded.push(...compareSourceInk(wrap(tree), wrap(b[i]), [{ source:tree.target }], true))
+    } catch { throw new Error(reason) }
+  }
+  return rounded
+}
+
 // A pinned frame set can be compared across observations only with all
 // its own images. Never infer equivalence from a layer count or a crop.
-export function protectedInk(original, observed, before, after, reason) {
+export function protectedInk(original, observed, before, after, reason, picks) {
   check(Array.isArray(before) && before.length === original.frames.length && Array.isArray(after) &&
-    before.length === after.length && sameRaster(before, after), reason)
+    before.length === after.length && before.every(Buffer.isBuffer) && after.every(Buffer.isBuffer) &&
+    sameRaster(before, after), reason)
   if (equal(original, observed)) return []
   try {
-    return roundedSourceInk(original, observed, original.frames.map(f => ({ source: f.id })))
+    return compareSourceInk(original, observed, picks ?? original.frames.map(f => ({ source: f.id })), true)
   } catch { throw new Error(reason) }
 }
 
@@ -110,10 +199,10 @@ export function verifyRenderedCopy(source, copy, pick, beforePNG, afterPNG, { re
   const original = source.layers[0]
   let compared = copy
   if (original && original.x === pick.x && original.y === pick.y &&
-    source.layers.length === copy.layers.length && sameRaster(beforePNG, afterPNG)) {
+    source.layers.length === copy.layers.length && Buffer.isBuffer(beforePNG) && Buffer.isBuffer(afterPNG) && sameRaster(beforePNG, afterPNG)) {
     const layers = copy.layers.map((seen, index) => {
       const node = source.layers[index]
-      if (!roundedInk(node, seen)) return seen
+      if (equal(node.absoluteRenderBounds, seen.absoluteRenderBounds) || !witnessedInk(node, seen)) return seen
       rounded.push(node.id)
       return { ...seen, absoluteRenderBounds: node.absoluteRenderBounds }
     })

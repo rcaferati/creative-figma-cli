@@ -16,12 +16,33 @@ export async function capture(figma, job, check, observe, inspectDrafts, onGuard
   if (page.id !== figma.currentPage.id) await page.loadAsync()
   const roots = scope()
   const additional = []
+  const siblings = roots.filter(id => !job.request.frameIds.includes(id))
   const guards = []
-  for (const id of roots) {
-    if (!job.request.frameIds.includes(id)) {
-      additional.push(await observe(figma, { kind: 'layers', target: id }, undefined, fn => guards.push(fn)))
+  // Preserve the exact layer comparison for unexportable roots. Only a
+  // scale-one export of this same frame can support a paint remeasurement.
+  const children = new Map(page.children.map(n => [n.id, n]))
+  const additionalImages = []
+  let budget = (check.limits?.file ?? 0) - 128 * 1024
+  for (const id of siblings) {
+    const tree = await observe(figma, { kind: 'layers', target: id }, undefined, fn => guards.push(fn))
+    additional.push(tree)
+    check()
+    const node = children.get(id)
+    let png = null
+    if (budget > 0 && node?.type === 'FRAME' && typeof node.exportAsync === 'function' &&
+        tree.layers.some(n => n.absoluteRenderBounds && ['VECTOR','ELLIPSE','RECTANGLE'].includes(n.type))) {
+      let bytes
+      try { bytes = await node.exportAsync({ format:'PNG', constraint:{ type:'SCALE', value:1 }, useAbsoluteBounds:true }) }
+      catch { /* Keep the strict comparison. */ }
       check()
+      if (bytes?.length && bytes.length <= 12 * 1024 * 1024 && 4 * Math.ceil(bytes.length / 3) <= budget) {
+        png = figma.base64Encode(bytes)
+        budget -= png.length
+      }
     }
+    additionalImages.push(png)
+    check()
+    if (check.progress) await check.progress('additional', additional.length, siblings.length)
   }
   // The normal snapshot checks the pinned paths and layer trees. Capture a
   // separate native export for every source, in plan order, as pixel evidence.
@@ -40,6 +61,7 @@ export async function capture(figma, job, check, observe, inspectDrafts, onGuard
       remaining -= render.png.length
       if (remaining < 0) throw Error('payload-too-large')
       reference.push(render)
+      if (check.progress) await check.progress('reference', reference.length, job.sourceIds.length)
     }
   } else if (job.referenceId !== null) {
     reference = await observe(figma, { kind: 'render', target: job.referenceId })
@@ -56,7 +78,7 @@ export async function capture(figma, job, check, observe, inspectDrafts, onGuard
   if (onGuard) onGuard(unchanged)
   else check.afterRead = unchanged
   if (JSON.stringify(scope()) !== JSON.stringify(roots)) throw Error('draft-changed')
-  return { draft, view, roots, additional, reference }
+  return { draft, view, roots, additional, reference, ...(additionalImages.some(Boolean) && { additionalImages }) }
 }
 
 export async function revise(figma, job, snapshot, post, check, step, capture, observe, inspectDrafts) {
@@ -238,8 +260,11 @@ export async function revise(figma, job, snapshot, post, check, step, capture, o
   }
   // Never return a permit after even one setter was attempted.
   step('assign-property')
+  const finishBy = permit.finishBy ?? Date.now() + 180000
   for (const edit of edits) {
-    active()
+    if (edit === edits[0]) active()
+    check()
+    if (!Number.isFinite(finishBy) || Date.now() >= finishBy) throw Error('bridge-timeout')
     const node = targets.get(edit.node).node
     if (node.removed || current(node, edit.property) !== edit.before) throw Error('stale-target')
     if (edit.property === 'characters') node.characters = edit.value

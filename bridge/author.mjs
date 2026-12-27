@@ -1,4 +1,4 @@
-import { transfer } from './transfer.mjs'
+import { stagedTransfer } from './transfer.mjs'
 import { nativeRecipe } from './native-recipe.mjs'
 import { roundStamps } from './rounds.mjs'
 import { derivationTools } from './derive.mjs'
@@ -66,6 +66,7 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
           (config.appendTo ? draft.id !== config.appendTo : draft.id === config.basePageId) ||
           (check?.tags ? check.tags.read(draft, tag) : draft.getPluginData(tag)) !== config.parentOperation) throw Error('wrong-draft')
     }
+    transfer.monitor(check, (route, value) => post(task, route, value))
     async function snapshot(onGuard) {
       check()
       const request = config.sourceIds ? { kind: 'sources', targets: config.sourceIds }
@@ -78,7 +79,8 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
       check()
       const index = await observe(figma, { kind: 'index', basePageId: config.basePageId }, undefined, (onGuard || task.roundBaseIds || task.roundBatches) && pin)
       check()
-      const append = task.appendJob && await appendEvidence(figma, task.appendJob, observe, check, pin)
+      const append = task.appendJob && await appendEvidence(figma, task.appendJob, observe, check, pin, !onGuard && task.previous)
+      if (onGuard && task.appendJob?.options && append) task.previous = append
       const images = reference && task.explore
         ? await referenceImages(figma, reference, config.derive, observe, check, pin) : undefined
       const rounds = await roundStamps(figma, check, task.roundBaseIds, onGuard, task.roundBatches)
@@ -116,6 +118,9 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
         // those IDs against the pairing before any layer reads or exports.
         return inspect(figma, scope, undefined, undefined, check, (editor, request, onGuard) => {
           check()
+          if (transport && config.discovery && job.request.observedFrame) {
+            return inspectDrafts(editor, request, onGuard)
+          }
           if (config.discovery && !config.pageId) {
             config.pageId = request.pageId
             config.frameIds = request.frameIds
@@ -235,6 +240,12 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
         try {
           step('observe')
           result = await run(job)
+          if (transport && (job.picks || job.options)) {
+            check()
+            await post(task, 'checkpoint', { result })
+            check()
+          }
+          if (job.edit || (!transport && (job.picks || job.options))) await post(task, 'captured', {})
           step('capture-result')
           state = job.request?.observe ? null : await snapshot()
           check()
@@ -258,7 +269,7 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
             task = null
             continue serve
           }
-          if (!job.parentOperation && job.request.frameIds?.length > 2) {
+          if (job.parentOperation || job.appendTo || job.request.frameIds?.length > 2) {
             const reset = await post(task, 'discard-frames', { attempt:attempt + 1 })
             if (reset.discarded !== attempt + 1) throw Error('invalid-task')
           }
@@ -274,15 +285,11 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
         payload.view = { page: figma.currentPage.id, selection: figma.currentPage.selection.map(n => n.id),
           center: v.center, zoom: v.zoom, bounds: v.bounds }
       }
-      if (transport && (job.picks || job.options)) {
-        await post(task, 'checkpoint', payload)
-        check()
-      }
       await post(task, 'complete', payload)
       task = null
     }
   } catch (error) {
-    const reasons = ['index-changed', 'invalid-order', 'invalid-draft-frames', 'protected-reference', 'invalid-derivation', 'stale-source', 'placement-uncertain', 'browser-font-unavailable', 'context-changed', 'wrong-draft', 'draft-changed', 'stale-baseline', 'permit-expired', 'payload-too-large',
+    const reasons = ['index-changed', 'invalid-order', 'invalid-draft-frames', 'protected-reference', 'invalid-derivation', 'stale-source', 'placement-uncertain', 'browser-font-unavailable', 'context-changed', 'wrong-draft', 'draft-changed', 'stale-baseline', 'permit-expired', 'bridge-timeout', 'payload-too-large',
       'stale-target', 'locked-target', 'unsafe-target', 'invalid-destination', 'destination-changed', 'reference-changed',
       'destination-exists', 'placement-failed', 'draft-ambiguous', 'draft-checkpoint-missing', 'draft-checkpoint-invalid']
     let reason = 'plugin-task-failed'
@@ -337,7 +344,10 @@ function validate(config, job) {
     ensure(job.request.baseline === true)
     return 'baseline'
   }
-  if (parentOperation === undefined && job.request && job.request.discover === true) {
+  if (parentOperation === undefined && job.request?.observedFrame) {
+    fields(job.request, ['observedFrame'])
+    ensure(config.discovery && config.appendTo && config.derive && /^\d+:\d+$/.test(job.request.observedFrame))
+  } else if (parentOperation === undefined && job.request && job.request.discover === true) {
     fields(job.request, ['discover', 'checkpoint', 'reverse'])
     ensure(typeof job.request.checkpoint === 'string' && job.request.checkpoint && typeof job.request.reverse === 'boolean')
   } else {
@@ -429,6 +439,6 @@ export function authorBundle({ url, ticket, proof, title, page, appendTo, refere
     : source ? '(...args) => (' + draw + ')(...args, (...values) => {const fn = (' +
     source + '\n);return fn(...values)},' + (derive ? derivationTools : 'undefined') + ')' : 'undefined'
   const functions = [validate, observe, inspectDrafts, inspect, capture, revise, inspectPromotion, readPromotion, promote, idleRequests, roundStamps, create,
-    browser ? 'undefined' : statusPanel, transfer, appendEvidence, referenceImages]
+    browser ? 'undefined' : statusPanel, stagedTransfer, appendEvidence, referenceImages]
   return '(' + author + ')(figma,JSON.parse(' + data + '),' + functions.join(',') + (browser ? ',transport' : '') + ')\n'
 }

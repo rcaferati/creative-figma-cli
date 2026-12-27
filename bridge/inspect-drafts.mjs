@@ -122,10 +122,11 @@ export async function inspectDrafts(figma, request, onGuard, fonts, onFrame, doc
     }, checkView)
   }
   // Reserve UTF-8 bytes for JSON and the additional PNG / component fields.
-  // Count surrogate pairs conservatively without relying on TextEncoder.
+  // Count valid surrogate pairs as four bytes without relying on TextEncoder.
   for (let i = 0; i < before.length; i++) {
     const code = before.charCodeAt(i)
-    remaining -= code < 128 ? 1 : code < 2048 ? 2 : 3
+    if (code >= 0xd800 && code <= 0xdbff) { remaining -= 4; i++ }
+    else remaining -= code < 128 ? 1 : code < 2048 ? 2 : 3
   }
   check(remaining >= 0, 'Draft evidence too large')
   async function component(node) {

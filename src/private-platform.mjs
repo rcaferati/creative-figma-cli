@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
-  readFileSync, realpathSync, writeFileSync } from 'node:fs'
+  readSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, win32 } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -132,7 +132,9 @@ export function privateDir(path, create = false) {
   } else if (create) mkdirSync(path, { mode: 0o700, recursive: true })
   const info = lstatSync(path)
   check(info.isDirectory() && ownerOnly(info), reason)
-  return realpathSync.native(path)
+  const real = realpathSync.native(path)
+  if (recording && !recording.dirs.has(path)) recording.dirs.set(path, { real, entries:listing(path) })
+  return real
 }
 
 export function privateFile(path, reason = 'unsafe-private-file') {
@@ -159,7 +161,7 @@ export function sameFile(path, entry, fd, opened) {
   } finally { closeSync(second) }
 }
 
-export function readPrivate(path, reason = 'unsafe-private-file', max = Infinity) {
+function withPrivateFile(path, reason, max, read) {
   const entry = privateFile(path, reason)
   check(entry.size <= max, reason)
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
@@ -167,8 +169,58 @@ export function readPrivate(path, reason = 'unsafe-private-file', max = Infinity
     const info = fstatSync(fd)
     check(info.isFile() && info.nlink === 1 && ownerOnly(info) && info.size <= max &&
       sameFile(path, entry, fd, info), reason)
-    return readFileSync(fd)
+    return read(fd)
   } finally { closeSync(fd) }
+}
+
+// Synchronous, process-local dependency recording only during journal checks.
+// Retain hashes and directory membership, never file contents or write authority.
+let recording
+const listing = path => JSON.stringify(readdirSync(path).sort())
+export function readPrivate(path, reason = 'unsafe-private-file', max = Infinity) {
+  const data = withPrivateFile(path, reason, max, readFileSync)
+  if (recording) {
+    const hash = createHash('sha256').update(data).digest('hex')
+    const old = recording.files.get(path)
+    if (old && old.hash !== hash) recording.unstable = true
+    recording.files.set(path, { hash, size:data.length })
+  }
+  return data
+}
+
+export function tracePrivateReads(inspect) {
+  if (recording) return { result:inspect() }
+  const trace = { dirs:new Map(), files:new Map() }
+  recording = trace
+  try {
+    const result = inspect()
+    return { result, trace:trace.unstable ? undefined : trace }
+  } finally { recording = undefined }
+}
+
+// Check every dependency again, even if mtime, size and inode match.
+// A bounded read buffer avoids allocating a second copy of a large receipt.
+export function unchangedPrivateReads(trace, buffer) {
+  if (!trace || recording) return false
+  try {
+    for (const [path, { real, entries }] of trace.dirs) {
+      if (privateDir(path) !== real || listing(path) !== entries) return false
+    }
+    for (const [path, { hash, size }] of trace.files) {
+      const match = withPrivateFile(path, 'invalid-journal', size, fd => {
+        const sum = createHash('sha256')
+        let total = 0, n
+        while ((n = readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+          total += n
+          if (total > size) return false
+          sum.update(buffer.subarray(0, n))
+        }
+        return total === size && sum.digest('hex') === hash
+      })
+      if (!match) return false
+    }
+    return true
+  } catch { return false }
 }
 
 export function writePrivate(path, bytes, flush = false) {

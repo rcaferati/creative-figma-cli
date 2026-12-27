@@ -137,9 +137,19 @@ On Desktop, a compiler failure occurs before dispatch. Check the command line to
 
 ## Browser proof
 
-Chrome 159 on macOS exposed the editor without private plugin markers. Browser drawings and promotions instead save a private `browser-proof.json` after the owner checks the writer result and before acknowledgment. The record ties the issued nonce to the operation, proposal digest, workspace, file key, writer instance and exact page and frame or copy IDs. No shared metadata is written. The observer still needs matching live objects, structure and renders. Revisions use their before capture and change checks.
+Browser drawings and promotions save a private `browser-proof.json` as soon as the owner validates the native result IDs, before the final page capture. The acknowledgment and independent review remain separate. The record ties the issued nonce to the operation, proposal digest, workspace, file key, writer instance and exact page and frame or copy IDs. No shared metadata is written. The observer still needs matching live objects, structure and renders. Revisions use their before capture and change checks.
 
-If the owner disappeared before retaining proof, even a matching page name, image or returned ID cannot fill the gap. Missing or inconsistent proof can leave an unresolved write or damaged journal. Preserve the original home, stop further writes to the file and investigate. Never reconstruct a checkpoint. This local mechanism still needs live verification after reload and against a lookalike.
+If the owner disappeared before retaining proof, even a matching page name, image or returned ID cannot fill the gap. Missing or inconsistent proof can leave an unresolved write or damaged journal. Preserve the original home, stop further writes to the file and investigate. Never reconstruct a checkpoint. The legacy recovery path below requires independent evidence from both before and after the editor restart.
+
+### Large pages and interrupted appends
+
+The bridge starts a fresh clock for each preparation, execution, result capture and independent verification task. The initial allowance is three minutes for ordinary tasks and four for shared destinations. Source layers, previous destination size, measured evidence and sequenced progress can raise a phase to eight minutes. Completed roots and validated frame transfers report progress during capture. Idle traffic cannot extend this deadline. The short single-use permit still governs starting the mutation. A timeout never authorizes a retry.
+
+Repeated write checks in one process can reuse a clean verified result after rechecking its private directories and file hashes. New operations, changed dependencies and unresolved results pass through the journal checks again. No stored index or prior grant can authorize a write. Large scope, history and sibling receipts use the same 160 MiB ceiling as transport.
+
+When appending, the writer re-reads all protected trees. For an exact match in the same task it can reference its pinned baseline rather than export and send that tree again. A changed tree gets a full comparison. The independent observer starts with no writer cache. After reopening a document, a filled, clipped frame may report its painted extent as the difference of two rounded edges. The verifier requires the same editable tree, an exact layout measurement, consistent rounding at both edges and identical decoded pixels.
+
+For older Chrome timeouts on a derived append, `reconcile` can verify the observed result without a writer checkpoint. It requires an intact permit and baseline, two matching page listings and two matching render reads from separate sessions in the issuing editor within five minutes of interruption. Exactly one new frame must contain unique copies of every pinned source. A fresh read must verify order, all existing siblings, native mappings, source protection and the render. The journal records `observed-append` and keeps `acknowledged: false`. This proves the observed effect. It cannot establish authorship. Missing, ambiguous or contradictory evidence keeps the hold. Never recreate a checkpoint, rerun the recipe or duplicate the design.
 
 ## After losing a resident
 

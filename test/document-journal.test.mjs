@@ -282,3 +282,30 @@ test('a proven historical revision conflict holds the affected draft and depende
   assert.throws(() => checkDesktopWrites(d.root, { ...next.plan, referenceId: frame.id }), /write-unresolved/)
   assert.equal(frame.children[0].opacity, 0.25)
 })
+
+test('warm gates detect same-length evidence substitution and added conflicts before issuing', async t => {
+  const d = await setup(t)
+  editableFrames(d.figma, { layout:true })
+  const input = keyed(d)
+  const first = preview(d.root, input)
+  const proof = await write(d, first)
+  const next = preview(d.root, { ...input, page:'Another round' })
+  const gate = () => checkDesktopWrites(d.root, next.plan)
+  gate()
+  gate()
+  const file = join(proof.directory, 'frame-1.png')
+  const bytes = readFileSync(file)
+  const altered = Buffer.from(bytes)
+  altered[altered.length - 1] ^= 1
+  writeFileSync(file, altered)
+  assert.throws(gate, /write-unresolved/)
+  writeFileSync(file, bytes)
+  gate()
+  const before = d.driver.endpoints.filter(p => p.endsWith('/authorize')).length
+  once(join(d.root, 'operations', first.plan.operation), 'reconcile-' + randomUUID() + '.json', {
+    operation:first.plan.operation, status:'created-unverified', at:stamp(), reason:'stale-source'
+  })
+  assert.throws(gate, /write-unresolved/)
+  await assert.rejects(write(d,next), /write-unresolved/)
+  assert.equal(d.driver.endpoints.filter(p => p.endsWith('/authorize')).length, before)
+})

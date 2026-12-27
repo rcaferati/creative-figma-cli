@@ -2,7 +2,7 @@ import { isDeepStrictEqual as equal } from 'node:util'
 import { check } from './commands.mjs'
 import { pixelDiffRegions, sameRaster } from './pixel-diff.mjs'
 import { referenceTrees } from './revision-evidence.mjs'
-import { roundedInk } from './verify-copy.mjs'
+import { compareScope, roundedInk } from './verify-copy.mjs'
 import { layoutProperties, fillColor, editValue } from './layout-plan.mjs'
 import { translated, roundedChild } from './geometry.mjs'
 
@@ -98,7 +98,7 @@ function expectTarget(frame, wanted, seen, edits, hasChildren, ancestor) {
 // moved frame translates absolute bounds down the tree, never local values.
 export function compareLayout(edits, before, after) {
   check(equal(before.scope.view, after.scope.view), 'context-changed')
-  check(equal(before.scope, after.scope), 'scope-changed')
+  const siblings = compareScope(before.scope, after.scope, 'scope-changed')
   check(sameRaster(before.reference, after.reference), 'reference-render-changed')
   check(Array.isArray(edits) && edits.length, 'edit-mismatch')
   const pending = new Map()
@@ -135,7 +135,7 @@ export function compareLayout(edits, before, after) {
         expectGeometry(wanted, seen, inherited.dx, inherited.dy, 0, false, node, ancestor)
         moves.set(wanted.id, inherited)
         movedDescendants++
-      } else if (roundedInk(node, seen)) {
+      } else if (roundedInk(node, seen, before.pngs[i], after.pngs[i])) {
         // The edit mask cannot provide evidence for a different layer.
         // Compare its entire paint extent outside the authorized pixels.
         remeasured.push([node, seen])
@@ -183,6 +183,7 @@ export function compareLayout(edits, before, after) {
     changes: edits.map(({ frame, node, property, before, value: after }) => ({ frame, node, property, before, after })),
     comparisons, controls, movedDescendants, ...(rounded.length && { roundedControlInk: rounded }),
     unchangedDraftLayers: expected.frames.reduce((sum, f) => sum + f.layers.length, 0) - targets - movedDescendants,
+    ...(siblings.length && { roundedSiblingInk:siblings }),
     additionalLayers: before.scope.additional.reduce((sum, a) => sum + a.layers.length, 0),
     referenceLayers: referenceTrees(before.scope.reference).reduce((sum, ref) => sum + ref.layers.length, 0),
     referenceUnchanged: true, viewUnchanged: true, orderUnchanged: true

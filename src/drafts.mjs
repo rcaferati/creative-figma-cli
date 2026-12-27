@@ -11,6 +11,7 @@ import { recordInkReview, paintFailure } from './ink-review.mjs'
 import { dispatch } from './one-shot.mjs'
 import { loadPlan, once, read, sourceSummary, stamp, uuid } from './plan.mjs'
 import { verifyDrafts } from './verify-drafts.mjs'
+import { observeAppend, matchObservation } from './observed-append.mjs'
 import { browserObservation } from './browser-proof.mjs'
 
 // A recovered reference locates the draft. It never stands in for a writer
@@ -31,7 +32,7 @@ export function creation(ctx) {
   return record
 }
 
-function saveReview(ctx, draft, result, recovered) {
+function saveReview(ctx, draft, result, recovered, observed) {
   checkClaims(ctx.plan, draft)
   const { pageId, frameIds, order } = draft
   const { operation } = ctx.plan
@@ -49,7 +50,9 @@ function saveReview(ctx, draft, result, recovered) {
       throw error
     }
   }
-  const directory = join(ctx.dir, 'review-' + randomUUID())
+  if (observed) matchObservation(observed, data, pngs)
+  const receipt = randomUUID()
+  const directory = join(ctx.dir, 'review-' + receipt)
   mkdirSync(directory, { mode: 0o700 })
   const files = {}
   function save(name, bytes) {
@@ -64,6 +67,8 @@ function saveReview(ctx, draft, result, recovered) {
     save(png, pngs[i])
     return { id, name, width, height, count: layers.length, png }
   })
+  if (observed) recovered.observation = { ...observed.evidence, receipt,
+    layersHash:files['layers.json'].sha256, pngHash:files['frame-1.png'].sha256 }
   if (recovered) once(ctx.dir, 'recovered.json', recovered)
   const report = { status: 'verified', operation, at: stamp(), pageId, page: ctx.plan.page,
     directory, order, frames, files, referenceUnchanged: true,
@@ -73,6 +78,8 @@ function saveReview(ctx, draft, result, recovered) {
     ...(derivedAfter && { derivedAfter }),
     ...(proof && { derivations: derivationSummary(proof) }),
     ...(ctx.plan.sources && { sources: sourceSummary(ctx.plan) }),
+    ...(observed && { recovery:{ mode:'read-only', basis:'observed-append',
+      writerAcknowledged:false, replayed:false } }),
     acknowledged: existsSync(join(ctx.dir, 'created.json')) }
   once(directory, 'verified.json', report)
   return report
@@ -123,7 +130,14 @@ async function discover(ctx, runtime, prior) {
   const { operation } = ctx.plan
   const { checkpoint } = read(join(ctx.dir, 'issued.json'))
   const returned = !prior && existsSync(join(ctx.dir, 'refusal.json'))
-  if (ctx.plan.binding && !returned) check(existsSync(join(ctx.dir, 'browser-proof.json')), 'draft-checkpoint-missing')
+  if (ctx.plan.binding && !returned && !existsSync(join(ctx.dir, 'browser-proof.json')) && !prior?.observation) {
+    check(!prior, 'draft-checkpoint-missing')
+    const observed = observeAppend(ctx)
+    const { result } = observed
+    const live = await observe(ctx, runtime, { observedFrame:result.frameIds[0] })
+    const record = { operation, digest:ctx.digest, checkpoint, ...result }
+    return saveReview(ctx, record, live, record, observed)
+  }
   // Old permits can support a negative observation, never automatic adoption
   // of a page that merely looks like a completed draft.
   const result = await observe(ctx, runtime, { discover: true, checkpoint,
@@ -148,7 +162,10 @@ async function discover(ctx, runtime, prior) {
     ...(ctx.plan.derive && { derivations: result.derivations }) }
   // A crash can leave recovered.json without a finished review. Recheck the
   // entire marker and membership even when that local pointer already exists.
-  if (prior?.checkpoint) check(equal(record, prior), 'draft-checkpoint-invalid')
+  if (prior?.checkpoint) {
+    const { observation, ...expected } = prior
+    check(equal(record, expected), 'draft-checkpoint-invalid')
+  }
   else if (prior) check(pageId === prior.pageId && equal(frameIds, prior.frameIds) &&
     equal(order, prior.order) && equal(record.members, prior.members) && equal(record.derivations, prior.derivations), 'draft-checkpoint-invalid')
   return saveReview(ctx, record, draft, prior ? undefined : record)

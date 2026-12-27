@@ -169,3 +169,29 @@ test('independent verifier rejects wrong scope, cross-frame node reuse, malforme
   figma.root.children[2].children[0].exportAsync = async () => ({ length: 12 * 1024 * 1024 + 1 })
   await assert.rejects(read(figma, request), /PNG size/)
 })
+
+test('destination assembly refuses missing entries, crossed pages, duplicates and reordered tags', async () => {
+  const { destinationStream } = await import('../src/evidence-transfer.mjs')
+  const { figma, request } = setup()
+  const { frames } = await read(figma, request)
+  const pageId = request.pageId
+  const spec = {id:pageId, name:'Alternatives'}
+  const part = index => ({ pageId, index, total:2, frame:frames[index] })
+  const ids = frames.map(f=>f.id)
+  const dest = () => ({id:pageId, tags:ids.map(id=>({id})),draft:{pageId,order:ids,frames:ids}})
+  for (const invalid of [{...part(1),pageId:'9:9'},part(0),{...part(1),total:3},{...part(1),frame:frames[0]}]) {
+    const stream = destinationStream(spec)
+    stream.add(part(0))
+    assert.throws(()=>stream.add(invalid),/destination-changed/)
+  }
+  const stream = destinationStream(spec)
+  stream.add(part(0))
+  assert.throws(()=>stream.finish(dest(),{}),/destination-changed/)
+  stream.reset()
+  stream.add(part(0))
+  stream.add(part(1))
+  const d = dest()
+  assert.throws(()=>stream.finish({...d,tags:d.tags.toReversed()},{}),/destination-changed/)
+  stream.finish(d,d)
+  assert.deepEqual(d.draft.frames,frames)
+})

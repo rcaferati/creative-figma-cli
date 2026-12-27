@@ -1,3 +1,4 @@
+import { limits, jsonSize } from './evidence-limits.mjs'
 import { verify } from './verify.mjs'
 
 function check(ok, message) {
@@ -21,7 +22,7 @@ export function verifyDrafts(request, result, { destination = false } = {}) {
   fields(result, ['pageId', 'pageName', 'order', 'frames'])
   const { pageId, frameIds } = request
   check(directId(pageId) && result.pageId === pageId && typeof result.pageName === 'string' &&
-    Array.isArray(frameIds) && frameIds.length > 0 && frameIds.length <= (destination ? 24 : 8) && frameIds.every(directId),
+    Array.isArray(frameIds) && frameIds.length > 0 && frameIds.length <= (destination ? limits.frames : 8) && frameIds.every(directId),
     'Invalid draft scope')
   const wanted = new Set(frameIds)
   check(wanted.size === frameIds.length && !wanted.has(pageId) &&
@@ -36,7 +37,7 @@ export function verifyDrafts(request, result, { destination = false } = {}) {
     fields(frame, ['id', 'name', 'width', 'height', 'layers', 'png'])
     const { id, name, width, height, layers, png } = frame
     check(id === frameIds[index] && Array.isArray(layers) && layers.length &&
-      layers.length <= 10000 && layers.length + types.size <= (destination ? 40000 : 10000), 'Invalid draft target or layer count')
+      layers.length <= 10000 && layers.length + types.size <= (destination ? limits.layers : 10000), 'Invalid draft target or layer count')
     const root = layers[0]
     check(root?.type === 'FRAME' && name === root.name && width === root.width && height === root.height,
       'Draft metadata disagrees with root')
@@ -75,9 +76,13 @@ export function verifyDrafts(request, result, { destination = false } = {}) {
   for (const id of links) {
     check(!types.has(id) || types.get(id) === 'COMPONENT', 'Invalid draft component target')
   }
-  if (destination) for (const frame of result.frames) {
-    check(Buffer.byteLength(JSON.stringify(frame)) <= 30 * 1024 * 1024, 'Draft evidence too large')
-  }
-  check(Buffer.byteLength(JSON.stringify(result)) <= (destination ? 64 : 30) * 1024 * 1024, 'Draft evidence too large')
+  if (destination) {
+    let bytes = jsonSize({ ...result, frames: [] }) + result.frames.length - 1
+    for (const frame of result.frames) {
+      const size = jsonSize(frame)
+      bytes += size
+      check(size <= limits.frame && bytes <= limits.transfer, 'Draft evidence too large')
+    }
+  } else check(jsonSize(result) <= limits.frame, 'Draft evidence too large')
   return { data: { pageId, pageName: result.pageName, order: result.order, frames }, pngs }
 }

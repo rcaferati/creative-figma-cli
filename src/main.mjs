@@ -8,7 +8,7 @@ import { home, initialize, ready, paths, digest } from './local.mjs'
 import { listen } from './receiver.mjs'
 import { reuse, reason } from './socket.mjs'
 import { browserHome } from './browser-home.mjs'
-import { maxFontWait } from './font-diagnostics.mjs'
+import { taskTimeout } from './task-budget.mjs'
 import { browserRequest, browserStatus } from './browser-client.mjs'
 import { checkSetup } from './setup.mjs'
 import { pairingBusy } from './pair-readiness.mjs'
@@ -111,8 +111,8 @@ export async function run(job, {
       check(response, 'session-unavailable')
       return response
     }
-    const limits = browser && !job.code && ['layers', 'sources', 'render'].includes(job.request?.kind)
-      ? { timeout: 42000 + maxFontWait } : undefined
+    const limits = ['layers', 'sources', 'render'].includes(job.request?.kind)
+      ? { timeout: taskTimeout } : undefined
     const response = socket && await reuse(socket, job, limits)
     if (response) return response
     check(job.session === undefined, 'reader-session-unavailable')

@@ -8,6 +8,7 @@ import { check } from './commands.mjs'
 import { digest, privateDir } from './local.mjs'
 import { read, uuid, verifiedRead } from './plan.mjs'
 import { readPrivate } from './private-platform.mjs'
+import { compareScope } from './verify-copy.mjs'
 import { sameRaster } from './pixel-diff.mjs'
 import { destinationFrames, sameDestination } from './destination.mjs'
 
@@ -151,9 +152,18 @@ function advanceSource(history, steps, stamps, sample) {
       })
     }
   }
-  valid(equal(current.map(t => t.target),sample.scope.roots) &&
-    equal(current.filter(t => !owned.has(t.target)),sample.scope.additional))
-  return { roots:scope.roots, additional:scope.additional }
+  valid(equal(current.map(t => t.target),sample.scope.roots))
+  const additional = current.filter(t => !owned.has(t.target))
+  // Only an unchanged historical sibling can reuse its original witness.
+  // Later batches and revisions must match their own receipts exactly.
+  const original = new Map(scope.additional.map((tree, i) => [tree.target, { tree, ink:scope.additionalInk?.[i] }]))
+  const additionalInk = additional.map(tree => {
+    const prior = original.get(tree.target)
+    return prior?.ink && equal(prior.tree, tree) ? prior.ink : null
+  })
+  compareScope({ additional, additionalInk },
+    { additional:sample.scope.additional, additionalInk:sample.scope.additionalInk }, 'scope-changed')
+  return { roots:scope.roots, additional:scope.additional, ...(scope.additionalInk && { additionalInk:scope.additionalInk }) }
 }
 
 export function advanceDestination(history, live, stamps) {
@@ -183,6 +193,7 @@ export function historicalSample(history, sample, stamps) {
   const actual = sample.scope
   const scope = { ...actual }
   if (events.some(e => e.pageId === history.pageId)) {
+    delete scope.additionalInk
     Object.assign(scope,advanceSource(history,events,stamps,sample))
   }
   if (old.destination && events.some(e => e.pageId === old.destination.id)) {

@@ -1,3 +1,4 @@
+import { writeTimeout } from './task-budget.mjs'
 import { resolve, join } from 'node:path'
 import { backgroundBinding, check } from './commands.mjs'
 import { inspect, checkDesktopWrites } from './journal.mjs'
@@ -83,7 +84,10 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
   const paired = !session && browser && !runtime.driver?.instance && await browserDocument(root)
   // Recovery receives no grant, recipe or callback for sending a write.
   async function afterSubmission(error) {
-    if (browser && !lostConnection(error) && !inspect(root, operation).permitReturned) throw error
+    if (browser && !lostConnection(error)) {
+      const row = inspect(root, operation)
+      if (!row.permitReturned && !(row.issued && row.interruption?.reason === 'bridge-timeout')) throw error
+    }
     try {
       return await recoverWrite(root, operation, { signal:runtime.signal, driver:runtime.driver,
         launchResident:runtime.launchResident, backgroundKey:paired || backgroundKey,
@@ -148,7 +152,7 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
       await browserRequest(root, { action: 'decline', operation, challenge }).catch(() => {})
       throw error
     }
-    return browserRequest(root, { action: 'decide', operation, challenge, grant }, 320000).catch(afterSubmission)
+    return browserRequest(root, { action: 'decide', operation, challenge, grant }, writeTimeout).catch(afterSubmission)
   }
   const transport = { driver: runtime.driver, codeFromEditor: runtime.codeFromEditor,
     signal: runtime.signal, number: runtime.number, ...backgroundBinding(backgroundKey) }

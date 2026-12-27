@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import { check } from './commands.mjs'
 import { idleChannel } from './continuity.mjs'
 import { port, stage } from './local.mjs'
+import { nativeReadLimit } from './task-budget.mjs'
 import { fontFields, maxFontWait } from './font-diagnostics.mjs'
 
 const secret = () => randomBytes(32).toString('hex')
@@ -174,8 +175,8 @@ export async function receiver({ paths, job, number, onFailure, maxReads = 4 }) 
       const task = { id: inflight.id, request }
       if (channel) channel.send(task)
       else poll(task)
-      const fontBudget = paths.binding && ['layers', 'sources', 'render'].includes(request.kind) ? maxFontWait : 0
-      const result = await wait(inflight.promise, 30000 + fontBudget)
+      const native = ['layers', 'sources', 'render'].includes(request.kind)
+      const result = await wait(inflight.promise, native ? nativeReadLimit + (paths.binding ? maxFontWait : 0) : 30000)
       if (channel) await channel.ready(5000)
       else await wait(waiting.promise, 5000)
       return { result, binding, id: inflight.id }

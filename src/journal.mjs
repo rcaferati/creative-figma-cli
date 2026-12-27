@@ -2,8 +2,9 @@
 // ready() or paths() here. An interrupted worker may still own the bridge.
 import { lstatSync, readdirSync } from 'node:fs'
 import { win32, dirname, join } from 'node:path'
-import { readPrivate } from './private-platform.mjs'
+import { readPrivate, tracePrivateReads, unchangedPrivateReads } from './private-platform.mjs'
 import { isDeepStrictEqual as equal } from 'node:util'
+import { receiptLimit } from './evidence-limits.mjs'
 import { check } from './commands.mjs'
 import { privateDir, digest } from './local.mjs'
 import { appendDependencies, uuid, promotionReceipt, read, sourcePins, sourceSummary, verifiedRead } from './plan.mjs'
@@ -12,9 +13,10 @@ import { derivationReview } from './derivation-history.mjs'
 import { checkClaims, derivationSummary } from './derive-proof.mjs'
 import { layoutProperties, editValue } from './layout-plan.mjs'
 import { comparisonHTML, expectedRevision } from './layout-report.mjs'
-import { protectedInk } from './verify-copy.mjs'
+import { compareScope, protectedInk } from './verify-copy.mjs'
 import { reviewedSnapshot, compare, compareObservation, documentViews, loadSample, restore, referenceFile, validView, verifiedWriterView, viewChanges } from './revision-evidence.mjs'
 import { diagnosticFields } from './one-shot.mjs'
+import { observedResult } from './observed-append.mjs'
 import { proof as browserProof } from './browser-proof.mjs'
 import { sameDestination, checkAppend, destinationFrames } from './destination.mjs'
 import { sameRaster } from './pixel-diff.mjs'
@@ -135,8 +137,7 @@ function outcome(record, plan, allowed) {
 // journal has been copied to a different owner-only archive.
 function checkFile(dir, name, sha, size) {
   const path = join(dir, name)
-  const limit = name === 'siblings.json' ? 160 : ['scope.json','history.json'].includes(name) ? 96 : 32
-  const bytes = readPrivate(path, 'invalid-journal', limit * 1024 * 1024)
+  const bytes = readPrivate(path, 'invalid-journal', receiptLimit(name))
   valid((size === undefined || size === bytes.length) && digest(bytes) === sha)
   return bytes
 }
@@ -279,10 +280,11 @@ function verification(dir, entries, proposal, issued, ack, recovered, receipts) 
         valid(report.digest === proposal.digest && equal(report.copies.map(c => c.source), plan.picks.map(p => p.source)))
         if (ack) valid(equal(ack, { destination: report.destination,
           copies: report.copies.map(({ source, copy }) => ({ source, copy })) }))
-        if (report.renderCheck || report.roundedSourceInk || report.roundedPriorInk ||
+        if (report.renderCheck || report.roundedSiblingInk || report.roundedSourceInk || report.roundedPriorInk ||
             report.copies.some(c => c.pixelChanges || c.renderEvidence || c.roundedShapeInk)) {
           const checked = renderProof(dir, plan, ack, beforeScope, report.renderCheck, report.viewportBaseline)
           valid(report.rendering === (checked.copies.some(c => c.pixelChanges) ? 'bounded-edge' : 'exact') &&
+            equal(checked.roundedSiblingInk, report.roundedSiblingInk) &&
             equal(checked.roundedSourceInk, report.roundedSourceInk) && equal(checked.roundedPriorInk, report.roundedPriorInk) &&
             report.execution === 'confirmed' &&
             equal(report.renderCheck[1], { receipt: name, afterHash: report.afterHash }) &&
@@ -296,7 +298,7 @@ function verification(dir, entries, proposal, issued, ack, recovered, receipts) 
         if (equal(report.destination, durable.destination) && equal(report.copies, durable.copies) &&
             (!observedAt || report.at > observedAt)) observedAt = report.at
         if (!equal(report, durable)) continue
-        variance = report.roundedSourceInk?.length || report.roundedPriorInk?.length || report.copies.some(c =>
+        variance = report.roundedSiblingInk?.length || report.roundedSourceInk?.length || report.roundedPriorInk?.length || report.copies.some(c =>
           c.pixelChanges || c.roundedVectorInk?.length || c.roundedShapeInk?.length || c.paintReview?.length)
       } else if (Array.isArray(plan.edit)) {
         valid(report.pageId === plan.pageId && report.digest === proposal.digest && report.matchedOriginalReview)
@@ -325,7 +327,7 @@ function verification(dir, entries, proposal, issued, ack, recovered, receipts) 
         const ids = protectedInk(reviewed.data, before.data, reviewed.pngs, before.pngs, 'invalid-journal')
         valid(report.matchedOriginalReview === true && equal(ids.length ? ids : undefined, report.roundedReviewInk))
       }
-      variance = report.roundedControlInk?.length || report.roundedReviewInk?.length
+      variance = report.roundedSiblingInk?.length || report.roundedControlInk?.length || report.roundedReviewInk?.length
       const counts = report.comparisons?.map(c => c.pixels.changedPixels) ?? [report.pixels.changedPixels]
       valid(report.rendering === (counts.every(Boolean) ? 'changed' : counts.some(Boolean) ? 'partly-unchanged' : 'unchanged'))
       if (!Array.isArray(plan.edit)) {
@@ -502,6 +504,7 @@ function inspectEntry({ dir, operation, action }, target) {
     valid(action === 'explore' && !ack && uuid(issued?.checkpoint) && recovered.checkpoint === issued.checkpoint &&
       recovered.operation === operation && recovered.digest === proposal.digest)
     checkDraft(plan, recovered)
+    if (recovered.observation) observedResult(dir,plan,issued,recovered)
   }
   const incident = get('interruption')
   const interrupted = ack ? pending : issued ? 'write-unresolved' : 'refused'
@@ -522,7 +525,10 @@ function inspectEntry({ dir, operation, action }, target) {
   const proof = verification(dir, entries, proposal, issued, ack, recovered, receipts)
   valid(proof || !attempts.some(a => a.status === 'verified'))
   checkAttempts(attempts, receipts)
-  if (plan.binding && proof && action !== 'revise') valid(entries.has('browser-proof.json'))
+  if (plan.binding && proof && action !== 'revise') {
+    if (recovered?.observation) valid(receipts.has('review-' + recovered.observation.receipt))
+    else valid(entries.has('browser-proof.json'))
+  }
   const stopped = entries.has('not-executed.json') && nonExecution(dir, plan)
   if (stopped) valid(!proof && !ack && !recovered)
   const state = stopped ? 'not-executed' : proof ? 'verified' : incident || issued ? interrupted : started ? 'started' : 'prepared'
@@ -738,7 +744,8 @@ function snapshot(entry, folder) {
 }
 
 function sameSnapshot(a, b) {
-  if (!equal(a.scope, b.scope) || !equal(Object.keys(a.files).sort(), Object.keys(b.files).sort())) return false
+  try { compareScope(a.scope, b.scope, 'invalid-journal') } catch { return false }
+  if (!equal(Object.keys(a.files).sort(), Object.keys(b.files).sort())) return false
   if (a.files['layers.json'] !== b.files['layers.json']) {
     const layers = s => JSON.parse(checkFile(s.dir, 'layers.json', s.files['layers.json']))
     const left = layers(a), right = layers(b)
@@ -893,8 +900,22 @@ export function checkBrowserWrites(root, binding, target) {
   }
 }
 
+// Only a clean, independently verified operation is reusable. The catalog,
+// plan, binding, permit and target-specific restrictions run on every gate.
+// No index survives a process restart. A change invalidates that entry only.
+const verifiedEntries = new Map()
+const scratch = Buffer.alloc(256 * 1024)
 function checkPriorWrite(entry, entries, target) {
-  const row = describe(entry, entries, false, target)
+  const key = entry.dir
+  const cached = verifiedEntries.get(key)
+  if (cached && unchangedPrivateReads(cached, scratch)) return
+  verifiedEntries.delete(key)
+  const { result:row, trace } = tracePrivateReads(() => describe(entry, entries, false, target))
+  if (trace && row.issued && row.status === 'verified' && !needsAttention(row) &&
+      !row.restriction && !row.supersededBy && !row.resolvedBy && !failedRecheck(row)) {
+    if (verifiedEntries.size >= 256) verifiedEntries.delete(verifiedEntries.keys().next().value)
+    verifiedEntries.set(key, trace)
+  }
   check(row.issued && (row.status === 'not-executed' || (row.status === 'verified' && !needsAttention(row)) ||
     (row.restriction === 'affected-designs' && row.independent === true)), 'write-unresolved')
 }

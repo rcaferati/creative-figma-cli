@@ -32,7 +32,7 @@ async function write(send, { action, operation, grant }) {
 
 // Each ticket has its own endpoint sequence. A write uses two observers
 // before the writer (preflight and live recheck), then a fresh verifier.
-const writeTasks = [['complete'], ['complete'], ['authorize', 'complete'], ['complete']]
+const writeTasks = [['complete'], ['complete'], ['authorize', 'captured', 'complete'], ['complete']]
 
 async function draft(t, { multi, derive, layout } = {}) {
   const hooks = {}

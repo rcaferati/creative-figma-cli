@@ -1,3 +1,4 @@
+import { writeTimeout, readTimeout } from './task-budget.mjs'
 // Separate from the reusable reader. Only the owner of this paired plugin
 // accepts operation IDs, and only an exact, independent grant can spend one.
 import { randomBytes, randomInt, randomUUID } from 'node:crypto'
@@ -80,8 +81,8 @@ function validate(command) {
 export async function sendAuthor(root, command) {
   validate(command)
   const { action, operation } = command
-  // Allow two 90-second checks and a bounded multi-frame verification.
-  const limits = { timeout: write(action) ? 395000 : 205000, bytes: 1024 * 1024 }
+  // Leave room for independent observation and read-only recovery.
+  const limits = { timeout: write(action) ? writeTimeout : readTimeout, bytes: 1024 * 1024 }
   let reply
   try {
     reply = await reuse(socket(paths(root)), command, limits)

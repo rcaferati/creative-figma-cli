@@ -1,5 +1,6 @@
 import { isDeepStrictEqual as equal } from 'node:util'
 import { join } from 'node:path'
+import { limits } from './evidence-limits.mjs'
 import { check } from './commands.mjs'
 import { sameRaster } from './pixel-diff.mjs'
 import { readPrivate } from './private-platform.mjs'
@@ -16,7 +17,7 @@ export function destinationFrames(destination) {
   if (destination === null) return { frames: [], pngs: [] }
   const { id, name, stamp, tags, draft } = destination
   check(directId(id) && typeof name === 'string' && typeof stamp === 'string' &&
-    Array.isArray(tags) && tags.length <= 24 && tags.every(tag => directId(tag?.id) &&
+    Array.isArray(tags) && tags.length <= limits.frames && tags.every(tag => directId(tag?.id) &&
       typeof tag.operation === 'string' && typeof tag.source === 'string'), 'invalid-destination')
   if (!tags.length) {
     check(draft === null, 'invalid-destination')
@@ -81,12 +82,13 @@ export function selectedPNG(dir, pick, index, observed) {
 
 // Keep the approved bytes independent of the live observation. The approved
 // layer hash never changes, even if the renderer recomputed a shape's ink.
-export function selectedFrame(dir, pick, index, observed) {
+export function selectedFrame(dir, pick, index, observed, approvedPNG, observedPNG) {
   check(observed?.id === pick.source, 'stale-source')
   if (hash(observed) === pick.layerHash) return observed
   const file = join(dir, 'approved-' + (index + 1) + '.json')
   const frame = JSON.parse(readPrivate(file, 'stale-source', 32 * 1024 * 1024))
   check(hash(frame) === pick.layerHash, 'stale-source')
-  roundedSourceInk({ frames:[frame] }, { frames:[observed] }, [pick])
+  check(digest(approvedPNG) === pick.pngHash, 'stale-source')
+  roundedSourceInk({ frames:[frame] }, { frames:[observed] }, [pick], [approvedPNG], [observedPNG])
   return frame
 }
