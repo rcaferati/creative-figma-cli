@@ -4,7 +4,7 @@
 
 ## Local previews
 
-`preview` and the first step of a new drawing run the bundled CAPE Render engine in a temporary headless Chrome profile. They do not sign in to Figma or upload the drawing. The preview includes rendered images, geometry and evaluated content. Keep these files private. An agent that reads them may send their contents to its model provider under your agent settings.
+`preview` and the first step of a new drawing run the bundled CAPE Render engine in a temporary headless profile. On macOS, matching installations share a local process through a user-private Unix socket. Drawing data stays in a disposable context per job. The engine uses an isolated home and mock Keychain. The idle timeout defaults to 90 seconds. They do not sign in to Figma or upload the drawing. The preview includes rendered images, geometry and evaluated content. Keep these files private. An agent that reads them may send their contents to its model provider under your agent settings.
 
 By default previews are saved beside the CLI home in a directory with the suffix `-previews`. An explicit `--out` selects a new directory instead. Keep the entire output through verification. You can delete it once you no longer need the print or its evidence.
 

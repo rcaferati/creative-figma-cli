@@ -7,7 +7,7 @@ description: Use for Figma design requests, new screens, variants, revisions, pr
 
 ## Default for new drawings
 
-CAPE Render ships with this command. Try `creative-figma preview --recipe night-bloom` without a connection. For a new idea, save a trusted module like this and pass its path as `RECIPE`. The function returns a drawing. Use JavaScript for composition, repetition and exceptions.
+CAPE Render ships with this command. On macOS local previews reuse the private renderer automatically. Let it shut down when idle. Do not launch desktop Chrome, run browser setup or ask for Keychain access to render previews. Try `creative-figma preview --recipe night-bloom` without a connection. For a new idea, save a trusted module like this and pass its path as `RECIPE`. The function returns a drawing. Use JavaScript for composition, repetition and exceptions.
 
 ```js
 export default function eclipse({ svg, circle }) {
@@ -50,7 +50,11 @@ Design freely within the brief. Keep the file, reference, intended changes and e
 
 Use disposable Design files on both macOS and Windows. Preserve the original private home and proof files. A local verification cannot establish that Figma saved the change to the cloud. After an interruption, check the reopened file by reading only. Never replay the write.
 
-Use a separate absolute `CREATIVE_FIGMA_HOME` for the profile and evidence. On Windows use `creative-figma.cmd` and a new local directory. Only explicit `creative-figma setup --browser` may launch Chrome. The operator signs in personally in the dedicated profile. Use `creative-figma setup --browser --file-key "$KEY" --title "$TITLE"` to bind the exact file. During setup only, `--open` may open the missing file by key. For windowless startup on macOS with an already signed-in dedicated profile, use `creative-figma setup --browser --background --open --file-key "$KEY" --title "$TITLE" --json`. Keep `--background` on subsequent setup calls. If setup cannot confirm a hidden target, stop. Never fall back to a visible browser or close another session. Never use an everyday profile, expose debugging access or copy credentials.
+For new work on macOS prefer the registered Desktop bridge when the intended file is available. Preserve the original home and backend for existing work. In Chrome use a separate absolute `CREATIVE_FIGMA_HOME`. On Windows use `creative-figma.cmd` and a local directory. Only explicit operator setup may launch Chrome. The operator signs in personally. Interactive setup can change focus and the Dock.
+
+For quiet Mac work check `creative-figma browser status` first. Reuse a matching verified background owner. A running dedicated sign-in owner at Recents with no Design tabs can become a hidden editor without restarting Chrome. Use `creative-figma setup --browser --background --open --file-key "$KEY" --title "$TITLE" --json` to bind it. Keep `--background` on subsequent setup calls. On `browser-standby-required`, no owner started and no task was queued. Preserve the work and report the connection state once. Never ask the user to move windows or change pages. Never add `--allow-dock`, retry visibly, switch backend, stop the owner between quiet jobs or close another session. Never use an everyday profile, expose debugging access or copy credentials.
+
+For operator-requested interactive setup use `creative-figma setup --browser` followed by `creative-figma setup --browser --file-key "$KEY" --title "$TITLE"` for a visible Design tab. During setup only, `--open` may open the missing file by key. For a quiet Mac session instead, leave the initial owner at Recents and use the background binding above.
 
 Check `creative-figma browser status` and `creative-figma health --title "$TITLE" --file-key "$KEY"`. Require one matching background tab, a verified editor and the expected workspace and file. A title alone is insufficient. Require confirmed sign-in and write capability before applying a proposal. Stop on takeover, ambiguity, changed context or navigation. Rebind explicitly in setup. Never switch backend to complete an operation.
 

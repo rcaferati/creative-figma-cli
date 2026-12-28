@@ -197,3 +197,25 @@ test('shutdown only drains the remaining time since the latest browser write', a
   assert.deepEqual(waits, [4750])
 })
 
+
+test('after sign-in a locked pipe can only create a hidden target and cannot send input', async () => {
+  const child = new EventEmitter()
+  const input = new PassThrough(), output = new PassThrough()
+  child.stdio = [null, null, null, input, output]
+  const calls = []
+  input.on('data', bytes => {
+    const call = JSON.parse(bytes.toString().slice(0, -1))
+    calls.push(call.method)
+    output.write(JSON.stringify({ id:call.id, result:{} }) + '\0')
+  })
+  const pipe = protocol(child)
+  pipe.restrictToBackground()
+  pipe.restrictToBackground(false)
+  for (const method of ['Input.dispatchKeyEvent','Page.bringToFront','Target.activateTarget','Browser.setWindowBounds']) {
+    await assert.rejects(pipe.send(method), /browser-background-unavailable/)
+  }
+  await assert.rejects(pipe.send('Target.createTarget', { url:'about:blank', background:true }), /browser-background-unavailable/)
+  await pipe.send('Target.createTarget', { url:'about:blank', background:true, hidden:true })
+  assert.deepEqual(calls, ['Target.createTarget'])
+  child.emit('exit')
+})

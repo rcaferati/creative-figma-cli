@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "creative-figma",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Preview locally with bundled CAPE Render, create editable Figma layers and verify each write. Requires the creative-figma command.",
   "author": {
     "name": "Rafael Caferati"

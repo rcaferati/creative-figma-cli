@@ -84,6 +84,8 @@ try {
   } else console.error(JSON.stringify({ error: errorCode, ...fontFields(error),
     ...(error.localPreview && {preview:error.localPreview}),
     ...(Number.isInteger(error.element)?{element:error.element,stage:'native-conversion',documentWrites:0}:{}),
+    ...(errorCode === 'browser-standby-required' && {
+      status:'deferred', launched:false, queued:false, documentWrites:0, userActionRequired:false }),
     ...(errorCode === 'pairing-deferred' && { status:'deferred', queued:false, userActionRequired:false }),
     ...(['pair-start-interrupted','dispatch-interrupted','background-plugin-unconfirmed'].includes(errorCode) &&
       { pairing:errorCode === 'pair-start-interrupted' ? 'not-sent' : 'unconfirmed', queued:false, userActionRequired:false }),

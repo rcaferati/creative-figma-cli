@@ -862,3 +862,31 @@ test('source-free print creates an independent page in a populated file and supp
   assert.equal(apply(promotion).status, 'verified')
   assert.deepEqual(run('status').attention, [])
 })
+
+test('a Mac setup owner at Recents can serve a hidden editor and a verified write without a second launch',
+  { skip:process.platform !== 'darwin' }, t => {
+    const { run, trace, propose, apply, root } = install(t)
+    writeFileSync(join(root, 'recents'), '')
+    const stopped = e => e.status === 2
+    assert.throws(() => run('setup','--browser','--json'), stopped)
+    const setup = () => run('setup','--browser','--background','--open',...target,'--json')
+    const connected = setup()
+    assert.equal(connected.background, true)
+    assert.equal(connected.writeCapable, true)
+    assert.equal(connected.writeAuthority, false)
+    assert.equal(setup().instance, connected.instance)
+    assert.throws(() => run('setup','--browser',...target,'--json'),
+      e => stopped(e) && JSON.parse(e.stdout).error === 'browser-mode-mismatch')
+    assert.equal(run('browser','status').background, true)
+    assert.equal(apply(propose()).status, 'verified')
+    assert.equal(trace().filter(e => e === 'create').length, 1)
+    assert.deepEqual(trace().filter(e => ['owner','hidden','restricted'].includes(e)), ['owner','restricted','hidden'])
+  })
+
+test('quiet setup never displaces a bound visible editor', { skip:process.platform !== 'darwin' }, t => {
+  const { setup, run } = install(t)
+  const before = setup()
+  assert.throws(() => run('setup','--browser','--background','--open',...target,'--json'),
+    e => JSON.parse(e.stdout).error === 'browser-mode-mismatch')
+  assert.equal(run('browser','status').instance, before.instance)
+})

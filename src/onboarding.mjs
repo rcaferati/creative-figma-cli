@@ -55,6 +55,7 @@ export function onboarding(platform = process.platform) {
       manual: 'Ask the operator to run ' + cli + ' approve --operation ID for each write. Include --recipe for exploration.' },
     browser: { setup: cli + ' setup --browser', bind: cli + ' setup --browser --file-key KEY',
       status: cli + ' browser status', stop: cli + ' browser stop',
+      ...(!windows && { quiet: 'For new Mac work use the configured Desktop bridge or a running dedicated Chrome owner. setup --browser --background --open --file-key KEY reuses the owner. On browser-standby-required no work was queued. Never start a Dock-visible browser or change workspaces automatically.' }),
       scope: 'Use a separate absolute CREATIVE_FIGMA_HOME. Sign in personally and open the exact Design file. Omit --background-key in Chrome.' },
     ...(!windows && { desktop: {
       resident: cli + ' resident status',
@@ -172,6 +173,14 @@ export function hint(code) {
     case 'preflight-required':
     case 'invalid-write-preflight': return 'Check the operation status. Only a prepared proposal can start another live verification. Never replay an issued write.'
     case 'approval-expired': return 'Review the current source and prepare a fresh proposal.'
+    case 'preview-engine-required':
+      return 'Check the private CAPE Render Engine installation and remove desktop browser overrides. See docs/cape.md. No editor setup or Keychain access is required.'
+    case 'renderer-unavailable':
+      return 'Check the private renderer socket directory and engine installation. No Figma connection is required.'
+    case 'renderer-busy':
+      return 'Let the queued local renders finish before starting another preview.'
+    case 'invalid-renderer-idle':
+      return 'Use CAPE_RENDER_IDLE_MS from 1000 to 600000 or unset it for the default.'
     case 'invalid-reference-mode':
     case 'recipe-required':
     case 'invalid-arguments': return 'creative-figma guide'

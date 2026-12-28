@@ -46,15 +46,22 @@ creative-figma health --title "$TITLE" --file-key "$KEY"
 
 The title is optional for setup. If the file is missing, the operator may use `creative-figma setup --browser --open --file-key "$KEY"` to open just that file during setup. Keep exactly one tab for the key. The owner checks the origin, key, tab and live execution context. A different file can have the same title. Only explicit setup can rebind after a reload, navigation or target switch.
 
-### Reopen in the background on macOS
+### Work without Dock changes on macOS
 
-After signing in once and closing the dedicated profile, use the same private home and an explicit key.
+For new work in an already open, configured Figma Desktop file, use the [Desktop bridge](local.md) in its own home. It does not start a browser. Keep existing jobs in their original workspace and backend.
+
+For a quiet Chrome workflow, keep the dedicated owner running. Initial interactive setup and personal sign-in are separate steps and can show a Dock item. After signing in on Recents, leave that owner running without a Design file open. The next command creates a hidden editor in that same process. It also works with an existing background owner.
 
 ```sh
+creative-figma browser status
 creative-figma setup --browser --background --open --file-key "$KEY" --title "$TITLE" --json
 ```
 
-Chrome starts without a startup window. For a missing editor, setup creates a hidden target in the dedicated profile. It confirms twice that the target has no window, is blank, hidden and unfocused. During loading only, Chrome emulates focus inside the hidden renderer so Figma can initialize a virtual 1440 × 960 canvas. Setup clears emulation and verifies the hidden, unfocused editor before use. The owner checks for a window and focus again on subsequent operations. It refuses ordinary tabs and never falls back to opening a window. Keep `--background` on subsequent setup calls for this owner. To change modes, finish pending reads and close the dedicated profile first. If sign-in has expired, use interactive setup separately. Reads and writes never launch a replacement browser.
+The transition from sign-in to background only works before attaching an editor and with no Design tabs. It leaves Recents alone and locks this owner to hidden targets until shutdown. An ordinary Design tab never becomes a hidden target. Reuse a verified owner across CLI invocations. Avoid stopping it between jobs. Stopping the dedicated Chrome process can change its Dock indicator.
+
+If Chrome is stopped, quiet setup returns `browser-standby-required` without launching a process, issuing a write or queuing work. Keep previews and receipts. Do not retry in visible mode. An operator who explicitly accepts Dock activity can start the previously signed-in profile with `setup --browser --background --allow-dock --open --file-key "$KEY" --title "$TITLE"`. That cold launch has no startup window, but macOS may still register Chrome in the Dock. Quiet mode never adds this option. Chrome keeps its normal credential storage.
+
+For a missing editor, setup creates a hidden target in the dedicated profile. It confirms twice that the target has no window, is blank, hidden and unfocused. During loading only, Chrome emulates focus inside the hidden renderer so Figma can initialize a virtual 1440 × 960 canvas. Setup clears emulation and verifies the hidden, unfocused editor before use. The owner checks for a window and focus again on subsequent operations. It refuses ordinary tabs and never falls back to opening a window. Keep `--background` on subsequent setup calls for this owner. To change modes, finish pending reads and close the dedicated profile first. If sign-in has expired, use interactive setup separately. Reads and writes never launch a replacement browser.
 
 Check `connected`, `signedIn`, `bound`, `ready` and the reported capabilities separately. A null sign-in result is inconclusive. Check `writeCapable` and `checkpointStorage: "private-browser-journal"` before considering a write. The local proof works independently of `capabilities.privateMarkers`. A successful health check grants no permission.
 

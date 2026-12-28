@@ -50,7 +50,9 @@ export function launchArguments(profile, platform = process.platform, background
   ]
 }
 
-export function launchChrome(profile, background = false) {
+export function launchChrome(profile, background = false, allowDock = false) {
+  // A windowless Chrome process can still register in the macOS Dock.
+  check(!background || allowDock === true, 'browser-standby-required')
   const child = spawn(executable(), launchArguments(profile, process.platform, background), { shell: false, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] })
   return protocol(child, background)
 }
@@ -140,7 +142,9 @@ export function protocol(child, background = false) {
       return await call.promise
     } finally { clearTimeout(timer); pending.delete(id) }
   }
-  return { events, send, async close() {
+  // One way only. A sign-in owner can start serving hidden targets without
+  // restarting Chrome. No subsequent request can restore interactive access.
+  return { events, send, restrictToBackground() { background = true }, async close() {
     try { await send('Browser.close', {}, undefined, 3000) } catch { /* verify the actual process below */ }
     let timer
     try {

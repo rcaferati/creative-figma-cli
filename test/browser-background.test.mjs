@@ -187,3 +187,16 @@ test('background setup refuses an existing ordinary tab and checks for window ch
   await assert.rejects(a.verify('Same'), /browser-background-unavailable/)
   await a.close()
 })
+
+test('quiet setup with no owner neither forks nor creates a profile', {skip:process.platform !== 'darwin'}, async t => {
+  const { root, cleanup } = temporaryHome('cf-quiet-')
+  t.after(cleanup)
+  const { readdirSync } = await import('node:fs')
+  browserHome(root, true)
+  const files = readdirSync(root)
+  await assert.rejects(browserSetup(['--browser','--background','--open','--file-key','A'], root), /browser-standby-required/)
+  assert.deepEqual(readdirSync(root), files)
+  await assert.rejects(browserSetup(['--browser','--allow-dock'], root), /unexpected-options/)
+  const { launchChrome } = await import('../src/browser-pipe.mjs')
+  assert.throws(() => launchChrome(root, true), /browser-standby-required/)
+})

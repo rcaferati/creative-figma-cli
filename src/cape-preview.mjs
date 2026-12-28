@@ -51,7 +51,14 @@ export async function previewCommand(args, signal) {
       writeFileSync(path, JSON.stringify({sourceIds:ids}), {mode:0o600,flag:'wx'})
       argv.push('--inputs',path)
     }
-    const report = await renderCommand(argv, signal ? AbortSignal.any([signal,timeout]) : timeout)
+    // Both preview and automatic proposal preparation go through this path.
+    // Leave the editor profile and its sign-in workflow out of local rendering.
+    const report = await renderCommand(argv, signal ? AbortSignal.any([signal,timeout]) : timeout).catch(error=>{
+      if (process.platform === 'darwin' && ['browser-missing','headless-shell-required'].includes(error.message)) {
+        throw Error('preview-engine-required',{cause:error})
+      }
+      throw error
+    })
     const frame = report.image?.frame ?? (report.frames === 1 ? 1 : undefined)
     const imagePath = join(report.directory,frame ? 'frame-'+String(frame).padStart(2,'0')+'.png' : report.comparison)
     return {...report, renderer:'cape-render', rendererVersion:pinned, imagePath, recipePath:original,

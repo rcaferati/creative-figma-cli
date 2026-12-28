@@ -11,7 +11,7 @@ import { fontFields } from './font-diagnostics.mjs'
 import { executable } from './browser-pipe.mjs'
 
 const address = base => privateAddress(base, 'browser.sock')
-function startOwner(base, background) {
+function startOwner(base, background, allowDock) {
   executable()
   const child = fork(new URL('./browser-worker.mjs', import.meta.url), [], {
     // Keep the owner from opening a console or pinning the caller's
@@ -34,7 +34,7 @@ function startOwner(base, background) {
     child.once('message', result => finish(result.ready ? null : new Error(result.error)))
     child.once('error', finish)
     child.once('disconnect', () => finish(new Error('worker-disconnected')))
-    child.send({ base, background })
+    child.send({ base, background, allowDock })
   })
 }
 
@@ -53,7 +53,7 @@ export async function browserRequest(root, request, timeout = readTimeout) {
 
 export async function browserSetup(args, root = home()) {
   const { values, tokens } = parseArgs({ args, tokens: true, options: {
-    browser: { type: 'boolean' }, open: { type: 'boolean' }, background: { type: 'boolean' },
+    browser: { type: 'boolean' }, open: { type: 'boolean' }, background: { type: 'boolean' }, 'allow-dock': { type: 'boolean' },
     json: { type: 'boolean' }, title: { type: 'string' }, 'file-key': { type: 'string' }
   } })
   check(values.browser === true && Object.keys(values).length === tokens.length, 'unexpected-options')
@@ -63,15 +63,20 @@ export async function browserSetup(args, root = home()) {
   check(!values.open || fileKey, 'invalid-file-key')
   const previous = browserHome(root)
   const background = values.background === true
+  const allowDock = values['allow-dock'] === true
+  check(!allowDock || background, 'unexpected-options')
   if (background) {
     check(process.platform === 'darwin', 'unsupported-browser-platform')
     check(previous && fileKey, 'browser-background-setup-required')
   }
   const status = previous && await reuse(address(previous.base), { action: 'status', workspace: previous.workspace, build: browserBuild() })
+  // No browser probe, owner fork or profile creation on a quiet miss.
+  // An existing owner's failure is never permission to start another one.
   if (!status) {
+    check(!background || allowDock, 'browser-standby-required')
     executable()
     const { base } = browserHome(root, true)
-    await startOwner(base, background)
+    await startOwner(base, background, allowDock)
   }
   return browserRequest(root, { action: 'setup', fileKey, open: values.open, title: values.title, background }, 50000)
 }
@@ -85,10 +90,11 @@ export async function browserStatus(root, target) {
 }
 
 export const browserHints = {
+  'browser-standby-required': 'No dedicated Chrome owner is running. Nothing launched or queued. Keep the preview and the original workspace. Do not retry visibly, switch backends or request a view change. See docs/browser.md for one-time operator setup.',
   'browser-background-unavailable': 'Chrome could not confirm a hidden, unfocused editor with no window. Stop and check the dedicated profile. Do not switch to a visible window.',
   'browser-background-setup-required': 'Use an existing dedicated signed-in profile and an explicit file key for background setup.',
-  'browser-mode-mismatch': 'The dedicated browser is already running in a different mode. Finish active tasks before stopping that browser.',
-  'browser-owner-outdated': 'An older owner is running. Inspect uncertain operations before continuing. Close only your own idle test profile with browser stop. For windowless setup on macOS, keep --background --open and bind the exact file key and title.',
+  'browser-mode-mismatch': 'This owner has a different editor mode. Preserve its current session and review the dedicated profile setup separately.',
+  'browser-owner-outdated': 'An older owner is running. Inspect uncertain operations before continuing. Close only your own idle test profile with browser stop. A quiet connection needs a compatible running owner. Do not automatically relaunch Chrome.',
   'browser-setup-required': 'Use setup --browser in a separate private home. No browser has been started.',
   'explicit-browser-setup-required': 'This home is dedicated to Chrome. Run setup --browser or choose your Desktop home.',
   'browser-ambiguous-context': 'Multiple native editor contexts responded. Reload the dedicated editor and rebind with setup --browser --file-key KEY.',
@@ -102,7 +108,7 @@ export const browserHints = {
   'browser-target-required': 'Open the intended Design file in the dedicated profile. Run setup --browser --file-key KEY using the key from its URL.',
   'browser-file-missing': 'Open the exact Design file in the dedicated profile and rerun setup --browser --file-key KEY.',
   'browser-duplicate-tab': 'Keep just one tab for this file in the dedicated profile. Rerun setup --browser --file-key KEY.',
-  'browser-owner-stopped': 'Run setup --browser --file-key KEY to start the dedicated profile again.',
+  'browser-owner-stopped': 'No dedicated Chrome owner is running. Preserve this workspace and any operation ID. For quiet work, do not automatically start or stop Chrome.',
   'browser-missing': 'Install Google Chrome or set CREATIVE_FIGMA_CHROME to its absolute executable path. Run setup --browser.',
   'separate-browser-home-required': 'Choose an empty private CREATIVE_FIGMA_HOME for Chrome. Leave the Desktop home intact.',
   'backend-target-mismatch': 'Select the original backend, private home and file key. Check status before proceeding.',

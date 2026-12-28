@@ -6,7 +6,7 @@
 
 **A command-line tool for AI agents to design, iterate and deliver editable Figma artwork.**
 
-**Version 0.2.0 includes [CAPE Render](https://github.com/rcaferati/cape-render).** Write a drawing in JavaScript, see the image and try another idea with Figma closed. Choose a direction and use the same recipe to create native layers in Figma. The CLI independently verifies every write.
+**Version 0.2.1 includes [CAPE Render 0.1.1](https://github.com/rcaferati/cape-render).** Write a drawing in JavaScript, see the image and try another idea with Figma closed. Choose a direction and use the same recipe to create native layers in Figma. The CLI independently verifies every write.
 
 [**The CAPE Principle**](#why-cape) · Creative Agency, Predictable Execution
 
@@ -18,7 +18,7 @@
 
 ## Install and draw
 
-Use Node.js 22.13 or later, npm and Chrome. The preview runs Chrome headlessly in a temporary profile. No Figma account, plugin or separate renderer install is needed to try it.
+Use Node.js 22.13 or later and npm. On macOS, [set up the preview engine once](docs/cape.md#macos-previews) after installing, including when upgrading from 0.2.0. The installer supports Apple silicon. Windows and Linux previews use local Chrome. You can preview without a Figma account or plugin.
 
 ```sh
 npm install -g creative-figma
@@ -80,7 +80,7 @@ creative-figma check-print --recipe night-bloom --print "$PRINT"
 
 The commands below use **Figma Desktop on macOS**. Follow the [one-time setup](docs/local.md#one-time-setup) for permissions. Open a blank, single-page Design file named **My design**. Use a unique tab title. Set `KEY` to the file key from its trusted Figma URL. Run each command separately.
 
-For **Chrome on macOS or Windows**, follow the [browser guide](docs/browser.md) to bind a disposable file in a dedicated profile. Skip Desktop setup and omit `--background-key` in Chrome.
+For **Chrome on macOS or Windows**, follow the [browser guide](docs/browser.md) to bind a disposable file in a dedicated profile. Skip Desktop setup and omit `--background-key` in Chrome. On macOS, [quiet background setup](docs/browser.md#work-without-dock-changes-on-macos) reuses a running dedicated browser. A stopped browser stays stopped unless the operator explicitly permits startup.
 
 ```sh
 creative-figma setup --title "My design"
@@ -230,7 +230,7 @@ Run `creative-figma preview --recipe last-light` to compare two posters that sha
 
 ---
 
-[Changes in 0.2.0](CHANGELOG.md) · [First session](docs/first-session.md) · [Prints and limits](docs/cape.md) · [Desktop setup](docs/local.md) · [Chrome setup](docs/browser.md) · [Operation contract](docs/operations.md) · [Recovery](docs/recovery.md)
+[Changes in 0.2.1](CHANGELOG.md) · [First session](docs/first-session.md) · [Prints and limits](docs/cape.md) · [Desktop setup](docs/local.md) · [Chrome setup](docs/browser.md) · [Operation contract](docs/operations.md) · [Recovery](docs/recovery.md)
 
 To uninstall the command, run `npm uninstall -g creative-figma`. This leaves the local journal, browser profile and Desktop plugin registration in place.
 

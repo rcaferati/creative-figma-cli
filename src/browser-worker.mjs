@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { check, validate } from './commands.mjs'
-import { bindBrowser, browserHome, checkBinding } from './browser-home.mjs'
+import { bindBrowser, browserHome, checkBinding, validKey } from './browser-home.mjs'
 import { browserBuild } from './browser-build.mjs'
 import { launchChrome, shutdownGrace } from './browser-pipe.mjs'
 import { fontTimeout } from './font-diagnostics.mjs'
@@ -8,7 +8,7 @@ import { openEditor, summary, targets } from './browser-target.mjs'
 import { privateAddress, privateDir } from './private-platform.mjs'
 import { openSocket, reason } from './socket.mjs'
 
-process.once('message', async ({ base, background = false }) => {
+process.once('message', async ({ base, background = false, allowDock = false }) => {
   let shutdown, pipe, editor, version, exclusive, closing, tasks
   const info = browserHome(base)
   const build = browserBuild()
@@ -30,8 +30,18 @@ process.once('message', async ({ base, background = false }) => {
         ...(summary(await targets(pipe))), bound: false, ready: false, contentRead: false, documentWrites: 0, writeAuthority: false }
       try {
         if (action === 'setup') {
+          check(!closing && !tasks?.busy() && !exclusive, 'browser-busy')
+          if (!background && message.background === true) {
+            // The dedicated setup owner can stay alive at Recents after
+            // sign-in. Only an unbound owner can make this one-way change.
+            // Never disturb another editor or adopt a user-facing Design tab.
+            check(process.platform === 'darwin' && !editor && !tasks &&
+              !state.designTabs && state.signedIn !== false && message.open === true &&
+              validKey(message.fileKey), 'browser-mode-mismatch')
+            pipe.restrictToBackground()
+            background = state.background = true
+          }
           check(background === (message.background === true), 'browser-mode-mismatch')
-          check(!tasks?.busy() && !exclusive, 'browser-busy')
           exclusive = true
           try {
             // Even a failed explicit switch retires the old attachment.
@@ -53,7 +63,7 @@ process.once('message', async ({ base, background = false }) => {
         }
         const caps = await editor.verify(message.target?.title)
         check(browserHome(base).binding?.fileKey === editor.key, 'backend-target-mismatch')
-        return { ...state, ...summary(await targets(pipe)), bound: true, ready: true, signedIn: caps.signedIn, editorVerified: true,
+        return { ...state, ...summary(await targets(pipe)), background, bound: true, ready: true, signedIn: caps.signedIn, editorVerified: true,
           instance: editor.instance, capabilities: caps,
           checkpointStorage: 'private-browser-journal',
           writeCapable: caps.focused === false && caps.signedIn === true && caps.pageLoading && !caps.missing.length }
@@ -80,7 +90,7 @@ process.once('message', async ({ base, background = false }) => {
   try {
     fontTimeout()
     shutdown = await openSocket(privateAddress(base, 'browser.sock'), dispatch, 131072)
-    pipe = launchChrome(privateDir(join(base, 'chrome-profile'), true), background)
+    pipe = launchChrome(privateDir(join(base, 'chrome-profile'), true), background, allowDock)
     pipe.events.once('lost', close)
     for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => {
       close()

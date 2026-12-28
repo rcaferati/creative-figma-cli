@@ -1,6 +1,6 @@
 # Using a local CAPE Render print
 
-Start a new drawing without opening Figma. Creative Figma CLI bundles CAPE Render 0.1.0. Only the standalone commands require a separate `cape-render` install. Local rendering uses Chrome in a temporary headless profile. Set `CAPE_RENDER_CHROME` to its absolute executable path if needed. Use `night-bloom` as `RECIPE` for a bundled example, or set it to a trusted recipe path.
+Start a new drawing without opening Figma. Creative Figma CLI bundles CAPE Render. Only the standalone commands require a separate `cape-render` install. Local rendering uses the [shared private engine](#macos-previews) on macOS. On other platforms set `CAPE_RENDER_CHROME` to the absolute executable path if needed. Use `night-bloom` as `RECIPE` for a bundled example, or set it to a trusted recipe path.
 
 ```sh
 creative-figma preview --recipe "$RECIPE"
@@ -29,3 +29,15 @@ Layer recipes execute unchanged. For SVG-inspired recipes a fixed QuickJS progra
 - Read `fidelity` on a check or `printFidelity` during a proposal. Warnings flag native text metrics, extra frames, approximations, relocated roots and local notices for inspection. They grant no permission and do not interrupt local iteration. A successful check says `nativeVerified: false`. Verify the live result independently after any authorized write.
 
 Missing or modified evidence, singular transforms, invalid paths, missing clip dimensions and unsupported geometry stop conversion. Inspect the one-based `element` when supplied. The current ceilings are 9,999 layers including extra frames, depth 128, 500,000 path segments, 2 MiB of normalized path data per vector and 12 MiB of generated program data. Ordinary source recipes still have a 1 MiB limit. Guest memory, runtime and traffic limits remain in force. Large jobs can reach these limits earlier. The local render remains available.
+
+## macOS previews
+
+Mac previews require the [CAPE Render engine](https://github.com/rcaferati/cape-render/blob/v0.1.1/docs/cli.md#macos-engine). On Apple silicon, skip setup if you already installed the matching engine. Otherwise, after installing Creative Figma CLI globally with npm, download the [pinned arm64 archive](https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.113/mac-arm64/chrome-headless-shell-mac-arm64.zip) and run the bundled installer once.
+
+```sh
+node "$(npm root -g)/creative-figma/node_modules/cape-render/scripts/install-shell.mjs" "$HOME/Downloads/chrome-headless-shell-mac-arm64.zip"
+```
+
+The installer verifies the archive and executable before installing. It leaves any existing engine untouched.
+
+The standalone and embedded tools use the same engine installation. The first preview starts an isolated process. Follow-up previews and automatic drawing proposals reuse it. It drops each job’s browser context before returning a result and shuts down after 90 seconds idle. Check `session.shared` and `session.reused` on the preview. No Chrome editor setup, Figma sign-in, or Keychain permission is needed for a local render. Live editing still uses the explicitly configured editor.

@@ -66,6 +66,9 @@ export function launchChrome(profile) {
   }
   const tabs = ['B', 'A'].map(targetId => ({ type: 'page', title: figma.root.name, targetId,
     url: 'https://www.figma.com/design/' + targetId + '/Last-Light' }))
+  const recents = existsSync(join(dirname(home), 'recents'))
+  let restricted = false, virtual = false
+  if (recents) record('owner')
   const events = new EventEmitter()
   const sessions = new Set()
   const objects = new Map()
@@ -111,6 +114,21 @@ export function launchChrome(profile) {
       load()
     }
     if (method === 'Browser.getVersion') return { product: 'Chrome/100.0.0.0' }
+    if (recents) {
+      if (method === 'Target.getTargets') return { targetInfos: virtual ? [tabs[1]] : [] }
+      if (method === 'Target.createTarget') {
+        if (!restricted || virtual || !args.hidden || !args.background || args.url !== 'about:blank') throw Error('unsafe-target')
+        virtual = true
+        record('hidden')
+        tabs[1].type = 'other'
+        return { targetId:'A' }
+      }
+      if (method === 'Target.getTargetInfo') return { targetInfo:tabs[1] }
+      if (method === 'Browser.getWindowForTarget') throw Error('browser-window-absent')
+      if (method === 'Runtime.evaluate' && sessionId === 'session-1') return byValue(true)
+      if (method === 'Emulation.setDeviceMetricsOverride' || method === 'Emulation.setFocusEmulationEnabled') return {}
+      if (method === 'Page.navigate' && args.url === 'https://www.figma.com/design/A') return {}
+    }
     if (method === 'Target.getTargets') return { targetInfos: tabs }
     if (method === 'Target.attachToTarget') {
       if (args.targetId !== 'A') throw Error('wrong-tab')
@@ -173,5 +191,5 @@ export function launchChrome(profile) {
     }
     throw Error('unexpected-browser-command')
   }
-  return { events, send, async close() { record('stop') } }
+  return { events, send, restrictToBackground() { restricted = true; record('restricted') }, async close() { record('stop') } }
 }

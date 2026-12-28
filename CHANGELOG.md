@@ -1,5 +1,11 @@
 # Creative Figma CLI changes
 
+## 0.2.1
+
+- **Bundled CAPE Render 0.1.1.** Local previews and drawing proposals reuse the same background engine as standalone renders on macOS. Each drawing keeps its own evaluation and context.
+- **macOS setup change** · [Install the engine once](docs/cape.md#macos-previews) for previews, including when upgrading from 0.2.0. The bundled installer supports Apple silicon. No standalone npm package is required.
+- [Background editor setup on macOS](docs/browser.md#work-without-dock-changes-on-macos) reuses a running dedicated Chrome session. A stopped browser returns `browser-standby-required` unless the operator explicitly allows a launch with `--allow-dock`. This affects editor setup only. Local previews work with the editor closed.
+
 ## 0.2.0
 
 - **See the design before opening Figma.** CAPE Render 0.1.0 comes with the CLI. Run `creative-figma preview --recipe night-bloom` and open `imagePath`.

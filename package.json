@@ -1,6 +1,6 @@
 {
   "name": "creative-figma",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Preview designs locally with bundled CAPE Render, then create and revise editable Figma layers with independent verification of every write.",
   "author": "Rafael Caferati",
   "license": "MIT",
@@ -49,7 +49,7 @@
   "dependencies": {
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "quickjs-emscripten-core": "0.32.0",
-    "cape-render": "0.1.0"
+    "cape-render": "0.1.1"
   },
   "bundleDependencies": [
     "@jitl/quickjs-wasmfile-release-sync",
