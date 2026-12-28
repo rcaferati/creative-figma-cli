@@ -57,7 +57,7 @@ async function fixture(t, work, options = {}) {
         return { operation, approve:digest }
       })
   }
-  const propose = () => prepareExplore(root, { title:input.title, page:input.page,
+  const propose = () => prepareExplore(root, { 'native-only': true, title:input.title, page:input.page,
     recipe:input.recipe, options:JSON.stringify(input.options),
     ...(options.blank ? { blank:true } : { 'from-node':figma.currentPage.children[0].id }) }, runtime)
   try { await work({ ...d, runtime, apply, propose, control, status, launches }) }
@@ -899,7 +899,7 @@ test('document bridge appends two recipes to one existing page and refuses a cha
     const page = d.figma.createPage()
     page.name = 'Existing'
     const propose = () => prepareExplore(d.root, {title:d.input.title, recipe:d.input.recipe,
-      destination:page.id, options:JSON.stringify(d.input.options)}, d.runtime)
+      'native-only': true, destination:page.id, options:JSON.stringify(d.input.options)}, d.runtime)
     const first = await d.apply(await propose())
     assert.equal(first.pageId, page.id)
     assert.equal((await d.apply(await propose())).pageId, page.id)

@@ -5,6 +5,7 @@ import { recipe } from './plan.mjs'
 import { defaultMode } from './authorization.mjs'
 
 const bundledRecipes = new Map([
+  ['night-bloom', '../examples/night-bloom/night-bloom.mjs'],
   ['last-light', '../examples/last-light/posters.mjs'],
   ['stack-sources', '../examples/derive/stack.mjs']
 ])
@@ -28,6 +29,15 @@ export function onboarding(platform = process.platform) {
     version: 1,
     principle: 'Maximize expressive freedom. Minimize uncertainty about the consequences of actions.',
     skill: cli + ' skill',
+    creative: {
+      example: cli + ' preview --recipe night-bloom',
+      preview: cli + ' preview --recipe FILE',
+      inspect: 'View imagePath before proposing. Iterate locally. Reuse print.path and the original recipe.',
+      explore: cli + ' explore --title "My design" --destination PAGE_ID --recipe FILE --print PRINT' + pin,
+      separatePage: cli + ' explore --title "My design" --page "New drafts" --recipe FILE --print PRINT' + pin,
+      apply: cli + ' apply --operation ID --recipe FILE --print PRINT' + pin,
+      native: 'Use --native-only for a native-only recipe. Keep edits, derivations and promotions native.'
+    },
     editing: 'Edit the existing design first. Add frames to its page by ID. Create a separate page only when requested. Never rebuild a blocked edit. ' + preserveView,
     continueWork: {
       inspect: cli + ' context --operation ID',
@@ -74,8 +84,8 @@ export function onboarding(platform = process.platform) {
         derive: cli + ' explore --title "My design" --destination PAGE_ID --derive --sources ID,ID --recipe stack-sources' + pin,
         sources: cli + ' explore --title "My design" --destination PAGE_ID --sources ID,ID --recipe FILE' + pin,
         effect: 'Add frames on an existing page. Use the page ID from the file index. Attach references when helpful. Save a local proposal.' },
-      { actor: 'agent', command: cli + ' apply --operation ID --recipe last-light' + pin,
-        effect: 'Follow the proposal’s next step. Check the live target, authorize one exact operation under the current policy and independently verify it. Omit --recipe for revision and promotion.' },
+      { actor: 'agent', command: cli + ' apply --operation ID --recipe last-light --print PRINT' + pin,
+        effect: 'For drawings set PRINT to handoff.print. Follow the proposal’s next step. Check the live target, authorize one exact operation under the current policy and independently verify it. Omit --recipe for revision and promotion.' },
       { actor: 'agent', command: cli + ' context --operation ID',
         effect: 'Use verified local frame and layer IDs for a new proposal.' }
     ],
@@ -91,6 +101,9 @@ export function onboarding(platform = process.platform) {
 
 export function hint(code) {
   switch (code) {
+    case 'cape-render-not-installed':
+    case 'cape-render-version-mismatch': return 'Use the paired local build of Creative Figma with its matching CAPE Render.'
+    case 'cape-print-unavailable': return 'Inspect the saved preview and its print limit. No proposal or write was made.'
     case 'manual-approval-required': return 'Manual mode is active. The operator can review this one proposal with creative-figma approve --operation ID.'
     case 'authorization-terminal-required': return 'Only the operator can enable automatic writes in a terminal.'
     case 'authorization-busy': return 'Automatic writes are blocked. Check for a pending policy change. See the authorization recovery guide if it was interrupted.'
@@ -165,7 +178,7 @@ export function hint(code) {
     case 'invalid-destination':
     case 'invalid-page-name':
     case 'destination-exists':
-    case 'document-not-blank': return 'Check the file index. For additions use --destination PAGE_ID. For an existing draft use context and revise. Never create a fallback page.'
+    case 'document-not-blank': return 'Check the file index. For additions use --destination PAGE_ID. For an explicitly requested new page with a drawing or checked print, omit --blank. For an existing draft use context and revise. Never create a fallback page.'
     case 'invalid-source-list': return 'Choose 1 to 16 distinct node IDs in order, separated by commas.'
     case 'invalid-focus-source': return 'Choose exactly one verified --operation ID or --receipt ID.'
     case 'invalid-focus-range': return 'Use --depth 0 through 4, --limit 1 through 100 and --offset from the previous nextOffset.'
@@ -200,7 +213,7 @@ export function guidedResult(result, args, platform = process.platform, policy =
     if (policy.blocked) return { ...result, authorization: policy, nextActor: 'operator', next: hint(policy.blocked) }
     const alias = [...bundledRecipes.keys()].find(name => args.some((arg, i) =>
       arg === '--recipe=' + name || (arg === '--recipe' && args[i + 1] === name)))
-    const recipeFlag = ' --recipe ' + (alias ?? 'RECIPE')
+    const recipeFlag = ' --recipe ' + (alias ?? 'RECIPE') + (result.handoff ? ' --print PRINT' : '')
     const manual = policy.mode === 'manual'
     const key = !result.plan.binding && policy.scope !== 'session' &&
       (['document', 'page'].includes(policy.scope) || keyed)

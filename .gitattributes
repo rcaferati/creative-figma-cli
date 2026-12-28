@@ -4,3 +4,4 @@ bin/creative-figma text eol=lf
 *.mjs text eol=lf
 *.png binary
 *.tgz binary
+*.woff2 binary

@@ -6,10 +6,11 @@ For an existing design, [revise](revise.md) its layers in place. For additional 
 
 ```sh
 creative-figma explore --title "$TITLE" --destination "$PAGE_ID" --recipe ./another-screen.mjs
-creative-figma apply --operation "$ID" --recipe ./another-screen.mjs
+# Review preview.imagePath and set PRINT to handoff.print.
+creative-figma apply --operation "$ID" --recipe ./another-screen.mjs --print "$PRINT"
 ```
 
-Set `ID` from the proposal. For keyed Desktop use the same `--background-key "$KEY"` on each live command. Use optional sources to reference or derive from earlier work on this or another page. A source-free addition requires no blank file. The CLI checks page identity, root order and original layer trees. Only new frames and their component roots are added. A batch that would overlap earlier artwork shifts together to the right with an 80 px gap. A fresh reader checks the result without selecting the page.
+The default drawing path uses [CAPE Render](cape.md). For a native-only recipe add `--native-only` to `explore` and omit `--print` on apply. Set `ID` from the proposal. For keyed Desktop use the same `--background-key "$KEY"` on each live command. Use optional sources to reference or derive from earlier work on this or another page. A source-free addition requires no blank file. The CLI checks page identity, root order and original layer trees. Only new frames and their component roots are added. A batch that would overlap earlier artwork shifts together to the right with an 80 px gap. A fresh reader checks the result without selecting the page.
 
 For an addition to a shared page, the independent reader transfers the new draft separately from the existing page evidence. The draft has its own 30 MiB limit. The existing page and references share a 160 MiB limit with 4 MiB reserved before authorization. Each transfer belongs to one observation. Missing evidence cannot confirm a write. Recover an interrupted operation by reading its original result.
 

@@ -1198,7 +1198,7 @@ async function extend(d, page, options = {}) {
   const { root, runtime, input } = d
   const { recipe, title } = input
   const original = await prepareExplore(root, {
-    title, destination:page.id, recipe, options:JSON.stringify(input.options), ...options
+    'native-only': true, title, destination:page.id, recipe, options:JSON.stringify(input.options), ...options
   }, runtime)
   const { index, reference } = original.plan
   const { plan, digest } = !d.documentHash ? original : preview(root, {

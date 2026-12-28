@@ -1,13 +1,18 @@
 {
   "name": "creative-figma",
   "displayName": "Creative Figma CLI",
-  "version": "0.1.5",
-  "description": "Use Creative Figma CLI to draw editable designs, revise layers and verify every write independently. Requires the creative-figma command.",
+  "version": "0.2.0",
+  "description": "Preview locally with bundled CAPE Render, create editable Figma layers and verify each write. Requires the creative-figma command.",
   "author": {
     "name": "Rafael Caferati"
   },
   "homepage": "https://github.com/rcaferati/creative-figma-cli#readme",
   "repository": "https://github.com/rcaferati/creative-figma-cli",
   "license": "MIT",
-  "keywords": ["figma", "design", "cli", "cape"]
+  "keywords": [
+    "figma",
+    "design",
+    "cli",
+    "cape"
+  ]
 }

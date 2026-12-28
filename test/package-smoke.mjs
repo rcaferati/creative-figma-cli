@@ -29,7 +29,7 @@ test('packed executable, detached worker and follow-up processes work outside th
   const [pack] = JSON.parse(npm(cwd, 'pack', '--json', '--pack-destination', root))
   assert.equal(pack.name, 'creative-figma')
   assert.ok(pack.files.some(entry => entry.path === 'LICENSE'))
-  const engines = ['@jitl/quickjs-ffi-types','@jitl/quickjs-wasmfile-release-sync','quickjs-emscripten-core']
+  const engines = ['@jitl/quickjs-ffi-types','@jitl/quickjs-wasmfile-release-sync','cape-render','pngjs','quickjs-emscripten-core']
   assert.deepEqual(pack.bundled.sort(), engines)
   for (const entry of pack.files) {
     if (entry.path.startsWith('node_modules/')) {
@@ -37,7 +37,7 @@ test('packed executable, detached worker and follow-up processes work outside th
       assert.doesNotMatch(entry.path, /\.node$|\/node_modules\//)
       continue
     }
-    assert.match(entry.path, /^(README\.md$|PRIVACY\.md$|AGENTS\.md$|LICENSE$|package\.json$|(bin|src|desktop|bridge|docs|examples|skills)\/)/)
+    assert.match(entry.path, /^(README\.md$|CHANGELOG\.md$|PRIVACY\.md$|AGENTS\.md$|LICENSE$|package\.json$|(bin|src|desktop|bridge|docs|examples|skills)\/)/)
     assert.doesNotMatch(entry.path, /(\.sock|\.tgz|\.env|receipt\.json|manifest\.json|code\.js)$/)
     assert.doesNotMatch(entry.path, /(?:^|\/)(?:\.|(?:chrome-profile|profile|rehearsal|grants?|sessions?|operations|reads|private)\/)/i)
     assert.doesNotMatch(entry.path, /(?:^|\/)(?:browser|target|issued|started|plan)\.json$|\.(?:pem|key)$/i)
@@ -47,6 +47,13 @@ test('packed executable, detached worker and follow-up processes work outside th
   npm(root, 'install', '--no-audit', '--no-fund', '--prefix', root, archive)
   const shim = join(root, 'node_modules', '.bin', windows ? 'creative-figma.cmd' : 'creative-figma')
   const installed = join(root, 'node_modules', 'creative-figma')
+  const readPackage = base => JSON.parse(readFileSync(join(base, 'package.json'), 'utf8'))
+  const renderer = join(installed, 'node_modules', 'cape-render')
+  assert.equal(readPackage(renderer).version, readPackage(installed).dependencies['cape-render'])
+  for (const dir of [installed, renderer]) {
+    assert.equal(readPackage(dir).license, 'MIT')
+    assert.ok(existsSync(join(dir, 'LICENSE')))
+  }
   assert.ok(existsSync(shim) && shim.includes(' '))
   // Exercise the actual npm shim on Windows with a fixed command line.
   // Keep dynamic args out of cmd.exe.
@@ -431,7 +438,7 @@ export async function health(target) {
     assert.equal(run('inspect', '--operation', multi.plan.operation).issued, false)
     assert.throws(() => run('approve', '--operation', plan.operation, '--recipe', recipe), error =>
       JSON.parse(error.stderr).error === 'approval-terminal-required')
-    const explore = ['explore', '--title', 'Last Light', '--page', 'Posters', '--recipe', 'last-light']
+    const explore = ['explore', '--native-only', '--title', 'Last Light', '--page', 'Posters', '--recipe', 'last-light']
     assert.throws(() => run(...explore, '--blank', '--from-node', '1:2'), error =>
       JSON.parse(error.stderr).error === 'invalid-reference-mode' &&
       JSON.parse(error.stderr).next === 'creative-figma guide')

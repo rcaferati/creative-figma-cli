@@ -2,30 +2,125 @@
   <img src="docs/readme/quickstart.png" width="864" alt="Creative Figma CLI — A command-line tool for AI agents. Creative freedom. Predictable execution.">
 </p>
 
-**Creative Figma CLI** lets AI agents draw and revise editable Figma layers from a terminal. Agents can work autonomously by default. A fresh read-only check verifies every write.
+# Creative Figma CLI
 
-[**The CAPE Principle · Creative Agency, Predictable Execution**](#why-separate-the-commands)
+**A command-line tool for AI agents to design, iterate and deliver editable Figma artwork.**
+
+**Version 0.2.0 includes [CAPE Render](https://github.com/rcaferati/cape-render).** Write a drawing in JavaScript, see the image and try another idea with Figma closed. Choose a direction and use the same recipe to create native layers in Figma. The CLI independently verifies every write.
+
+[**The CAPE Principle**](#why-cape) · Creative Agency, Predictable Execution
 
 > **Maximize expressive freedom. Minimize uncertainty about the consequences of actions.**
 
+[First render](#install-and-draw) · [Night Bloom](#one-recipe-three-colorways) · [Deliver to Figma](#from-preview-to-editable-layers) · [Agent setup](#give-your-agent-the-skill) · [What changed](CHANGELOG.md)
+
 <a name="get-connected"></a>
 
-## Install and run the guide
+## Install and draw
 
-Use Node.js 22.13 or later and npm. On Windows, follow the [PowerShell instructions](docs/browser.md#install-in-a-separate-home). On macOS, install [`creative-figma`](https://www.npmjs.com/package/creative-figma) and run the guide.
+Use Node.js 22.13 or later, npm and Chrome. The preview runs Chrome headlessly in a temporary profile. No Figma account, plugin or separate renderer install is needed to try it.
 
 ```sh
 npm install -g creative-figma
-creative-figma guide
+creative-figma preview --recipe night-bloom
 ```
 
-The guide works offline and leaves Figma closed. It returns JSON with the workflow, the example recipe path and its hash. Run `creative-figma --version` to check the installed version.
+Open `imagePath` from the JSON response. You should see a scarlet poppy under a crescent moon. Save the response’s `print.path` as `PRINT` for [delivery](#from-preview-to-editable-layers).
 
-### Give your agent the skill
+The examples use POSIX shell quoting. On Windows, use `creative-figma.cmd` and the [PowerShell instructions](docs/browser.md#install-in-a-separate-home).
 
-Install the CLI above first. Pick **one** method per agent. Each uses the same [Creative Figma skill](skills/creative-figma/SKILL.md) to plan a change, apply it once and check the result. If your agent already has the skill, skip this step.
+## Explore locally with CAPE Render
 
-**Claude Code** · Add the Caferati marketplace and install the plugin from your terminal.
+**Draw → see the image → revise → compare.** Each preview gets a fresh directory, so you can keep the original, try alternatives and take just one version into Figma.
+
+A recipe is a JavaScript function that returns a drawing. Use [SVG shapes, paths and text](https://github.com/rcaferati/cape-render/blob/main/LANGUAGE.md), write helpers for repeated elements and give any one element its own treatment.
+
+### One recipe, three colorways
+
+In **Night Bloom**, five petals share one `ink` value. Try two more inks. The leaves, lettering and carved shadows keep their own colors.
+
+```sh
+creative-figma preview --recipe night-bloom --options '{"ink":"#B742D8"}'
+creative-figma preview --recipe night-bloom --options '{"ink":"#14B8BA"}'
+```
+
+| Scarlet · original | Violet | Teal |
+| :---: | :---: | :---: |
+| <img src="docs/readme/night-bloom-local.png" width="264" alt="Scarlet poppy with pale green leaves under a crescent moon."> | <img src="docs/readme/night-bloom-violet.png" width="264" alt="The same poster with violet petals."> | <img src="docs/readme/night-bloom-teal.png" width="264" alt="The same poster with teal petals."> |
+
+**Three previews, zero Figma writes.** Only the five petal fills changed. The measured layout stayed identical.
+
+To edit the drawing, copy the [complete Night Bloom folder](examples/night-bloom). Keep `night-bloom.fonts.json` and `fonts/` beside the recipe to preserve text measurements. Try `creative-figma preview --recipe ./night-bloom/night-bloom.mjs`.
+
+### Give the agent the image
+
+```sh
+creative-figma preview --recipe night-bloom --agent
+```
+
+A terminal prints JSON. An image-capable host can pass the `content` array directly to the agent. For a multi-frame recipe, add `--frame 2` to inspect the second frame.
+
+If a title feels cramped, the agent can inspect the PNG, check its measured width in `layout.json` and try another line break before opening an editor.
+
+## From preview to editable layers
+
+The PNG shows the design. The **print** records the drawing and its inputs. For Night Bloom, the CLI uses that data to build editable vectors and text layers.
+
+### Check the chosen version offline
+
+Use `PRINT` from the scarlet preview or choose another preview’s `print.path`. Keep its directory intact. The print carries the options. Pass the same recipe and print together at each step.
+
+```sh
+creative-figma check-print --recipe night-bloom --print "$PRINT"
+```
+
+`check-print` checks the recipe against the saved drawing, layout and images. Look at `fidelity.warnings` for differences to inspect in Figma, such as text measurements or extra frames. At this stage `nativeVerified` is `false`. [How the adapter works and what it supports](docs/cape.md)
+
+### Propose one poster
+
+The commands below use **Figma Desktop on macOS**. Follow the [one-time setup](docs/local.md#one-time-setup) for permissions. Open a blank, single-page Design file named **My design**. Use a unique tab title. Set `KEY` to the file key from its trusted Figma URL. Run each command separately.
+
+For **Chrome on macOS or Windows**, follow the [browser guide](docs/browser.md) to bind a disposable file in a dedicated profile. Skip Desktop setup and omit `--background-key` in Chrome.
+
+```sh
+creative-figma setup --title "My design"
+creative-figma read --title "My design" --file-key "$KEY" --once
+```
+
+Desktop setup may bring Figma forward once to import Creative Figma Bridge. Confirm the destination in the returned file index and set `PAGE_ID` to that page's ID.
+
+```sh
+creative-figma explore --title "My design" --destination "$PAGE_ID" \
+  --recipe night-bloom --print "$PRINT" --background-key "$KEY"
+```
+
+`explore` reads the target and saves a proposal. The page is still empty. Supplying the print reuses the preview you chose.
+
+**Starting with `explore`?** Omit `--print` on a new drawing like this one and the CLI automatically renders before connecting. Inspect `preview.imagePath` and reuse `handoff.recipe` and `handoff.print` on `apply`. For recipes that need the native API, see [`--native-only` and exceptions](docs/cape.md).
+
+### Apply the plan and check the result
+
+Check the file, page ID, recipe and intended changes. Set `ID` to `plan.operation`. In [Autonomous mode](#choose-how-the-agent-can-write), the default, the agent can apply the proposal directly. Anyone with file access may see the additions.
+
+```sh
+creative-figma apply --operation "$ID" --recipe night-bloom \
+  --print "$PRINT" --background-key "$KEY"
+creative-figma inspect --operation "$ID"
+```
+
+`apply` checks the live target, writes once and starts a fresh read-only check. The reader records native layers and PNGs. `inspect` shows the saved outcome offline. If confirmation is interrupted, [recover by reading](docs/recovery.md). Never replay the write.
+
+| Chosen CAPE Render preview | Figma export · 77 editable layers |
+| :---: | :---: |
+| <img src="docs/readme/night-bloom-local.png" width="360" alt="Local preview of the scarlet Night Bloom poster."> | <img src="docs/readme/night-bloom-figma.png" width="360" alt="Export of the verified Night Bloom design in Figma."> |
+
+Compare the **NIGHT BLOOM** lettering. The two engines measure type differently. The check verifies what the editor shows. Confirm cloud sync before closing a shared file.
+
+## Give your agent the skill
+
+Install the CLI first. Run `creative-figma guide` for the offline walkthrough, then pick one method per agent. The [Creative Figma skill](skills/creative-figma/SKILL.md) uses CAPE Render automatically for new drawings and leaves [your authorization mode](#choose-how-the-agent-can-write) unchanged.
+
+**Claude Code**
 
 ```sh
 claude plugin marketplace add rcaferati/creative-figma-cli
@@ -47,106 +142,95 @@ npx skills add rcaferati/creative-figma-cli --skill creative-figma -a cursor
 
 Replace `cursor` with `github-copilot`, `gemini-cli`, `opencode`, `windsurf`, `cline`, `amp`, `antigravity`, `claude-code` or `codex`. You can also [install the bundled skill offline](docs/first-session.md#before-opening-figma).
 
-Start a new session and try this prompt before connecting Figma.
+Try this in a fresh session.
 
-> Use Creative Figma CLI to run the offline guide and explain how you would verify a change. Keep Figma closed.
+> Use Creative Figma CLI to design two original posters for a midnight jazz concert. Give one a bold typographic composition and the other an abstract illustration. Use the Blue Room and 12 June on both. Show me the local previews side by side and explain which reads better at a distance. Keep Figma closed.
 
-Installing the skill leaves [your authorization mode](#choose-how-the-agent-can-write) unchanged.
+<a name="keep-working-on-the-same-page"></a>
 
-## Keep working on the same page
+## Revise, derive and promote
 
-Start with `creative-figma context --operation "$ID"` for a verified draft. Use [revise](docs/revise.md) to change its layers. For a new screen, pass the existing `pageId` to [explore](docs/explore.md). Each addition gets its own operation ID and preserves earlier work. Create a separate page only when you choose one.
+Work directly with existing Figma layers. Run `creative-figma context --operation "$ID"` on a verified draft to find its baseline, frames and eligible layer IDs.
 
-```sh
-# Change an eligible layer on the reviewed frame
-creative-figma revise --from "$ID" --baseline "$BASELINE" --frame "$FRAME" --node "$NODE" --property opacity --value 0.8
+| Intent | Command | What changes after application |
+| --- | --- | --- |
+| Adjust a title or move a group | [`revise`](docs/revise.md) | The specified properties change in place. |
+| Add another direction | [`explore --destination`](docs/explore.md) | New frames join the existing page. |
+| Combine artwork from verified designs | [`explore --derive`](docs/derive.md) | The new composition contains editable copies of the pinned layers. |
+| Keep the chosen design on an approved page | [`promote`](docs/promote.md) | An editable copy goes to a different page. All drafts remain. |
 
-# Or add editable frames to the same page
-creative-figma explore --title "$TITLE" --destination "$PAGE_ID" --recipe ./screen.mjs
-```
-
-Both commands prepare proposals. Apply the chosen proposal once. For the next revision, use the `parentOperation` returned by `context` on the last revision and refresh its review. This is CAPE in practice. The agent can invent a new design while changing only the part of the file the brief calls for.
-
-## Propose your first two posters
-
-**On macOS**, follow the [Desktop setup guide](docs/local.md#one-time-setup) for permissions. In Figma Desktop, open a blank, single-page Design file named **My design**. Make sure no other tab has that name. One-time setup checks for the selected file in a visible, inactive window. Set `KEY` from the trusted file URL and run each command separately.
+For example, to change one eligible layer's opacity, prepare a revision from the verified draft.
 
 ```sh
-creative-figma setup --title "My design"
-creative-figma read --title "My design" --file-key "$KEY" --once
-# Set PAGE_ID to the page ID from the returned index.
-creative-figma explore --title "My design" --destination "$PAGE_ID" --recipe last-light --background-key "$KEY"
+creative-figma revise --from "$ID" --baseline "$BASELINE" \
+  --frame "$FRAME" --node "$NODE" --property opacity --value 0.8
 ```
 
-[Desktop requirements](docs/local.md) · [Chrome setup](docs/browser.md) · [What the agent reads](skills/creative-figma/SKILL.md)
+Review the new proposal and apply it once using its own operation ID. For the next revision, use `context` on the last revision and refresh the review of its `parentOperation`.
 
-`setup` checks the connection and may bring Figma forward once to import Creative Figma Bridge. Use the index to confirm the destination before running `explore`. It starts a document-bound [resident bridge](docs/local.md#resident-bridge), pairs once and saves a local plan. Your canvas is still empty. Keep the same key on the Desktop apply command. Omit the Desktop key flags in Chrome.
+### Combine existing artwork
 
-### Apply the plan and check the result
+For **Moon Pool**, a custom recipe combined the lettering from *High Tide* and the jellyfish from *Medusa Nocturna* into *Lunar Transit*. It reused 55 native layers.
 
-Check the target file, the existing page ID and the [recipe source](examples/last-light/posters.mjs). Set `ID` to the value of `plan.operation`. The agent can apply the proposal directly. Anyone with file access may see the additions.
+<p>
+  <img src="docs/readme/moon-pool.png" width="864" alt="High Tide's lettering and Medusa Nocturna's jellyfish appear together in Lunar Transit.">
+</p>
+
+To try a simpler arrangement, set `TITLE` to your file name and `HEADING` and `ILLUSTRATION` to two [verified source IDs](docs/sources.md). End the separate read session first. This proposal uses [stack-sources](examples/derive/stack.mjs) to place copies vertically on `PAGE_ID`.
 
 ```sh
-creative-figma apply --operation "$ID" --recipe last-light --background-key "$KEY"
-creative-figma inspect --operation "$ID"
+creative-figma explore --title "$TITLE" --destination "$PAGE_ID" \
+  --derive --sources "$HEADING,$ILLUSTRATION" --recipe stack-sources \
+  --background-key "$KEY"
 ```
 
-A fresh read-only task checks the added frames and saves layer data and PNGs. `inspect` shows the outcome offline. The same resident handles follow-up work across CLI restarts. With the file open and paired, you can work in Figma and change pages between tasks. The CLI checks pages by ID and leaves your view alone.
+### Keep one pairing for multiple recipes
 
-**Keep one pairing for multiple recipes.** On Desktop, use the same file key for each `explore` and `apply`. You can draw a second direction, then review the first by operation ID while the plugin stays paired. [Hold the connection](docs/local.md#preparing-the-next-recipe) while preparing a longer recipe.
+On Desktop, the [resident bridge](docs/local.md#resident-bridge) can stay paired across CLI restarts. Use the same key for each live proposal and write. The CLI checks pages by ID while you work in Figma. You can [hold the connection](docs/local.md#preparing-the-next-recipe) between rounds.
 
-When a new connection is needed, a keyed Desktop launch can wait up to 30 seconds if Figma is in front or a menu is busy. You can keep working. If the CLI reports `pairing-deferred`, that pairing never started and nothing is queued. [Desktop pairing details](docs/local.md#when-a-new-connection-is-needed) · [Chrome setup](docs/browser.md)
+A [new Desktop connection](docs/local.md#when-a-new-connection-is-needed) can wait up to 30 seconds if Figma is in front or a menu is busy. If you see `pairing-deferred`, the pairing never started and nothing is queued. You can keep working.
 
 ## Choose how the agent can write
 
-Run `creative-figma auth status` to check the mode for the current private CLI home. All three modes check the live target, issue a single-use permit for the exact proposal and verify the result independently.
+Run `creative-figma auth status` to check the mode for the current private CLI home. Use trusted recipes only. Native recipes can run with editor access.
 
 | Mode | How it works |
 | --- | --- |
 | **Autonomous** · default | The agent uses `apply` in the paired Desktop file or configured Chrome target without pausing for approval. |
-| **Scoped** | Limit automatic writes to a specific file, existing page or author session. For example, `creative-figma auth scoped --file-key "$KEY" --minutes 30` allows work in one file for 30 minutes. |
-| **Manual** | Run `creative-figma auth manual` to require a separate operator decision for each proposal with `approve`. |
+| **Scoped** | Restrict automatic writes to a file, an existing page or an author session. For example, `creative-figma auth scoped --file-key "$KEY" --minutes 30` allows work in one file for 30 minutes. |
+| **Manual** | Run `creative-figma auth manual` to require a separate operator decision through `approve` for every write. |
 
-See [authorization settings](docs/first-session.md#choose-an-authorization-mode) for page and session limits, expiry and revocation. Use trusted recipes only. They run with native editor access.
+[All three modes](docs/first-session.md#choose-an-authorization-mode) check the live target, issue a single-use permit for the exact proposal and verify the result independently. A preview or a checked print grants no write authority.
+
+<a name="why-separate-the-commands"></a>
+
+## Why CAPE?
+
+*The CAPE Principle for Agentic Systems* starts from the **Effective Intelligence Hypothesis**.
+
+> The effective intelligence of an agent is strongly shaped by the architecture of the environment in which it operates.
+
+How many ideas can an agent try before the first change to a shared file? For Night Bloom, three colorways took three local renders. Only the chosen poster needed a Figma write.
+
+- **Creative freedom.** Write your own drawing logic, share a decision across many shapes and make exceptions where the design calls for them.
+- **Predictable execution.** Keep each experiment local. Name the file, page and chosen drawing in the proposal.
+- **Independent verification.** Read back the actual layers and inspect the native export before relying on the result.
+
+[CAPE Render](https://github.com/rcaferati/cape-render) can also run independently for local drawing, measurement and comparison. Creative Figma CLI adds the adapter, document checks and editable delivery. The renderer's [39 research records](https://github.com/rcaferati/cape-render/tree/main/research) document the experiments behind these choices, including where direct SVG was simpler.
+
+<a name="beyond-the-sample"></a>
+
+### Try another recipe
+
+Run `creative-figma preview --recipe last-light` to compare two posters that share an observatory mark. The preview shows a snapshot of the component. Check font warnings before delivery.
 
 <p>
-  <img src="docs/readme/last-light.png" width="864" alt="Last Light — The cover and the star chart, two editable 720 × 960 posters that share one observatory mark.">
+  <img src="docs/readme/last-light.png" width="864" alt="Last Light cover and star chart with a shared observatory mark.">
 </p>
-
-## Why separate the commands?
-
-CAPE gives the agent room to choose the composition while keeping [each decision about your file](docs/operations.md) explicit.
-
-| Command | What it does | Why it matters |
-| --- | --- | --- |
-| [`explore`](docs/explore.md) | Saves a proposal with a specific recipe and target. | You can review an idea before it changes a shared file. |
-| [`apply`](docs/first-session.md#authorize-one-change) | Checks the live file and authorization, writes once and verifies. | A changed target stops the write. A missing result stays unresolved. |
-| [`approve`](docs/first-session.md#authorize-one-change) | Requests one decision in the operator’s terminal. | You can authorize one change without changing the mode. |
-| [`revise`](docs/revise.md) | Proposes edits to selected layers in a verified draft. | A small change has a small, reviewable scope. |
-| [`promote`](docs/promote.md) | Proposes an editable copy of the chosen design. | You can keep the alternatives and check the copy. |
-
-## Beyond the sample
-
-For **Moon Pool**, the agent combined the lettering from *High Tide* with the jellyfish from *Medusa Nocturna*. A custom recipe reused 55 layers to compose *Lunar Transit*.
-
-<p>
-  <img src="docs/readme/moon-pool.png" width="864" alt="Three Moon Pool posters, from left to right. High Tide supplies the blue lettering, Medusa Nocturna the luminous jellyfish, and Lunar Transit combines both.">
-</p>
-
-To work with your own layers, set `TITLE` to the file name and `HEADING` and `ILLUSTRATION` to two layer IDs from a [verified read](docs/sources.md) of that file. End the read session first. Apply the new proposal to stack [native copies](docs/derive.md) on the existing page identified by `PAGE_ID` using the [built-in recipe](examples/derive/stack.mjs).
-
-```sh
-creative-figma explore --title "$TITLE" --destination "$PAGE_ID" \
-  --derive --sources "$HEADING,$ILLUSTRATION" --recipe stack-sources
-```
-
-Use a [trusted custom recipe](docs/explore.md#write-a-recipe) for a different layout. If confirmation is interrupted, inspect the original operation and [reconcile by reading](docs/recovery.md). Never replay the write.
 
 ---
 
-[First session](docs/first-session.md) · [Desktop setup](docs/local.md) · [Chrome setup](docs/browser.md) · [Agent skill](skills/creative-figma/SKILL.md) · [Recovery](docs/recovery.md)
-
-Desktop setup imports the bundled Creative Figma Bridge. When using Chrome, work in a disposable file. The CLI verifies changes in the editor. Check cloud sync before closing a shared file.
+[Changes in 0.2.0](CHANGELOG.md) · [First session](docs/first-session.md) · [Prints and limits](docs/cape.md) · [Desktop setup](docs/local.md) · [Chrome setup](docs/browser.md) · [Operation contract](docs/operations.md) · [Recovery](docs/recovery.md)
 
 To uninstall the command, run `npm uninstall -g creative-figma`. This leaves the local journal, browser profile and Desktop plugin registration in place.
 

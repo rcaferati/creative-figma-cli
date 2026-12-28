@@ -85,10 +85,10 @@ export async function browserStatus(root, target) {
 }
 
 export const browserHints = {
-  'browser-background-unavailable': 'Chrome could not confirm an unfocused blank window. Setup stopped before opening the editor.',
+  'browser-background-unavailable': 'Chrome could not confirm a hidden, unfocused editor with no window. Stop and check the dedicated profile. Do not switch to a visible window.',
   'browser-background-setup-required': 'Use an existing dedicated signed-in profile and an explicit file key for background setup.',
   'browser-mode-mismatch': 'The dedicated browser is already running in a different mode. Finish active tasks before stopping that browser.',
-  'browser-owner-outdated': 'End existing sessions. Run browser stop, then setup --browser --file-key KEY from this installation. Inspect uncertain operations before continuing.',
+  'browser-owner-outdated': 'An older owner is running. Inspect uncertain operations before continuing. Close only your own idle test profile with browser stop. For windowless setup on macOS, keep --background --open and bind the exact file key and title.',
   'browser-setup-required': 'Use setup --browser in a separate private home. No browser has been started.',
   'explicit-browser-setup-required': 'This home is dedicated to Chrome. Run setup --browser or choose your Desktop home.',
   'browser-ambiguous-context': 'Multiple native editor contexts responded. Reload the dedicated editor and rebind with setup --browser --file-key KEY.',

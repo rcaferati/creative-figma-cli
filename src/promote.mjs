@@ -99,6 +99,7 @@ export async function previewPromotion(root, input, runtime) {
     parentOperation: ctx.plan.operation, parentDigest: ctx.digest, from, baseline: name,
     reviewHash: base.reviewHash, title, page, pageId: request.pageId, referenceId, order: data.order,
     ...(ctx.plan.appendTo && { appendTo: ctx.plan.appendTo }),
+    ...(ctx.plan.independentPage && { independentIndexHash: ctx.plan.indexHash }),
     ...(ctx.plan.derive && { derive: true }),
     ...(ctx.plan.sources && { sources: ctx.plan.sources }),
     registered: ctx.registered, picks: selected(base, input.frame), destination }
@@ -158,6 +159,7 @@ function load(root, operation) {
     ctx.digest === plan.parentDigest && ctx.plan.operation === plan.parentOperation &&
     plan.reviewHash === base.reviewHash && plan.title === ctx.plan.title && plan.page === ctx.plan.page &&
     plan.referenceId === ctx.plan.referenceId && plan.pageId === request.pageId && equal(plan.order, base.data.order) &&
+    plan.independentIndexHash === (ctx.plan.independentPage ? ctx.plan.indexHash : undefined) &&
     plan.appendTo === ctx.plan.appendTo && plan.derive === ctx.plan.derive && equal(plan.sources, ctx.plan.sources) &&
     equal(dest, { ...spec, hash: hash(prior), order: frames.map(f => f.id) }) &&
     equal(placement(frames, picks), plan.picks), 'plan-changed')

@@ -168,6 +168,7 @@ export function previewRevision(root, input) {
     ...(binding && { binding }),
     parentDigest: base.ctx.digest, baseline: name, reviewHash: base.reviewHash, title, page, referenceId,
     ...(base.ctx.plan.appendTo && { appendTo: base.ctx.plan.appendTo }),
+    ...(base.ctx.plan.independentPage && { independentIndexHash: base.ctx.plan.indexHash }),
     ...(base.ctx.plan.derive && { derive: true }),
     ...(base.ctx.plan.sources && { sources: base.ctx.plan.sources }),
     pageId: base.request.pageId, order: base.data.order,
@@ -197,6 +198,7 @@ export function loadRevision(root, operation) {
     : describe(base, plan.edit)
   check(plan.parentDigest === base.ctx.digest && plan.reviewHash === base.reviewHash &&
     parent.title === plan.title && parent.page === plan.page && parent.referenceId === plan.referenceId &&
+    plan.independentIndexHash === (parent.independentPage ? parent.indexHash : undefined) &&
     parent.appendTo === plan.appendTo && parent.derive === plan.derive && equal(parent.sources, plan.sources) &&
     plan.pageId === base.request.pageId && equal(base.data.order, plan.order) &&
     plan.effect === (batch ? 'set-coordinated-properties' : 'set-one-property') &&

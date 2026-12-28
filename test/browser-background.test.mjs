@@ -42,19 +42,33 @@ test('explicit Mac background setup starts Chrome without a window or startup UR
 })
 
 const url = 'https://www.figma.com/design/A'
-const blank = { url: 'about:blank', newWindow: true, background: true, windowState: 'normal' }
+const blank = { url: 'about:blank', background:true, hidden:true }
 
-function browser({ probes = [{}, {}], navigationError } = {}) {
+function browser({ probes = [{}, {}], navigationError, visible=false, windowError, restore=true } = {}) {
   const events = new EventEmitter()
   const tabs = [{ targetId: 'other', type: 'page', title: 'Same', url: url + 'B' }]
-  const created = [], checks = [], navigations = [], detached = []
+  const focus = [], closed = [], created = [], checks = [], navigations = [], detached = []
   const caps = { editor: true, signedIn: true, pageLoading: true, missing: [], focused: false, matches: true }
   const pipe = { events, async send(method, args, session) {
     switch (method) {
+      case 'Browser.getWindowForTarget':
+        if (windowError) throw Error(windowError)
+        if (visible || caps.window) return {windowId:1}
+        throw Error('browser-window-absent')
+      case 'Target.getTargetInfo': return {targetInfo:tabs.at(-1)}
+      case 'Target.closeTarget': closed.push(args.targetId); return {}
+      case 'Emulation.setDeviceMetricsOverride':
+        assert.equal(session,'blank')
+        assert.ok(args.width>0 && args.height>0)
+        return {}
+      case 'Emulation.setFocusEmulationEnabled':
+        assert.equal(session,'blank')
+        focus.push(args.enabled)
+        return {}
       case 'Target.getTargets': return { targetInfos: tabs }
       case 'Target.createTarget':
         created.push(args)
-        tabs.push({ targetId: 'bound', type: 'page', title: 'Same', url: args.url })
+        tabs.push({ targetId: 'bound', type: 'other', title: 'Same', url: args.url })
         return { targetId: 'bound' }
       case 'Target.attachToTarget':
         assert.deepEqual(args, { targetId: 'bound', flatten: true })
@@ -79,11 +93,15 @@ function browser({ probes = [{}, {}], navigationError } = {}) {
       case 'Runtime.evaluate':
         assert.equal(args.userGesture, false)
         if (session === 'blank') {
+          if (focus.length) {
+            if (args.expression.includes('figma')) return {result:{value:true}}
+            return {result:{value:restore && focus.at(-1)===false}}
+          }
           const { href = 'about:blank', focused = false, probeFailed } = probes[checks.length]
           checks.push('blank')
           if (probeFailed) return { exceptionDetails: {} }
           const value = runInNewContext(args.expression, {
-            location: { href }, document: { hidden: false, hasFocus: () => focused }
+            location: { href }, document: { hidden: true, hasFocus: () => focused }
           })
           return { result: { value } }
         }
@@ -92,11 +110,11 @@ function browser({ probes = [{}, {}], navigationError } = {}) {
       default: assert.fail('Unexpected browser action ' + method)
     }
   } }
-  return { pipe, created, navigations, checks, caps, detached }
+  return { pipe, created, navigations, checks, caps, detached, focus, closed, tabs }
 }
 
 test('background setup opens only the missing editor, preserves focus checks and never activates it', async () => {
-  const { pipe, created, navigations, caps, detached } = browser()
+  const { pipe, created, navigations, caps, detached, focus } = browser()
   await assert.rejects(openEditor(pipe, 'A', 'Same', false, true), /browser-file-missing/)
   assert.equal(created.length, 0)
   const first = await openEditor(pipe, 'A', 'Same', true, true)
@@ -109,7 +127,8 @@ test('background setup opens only the missing editor, preserves focus checks and
   await second.close()
   assert.deepEqual(created, [blank])
   assert.deepEqual(navigations, [url])
-  assert.deepEqual(detached, ['blank', 'session', 'session'])
+  assert.deepEqual(detached, ['session', 'session'])
+  assert.deepEqual(focus,[true,false])
 })
 
 for (const [reason, probes] of [
@@ -136,4 +155,35 @@ test('a navigation failure never triggers a second window or foreground fallback
   assert.deepEqual(created, [blank])
   assert.deepEqual(navigations, [url])
   assert.deepEqual(detached, ['blank'])
+})
+
+test('a normal window or an ambiguous lookup cannot establish a hidden target', async () => {
+  for (const input of [{visible:true},{windowError:'browser-command-refused'}]) {
+    const {pipe,navigations,closed,focus}=browser(input)
+    await assert.rejects(openEditor(pipe,'A','Same',true,true), /browser-(background-unavailable|command-refused)/)
+    assert.deepEqual(navigations,[])
+    assert.deepEqual(focus,[])
+    assert.deepEqual(closed,['bound'])
+  }
+})
+
+test('a failed navigation or unsuccessful focus restoration cannot expose an active editor', async () => {
+  for (const opt of [{restore:false},{navigationError:'failed'}]) {
+    const {pipe,closed,focus}=browser(opt)
+    await assert.rejects(openEditor(pipe,'A','Same',true,true))
+    assert.deepEqual(focus,[true,false])
+    assert.deepEqual(closed,['bound'])
+  }
+})
+
+test('background setup refuses an existing ordinary tab and checks for window changes on every use',async () => {
+  const {pipe,tabs,created,caps} = browser()
+  tabs.push({type:'page',targetId:'visible',url})
+  await assert.rejects(openEditor(pipe,'A','Same',true,true),/browser-background-unavailable/)
+  assert.equal(created.length,0)
+  tabs.pop()
+  const a=await openEditor(pipe,'A','Same',true,true)
+  caps.window=true
+  await assert.rejects(a.verify('Same'), /browser-background-unavailable/)
+  await a.close()
 })

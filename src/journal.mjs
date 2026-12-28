@@ -7,7 +7,7 @@ import { isDeepStrictEqual as equal } from 'node:util'
 import { receiptLimit } from './evidence-limits.mjs'
 import { check } from './commands.mjs'
 import { privateDir, digest } from './local.mjs'
-import { appendDependencies, uuid, promotionReceipt, read, sourcePins, sourceSummary, verifiedRead } from './plan.mjs'
+import { validReferenceMode, appendDependencies, uuid, promotionReceipt, read, sourcePins, sourceSummary, verifiedRead } from './plan.mjs'
 import { inkReceipts, inspectInkReview, independentOfDraft, paintFailure } from './ink-review.mjs'
 import { derivationReview } from './derivation-history.mjs'
 import { checkClaims, derivationSummary } from './derive-proof.mjs'
@@ -162,8 +162,10 @@ function capture(dir, expected, plan) {
   for (const name of names) checkFile(dir, name, files[name])
   if (plan.referenceId === null) {
     const { index, reference } = scope
-    valid(reference === null && (plan.appendTo ? index.pages.some(p => p.id === plan.appendTo && p.name === plan.page) : index.pages.length === 1 && index.pageId === index.pages[0].id &&
-      index.children.length === 0) && !Object.hasOwn(files, 'reference.png') && !stat(join(dir, 'reference.png')))
+    const protectedIndex = plan.appendTo ? index.pages.some(p => p.id === plan.appendTo && p.name === plan.page) :
+      plan.independentIndexHash !== undefined ? hash(index) === plan.independentIndexHash :
+      index.pages.length === 1 && index.pageId === index.pages[0].id && index.children.length === 0
+    valid(reference === null && protectedIndex && !Object.hasOwn(files, 'reference.png') && !stat(join(dir, 'reference.png')))
   }
   return scope
 }
@@ -455,8 +457,8 @@ function inspectEntry({ dir, operation, action }, target) {
       typeof plan.referenceId === 'string' && plan.referenceId === plan.sources[0].target &&
       new Set(plan.sources.map(pin => pin.target)).size === plan.sources.length)
   }
-  if (action === 'explore' && (plan.blank !== undefined || plan.referenceId === null)) {
-    valid((plan.appendTo ? plan.blank === undefined : plan.blank === true) && plan.reference === null && plan.referenceId === null && plan.referenceHash === null)
+  if (action === 'explore' && (plan.blank !== undefined || plan.independentPage !== undefined || plan.referenceId === null)) {
+    valid(validReferenceMode(plan) && plan.reference === null)
   }
   const get = name => {
     if (!entries.has(name + '.json')) return

@@ -1,7 +1,7 @@
 {
   "name": "creative-figma",
-  "version": "0.1.5",
-  "description": "A CLI for AI agents to create and revise editable Figma designs with independent verification of every write.",
+  "version": "0.2.0",
+  "description": "Preview designs locally with bundled CAPE Render, then create and revise editable Figma layers with independent verification of every write.",
   "author": "Rafael Caferati",
   "license": "MIT",
   "homepage": "https://github.com/rcaferati/creative-figma-cli#readme",
@@ -17,7 +17,8 @@
     "cli",
     "ai-agents",
     "design-automation",
-    "cape"
+    "cape",
+    "cape-render"
   ],
   "type": "module",
   "bin": {
@@ -31,6 +32,7 @@
     "docs",
     "examples",
     "AGENTS.md",
+    "CHANGELOG.md",
     "LICENSE",
     "PRIVACY.md",
     "skills"
@@ -40,15 +42,18 @@
   },
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",
+    "test:preview": "node --test test/paired-render.mjs",
     "test:verifier": "node test/verifier-stress.mjs",
     "test:package": "node --test test/package-smoke.mjs"
   },
   "dependencies": {
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
-    "quickjs-emscripten-core": "0.32.0"
+    "quickjs-emscripten-core": "0.32.0",
+    "cape-render": "0.1.0"
   },
   "bundleDependencies": [
     "@jitl/quickjs-wasmfile-release-sync",
-    "quickjs-emscripten-core"
+    "quickjs-emscripten-core",
+    "cape-render"
   ]
 }

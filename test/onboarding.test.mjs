@@ -54,7 +54,7 @@ test('approval hints use only bundled aliases or a safe placeholder for custom r
   const proposal = { plan: { action: 'explore', operation }, digest: 'test' }
   for (const [platform, cli] of [['darwin', 'creative-figma'], ['win32', 'creative-figma.cmd']]) {
     const command = cli + ' apply --operation ' + operation
-    for (const [value, hint] of [['last-light', 'last-light'], ['stack-sources', 'stack-sources'],
+    for (const [value, hint] of [['night-bloom', 'night-bloom'], ['last-light', 'last-light'], ['stack-sources', 'stack-sources'],
       ['./stack-sources', 'RECIPE'], ['./custom $(example).mjs', 'RECIPE']]) {
       for (const args of [['--recipe', value], ['--recipe=' + value]]) {
         const result = guidedResult(proposal, ['explore', '--title', 'stack-sources', ...args], platform)
@@ -100,7 +100,7 @@ function scenario(t, blank = false) {
     cleanup()
   })
   return { root, driver, runtime, values, cli,
-    propose: (flags = values) => prepareExplore(root, flags, runtime),
+    propose: (flags = values) => prepareExplore(root, { 'native-only': true, ...flags }, runtime),
     receipt: id => read(join(root, 'reads', id, 'receipt.json')) }
 }
 

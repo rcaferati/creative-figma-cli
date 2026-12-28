@@ -66,8 +66,22 @@ function capability(key, title, monitor) {
   } catch { return null }
 }
 
+// Chrome reports a hidden page as "other". Only an ID created by this
+// exact private pipe can acquire page status. Never adopt another target.
+const virtual = new WeakMap()
 export async function targets(pipe) {
-  return (await pipe.send('Target.getTargets')).targetInfos
+  const owned = virtual.get(pipe)
+  return (await pipe.send('Target.getTargets')).targetInfos.map(t =>
+    t.type === 'other' && owned?.has(t.targetId) ? { ...t, type:'page' } : t)
+}
+
+async function noWindow(pipe, targetId) {
+  try { await pipe.send('Browser.getWindowForTarget', {targetId}) }
+  catch (error) {
+    if (error.message === 'browser-window-absent') return
+    throw error
+  }
+  throw Error('browser-background-unavailable')
 }
 
 // Pin Chrome's globally unique execution context ID. Numeric IDs can be
@@ -147,10 +161,13 @@ export async function attach(pipe, key, title) {
     async function verify(expectedTitle, write = false) {
       valid()
       check(select(await targets(pipe), key).targetId === targetId, 'browser-context-changed')
+      const hidden = virtual.get(pipe)?.has(targetId)
+      if (hidden) await noWindow(pipe, targetId)
       const capabilities = await probe(selected, expectedTitle)
       valid()
       check(capabilities?.editor, 'browser-api-unavailable')
       check(capabilities.matches, 'document-mismatch')
+      if (hidden) check(capabilities.focused === false, 'browser-editor-active')
       if (write) {
         check(capabilities.signedIn === true, 'browser-sign-in-unconfirmed')
         check(capabilities.pageLoading && !capabilities.missing.length, 'browser-capability-missing')
@@ -163,26 +180,62 @@ export async function attach(pipe, key, title) {
   } catch (error) { await close(); throw error }
 }
 
-// Only navigate a blank window created by this setup. If Chrome ignored
-// the initial state, fail without loading the file or moving a window.
+// Keep the sizing session attached for the lifetime of the hidden target.
+// The separate editor connection still pins the execution context and key.
 async function openInactive(pipe, url) {
   const { targetId } = await pipe.send('Target.createTarget', {
-    url: 'about:blank', background: true, newWindow: true, windowState: 'normal'
+    url: 'about:blank', hidden:true, background:true
   })
-  const { sessionId } = await pipe.send('Target.attachToTarget', { targetId, flatten: true })
+  if (!virtual.has(pipe)) virtual.set(pipe, new Map())
+  const owned = virtual.get(pipe)
+  check(typeof targetId === 'string' && targetId && !owned.has(targetId), 'browser-background-unavailable')
+  const { sessionId } = await pipe.send('Target.attachToTarget', { targetId, flatten:true })
+  const send = (method, params) => pipe.send(method, params, sessionId)
+  const probe = async expression => {
+    const r = await send('Runtime.evaluate', {expression, returnByValue:true, silent:true, userGesture:false})
+    return !r.exceptionDetails && r.result?.value === true
+  }
   try {
-    for (let i = 0; i < 2; i++) {
-      if (i) await delay(300)
-      const blank = await pipe.send('Runtime.evaluate', {
-        expression: 'location.href === "about:blank" && !document.hasFocus()',
-        returnByValue: true, silent: true, userGesture: false
-      }, sessionId)
-      check(!blank.exceptionDetails && blank.result?.value === true, 'browser-background-unavailable')
+    // No platform focus, tab activation, pointer or visible fallback.
+    for (let i=0; i<2; i++) {
+      if (i) await delay(100)
+      await noWindow(pipe, targetId)
+      check(await probe('location.href === "about:blank" && document.hidden && !document.hasFocus()'),
+        'browser-background-unavailable')
     }
-    const navigation = await pipe.send('Page.navigate', { url }, sessionId)
-    check(!navigation.errorText && !navigation.isDownload, 'browser-editor-unavailable')
+    await send('Emulation.setDeviceMetricsOverride', {width:1440,height:960,deviceScaleFactor:1,mobile:false})
+    await noWindow(pipe, targetId)
+    // A virtual canvas needs animation callbacks during initialization.
+    // Remove renderer-only emulation before any observation or task.
+    try {
+      await send('Emulation.setFocusEmulationEnabled', {enabled:true})
+      await noWindow(pipe, targetId)
+      const navigation = await send('Page.navigate', {url})
+      check(!navigation.errorText && !navigation.isDownload, 'browser-editor-unavailable')
+      for (let i=0; i<30; i++) {
+        await delay(400)
+        await noWindow(pipe, targetId)
+        const info = (await pipe.send('Target.getTargetInfo', {targetId})).targetInfo
+        check(info.targetId === targetId, 'browser-context-changed')
+        if (info.url === 'about:blank') continue
+        const path = route({...info, type:'page'})
+        if (/^\/(login|signup|oauth)(\/|$)/.test(path)) throw Error('browser-sign-in-required')
+        check(editorKey({...info, type:'page'}) === url.split('/').at(-1), 'browser-context-changed')
+        if (await probe('typeof figma === "object" && !!figma.root && !!figma.currentPage')) break
+      }
+    } finally {
+      await send('Emulation.setFocusEmulationEnabled', {enabled:false})
+    }
+    await delay(150)
+    await noWindow(pipe, targetId)
+    check(await probe('document.hidden && !document.hasFocus()'), 'browser-background-unavailable')
+    owned.set(targetId, sessionId)
     return targetId
-  } finally { await pipe.send('Target.detachFromTarget', { sessionId }).catch(() => {}) }
+  } catch (error) {
+    await pipe.send('Target.detachFromTarget', {sessionId}).catch(() => {})
+    await pipe.send('Target.closeTarget', {targetId}).catch(() => {})
+    throw error
+  }
 }
 
 // Only setup may open a missing file. Never promote a background target
@@ -190,6 +243,10 @@ async function openInactive(pipe, url) {
 export async function openEditor(pipe, key, title, open, background = false) {
   check(validKey(key), 'invalid-file-key')
   const current = await targets(pipe)
+  if (background) {
+    const existing = current.filter(t => editorKey(t) === key)
+    check(existing.every(t => virtual.get(pipe)?.has(t.targetId)), 'browser-background-unavailable')
+  }
   let created
   if (open === true && !current.some(t => editorKey(t) === key)) {
     const url = origin + '/design/' + key

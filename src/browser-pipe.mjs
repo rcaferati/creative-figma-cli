@@ -52,7 +52,7 @@ export function launchArguments(profile, platform = process.platform, background
 
 export function launchChrome(profile, background = false) {
   const child = spawn(executable(), launchArguments(profile, process.platform, background), { shell: false, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] })
-  return protocol(child)
+  return protocol(child, background)
 }
 
 // A local checkpoint does not mean that Chrome has sent the last edit.
@@ -71,7 +71,7 @@ export function shutdownGrace(now = () => performance.now(), wait = delay) {
 
 // One pipe, one browser process. No listening debug port, discovery via the
 // network, replay or automatic reattachment. The pipe never crosses CLI IPC.
-export function protocol(child) {
+export function protocol(child, background = false) {
   const events = new EventEmitter()
   const pending = new Map()
   const [, , , input, output] = child.stdio
@@ -112,16 +112,28 @@ export function protocol(child) {
       if (!call) continue
       if (call.sessionId !== message.sessionId) return lost()
       pending.delete(message.id)
-      if (message.error) call.reject(new Error('browser-command-refused'))
+      if (message.error) {
+        // Only the window lookup can prove the absence of a platform window.
+        // A transport failure, unsupported command or missing target cannot.
+        const absent = call.method === 'Browser.getWindowForTarget' && message.error.code === -32000 &&
+          /no browser window|browser window not found|no browser for|cannot find browser|could not find browser|no window for/i.test(message.error.message)
+        call.reject(new Error(absent ? 'browser-window-absent' : 'browser-command-refused'))
+      }
       else call.resolve(message.result)
     }
   })
   async function send(method, params = {}, sessionId, timeout = 12000) {
     if (terminal) throw terminal
+    if (background) {
+      check(!method.startsWith('Input.') && !['Target.activateTarget', 'Page.bringToFront', 'Browser.setWindowBounds'].includes(method),
+        'browser-background-unavailable')
+      if (method === 'Target.createTarget') check(params.hidden === true && params.background === true &&
+        params.url === 'about:blank' && !params.newWindow, 'browser-background-unavailable')
+    }
     check(input?.writable && pending.size < 64, 'browser-disconnected')
     const id = ++serial
     const call = Promise.withResolvers()
-    pending.set(id, { ...call, sessionId })
+    pending.set(id, { ...call, sessionId, method })
     const timer = setTimeout(() => call.reject(new Error('browser-timeout')), timeout)
     try {
       input.write(JSON.stringify({ id, method, params, sessionId }) + '\0')

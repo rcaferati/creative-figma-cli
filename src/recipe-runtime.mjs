@@ -1,4 +1,5 @@
 import { Worker } from 'node:worker_threads'
+import { drawingProgram,maxProgram } from './print-program.mjs'
 
 const messageBytes = 4 * 1024 * 1024
 const limits = new Set(['invalid-recipe-syntax', 'invalid-draft-frames', 'recipe-runtime-failed',
@@ -7,7 +8,8 @@ const limits = new Set(['invalid-recipe-syntax', 'invalid-draft-frames', 'recipe
 // One disposable guest per operation. The application only exchanges JSON
 // with it. No ticket, host object, approval or document reference is shared.
 export async function createRuntime(source, options = {}, sourceIds = [], derive = false) {
-  if (typeof source !== 'string' || !source.length || Buffer.byteLength(source) > 1024 * 1024) {
+  if (typeof source !== 'string' || !source.length || Buffer.byteLength(source)>maxProgram ||
+      (Buffer.byteLength(source)>1024*1024&&!drawingProgram(source))) {
     throw Error('invalid-recipe-size')
   }
   let input

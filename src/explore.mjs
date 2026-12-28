@@ -54,10 +54,14 @@ export function codeFromEditor(role, signal) {
   })
 }
 
-export async function prepareExplore(root, values, runtime) {
+export async function prepareExplore(root, values, runtime, checked) {
   const { title, page, destination: appendTo, index, reference, blank, 'from-node': node, sources } = values
   const explicit = index !== undefined || reference !== undefined
-  const withoutSource = appendTo !== undefined && !explicit && node === undefined && sources === undefined
+  const { needsPreview, previewProposal } = await import('./cape-preview.mjs')
+  const noInputs = !explicit && node === undefined && sources === undefined
+  const independentPage = noInputs && page !== undefined && !blank && !values.derive &&
+    (!!checked || needsPreview(values, checked))
+  const withoutSource = noInputs && (appendTo !== undefined || independentPage)
   check(!(appendTo !== undefined && (page !== undefined || blank)), 'invalid-destination')
   check(Number(explicit) + Number(blank === true || withoutSource) + Number(node !== undefined) + Number(sources !== undefined) === 1 &&
     (!explicit || (index && reference)), 'invalid-reference-mode')
@@ -71,9 +75,34 @@ export async function prepareExplore(root, values, runtime) {
   validateExplore(input)
   if (explicit) return preview(root, { ...input, index, reference })
 
-  // Check syntax before asking for a pairing code. Don't execute a recipe here.
-  const expected = recipe(input.recipe).sha256
+  // Rendering is local and precedes any editor connection. Only an explicit
+  // write command may submit a proposal. Never render again during recovery.
   const set = sources === undefined ? undefined : sourceRequest(sources, {}, values.derive)
+  let local
+  if (needsPreview(values, checked)) {
+    local = await previewProposal(input, values, set?.targets ?? [], runtime.signal)
+    checked = local.checked
+    input.recipe = local.execution
+  }
+  if (independentPage) {
+    check(checked?.references === 0, 'invalid-reference-mode')
+    input.independentPage = true
+  }
+  try {
+    const result = await prepareNative(root, input, node, set, runtime, checked)
+    if (!checked) return result
+    return { ...result, ...(local && {preview:local.report}), printFidelity:checked.fidelity,
+      handoff:{ recipe:checked.recipePath, print:checked.printPath } }
+  } catch (error) {
+    if (local) error.localPreview = local.report
+    throw error
+  }
+}
+
+async function prepareNative(root, input, node, set, runtime, checked) {
+  const { title } = input
+  const expected = recipe(input.recipe).sha256
+  if(checked) check(expected===checked.executionHash,'recipe-changed')
   const paired = browserHome(root) && await browserDocument(root)
   if (paired || (!browserHome(root) && (runtime.driver === desktop || runtime.launchResident))) {
     const request = set ?? (node === undefined ? undefined : { kind:'layers', target:node })
@@ -108,7 +137,7 @@ async function author(root, from, backgroundKey) {
   }
 }
 
-export async function exploreCommand([action, ...args]) {
+export async function exploreCommand([action, ...args],checked) {
   if (action === 'status' || action === 'history') {
     check(!args.length, 'unexpected-options')
     const result = action === 'status' ? status(home()) : { operations: history(home()) }
@@ -124,14 +153,15 @@ export async function exploreCommand([action, ...args]) {
     : promoting ? ['from', 'baseline', 'frame', 'new-page', 'destination', 'apply', 'status']
     : revising ? ['from', 'baseline', 'frame', 'node', 'property', 'value', 'edits', 'edits-file', 'apply', 'verify']
     : reviewing || reconciling || action === 'inspect' || action === 'context' ? ['operation']
-    : ['title', 'page', 'destination', 'index', 'reference', 'recipe', 'options', 'apply', 'blank', 'from-node', 'sources', 'derive']
+    : ['title', 'page', 'destination', 'index', 'reference', 'recipe', 'options', 'apply', 'blank', 'from-node', 'sources', 'derive', 'native-only']
   if (promoting || revising || reviewing || reconciling) flags.push('session')
   if (action === 'explore' || promoting || revising || reviewing || reconciling) flags.push('background-key')
   const { values: parsed, tokens } = parseArgs({ args, tokens: true, allowPositionals: false,
-    options: Object.fromEntries(flags.map(name => [name, { type: ['blank', 'changed', 'derive'].includes(name) ? 'boolean' : 'string' }])) })
+    options: Object.fromEntries(flags.map(name => [name, { type: ['blank', 'changed', 'derive', 'native-only'].includes(name) ? 'boolean' : 'string' }])) })
   check(tokens.every(t => t.kind === 'option') && Object.keys(parsed).length === tokens.length, 'unexpected-options')
   const { session, 'background-key': key, ...values } = parsed
   const { backgroundKey } = backgroundBinding(key)
+  check(!values['native-only'] || (action==='explore' && !checked && values.apply===undefined), 'unexpected-options')
   const count = Object.keys(values).length
   const root = home()
   if (action === 'author') return author(root, values.from, backgroundKey)
@@ -220,7 +250,7 @@ export async function exploreCommand([action, ...args]) {
   process.once('SIGTERM', cancel)
   try {
     const runtime = { driver: desktop, codeFromEditor, signal: controller.signal, backgroundKey }
-    if (action === 'explore' && values.apply === undefined) return await prepareExplore(root, values, runtime)
+    if (action === 'explore' && values.apply === undefined) return await prepareExplore(root, values, runtime, checked)
     const paired = browserHome(root) && await browserDocument(root)
     if (paired) runtime.backgroundKey = paired
     if (browserHome(root) && !paired) {

@@ -16,7 +16,7 @@ import { start } from '../src/session.mjs'
 
 const target = ['--title', 'Last Light']
 const sources = '1:3,2:3'
-const options = d => ({ title: d.input.title, page: d.input.page, recipe: d.input.recipe, sources })
+const options = d => ({ 'native-only': true, title: d.input.title, page: d.input.page, recipe: d.input.recipe, sources })
 
 test('only bounded, ordered sets of distinct IDs are accepted at both CLI and socket', async t => {
   const valid = parse(['read', ...target, '--sources', sources])

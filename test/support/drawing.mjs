@@ -18,7 +18,7 @@ export async function multiDraft({ root, input, runtime, figma }) {
   Object.assign(second, { width: 12, height: 8, exportAsync: figma.currentPage.children[0].exportAsync })
   const { title, page, recipe, options } = input
   const { plan, digest } = await prepareExplore(root, {
-    title, page, recipe, options: JSON.stringify(options), sources: '1:2,2:2'
+    'native-only': true, title, page, recipe, options: JSON.stringify(options), sources: '1:2,2:2'
   }, runtime)
   const operation = plan.operation
   return apply(root, operation, recipe, () => ({ operation, approve: digest }), runtime)

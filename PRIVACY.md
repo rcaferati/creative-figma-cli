@@ -2,6 +2,12 @@
 
 [Creative Figma CLI](README.md) is an independent, open-source tool distributed under the [MIT License](LICENSE). The marketplace plugin provides instructions for your agent. Live design work also requires the separately installed `creative-figma` command, your own Figma account and access to the selected file.
 
+## Local previews
+
+`preview` and the first step of a new drawing run the bundled CAPE Render engine in a temporary headless Chrome profile. They do not sign in to Figma or upload the drawing. The preview includes rendered images, geometry and evaluated content. Keep these files private. An agent that reads them may send their contents to its model provider under your agent settings.
+
+By default previews are saved beside the CLI home in a directory with the suffix `-previews`. An explicit `--out` selects a new directory instead. Keep the entire output through verification. You can delete it once you no longer need the print or its evidence.
+
 ## What happens when you use the tool
 
 The CLI reads file and page identifiers, layers, text, styles and geometry to inspect a design, plan edits and check their results. It can export images for verification. The default Autonomous mode lets your agent make requested changes without a separate confirmation for each write. Changes in Figma can be visible to collaborators.
@@ -18,4 +24,4 @@ Records can remain after a session ends. Resolve any interrupted operations firs
 
 ## Support
 
-For privacy questions, contact [Rafael Caferati](mailto:Rafael@caferati.dev). Avoid posting private designs, access links, logs, or session credentials in public issues.
+For privacy questions, contact [Rafael Caferati](mailto:rafael@caferati.dev). Avoid posting private designs, access links, logs, or session credentials in public issues.

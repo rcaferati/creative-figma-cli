@@ -55,7 +55,8 @@ function install(t, fontTimeoutMs) {
   const setup = (folder = cwd) => runFrom(folder, 'setup', '--browser', ...target, '--json')
   const trace = () => readFileSync(join(home, 'events'), 'utf8').trim().split('\n')
   const reload = (replacement = '') => writeFileSync(join(home, 'reload'), replacement, { flag: 'wx' })
-  const propose = () => run('explore', ...title, '--page', 'Test drafts', '--blank',
+  // This editor fixture deliberately has no renderer. The installed preview has a separate integration test.
+  const propose = () => run('explore', '--native-only', ...title, '--page', 'Test drafts', '--blank',
     '--recipe', recipe, '--options', '{"caption":"Test "}')
   const journal = (id, action) =>
     join(home, { explore: 'operations', revise: 'revisions', promote: 'promotions' }[action], id)
@@ -411,7 +412,7 @@ test('one-shot and persistent browser reads across CLI exits are bound and read-
   assert.equal(first.instance, initial.instance)
   assert.equal(first.documentWrites, 0)
   assert.deepEqual(first.data.children, [])
-  const bundled = run('explore', ...title, '--page', 'Last Light posters', '--blank', '--recipe', 'last-light')
+  const bundled = run('explore', '--native-only', ...title, '--page', 'Last Light posters', '--blank', '--recipe', 'last-light')
   assert.deepEqual(bundled.plan.binding, first.browser)
   assert.equal(bundled.plan.recipeHash, run('guide').example.sha256)
   assert.equal(run('inspect', '--operation', bundled.plan.operation).issued, false)
@@ -736,7 +737,7 @@ test('a document resident executes newly written recipes in one bound Chrome edi
     assert.equal(index.browser.fileKey, 'A')
     for (const name of ['Meridian','Conjunction']) {
       writeFileSync(recipe,'export async function draw(api){ const frame = api.createFrame(); frame.name = "'+name+'"; const t = api.createText(); t.characters = frame.name; t.x = frame.width / 4; frame.appendChild(t); return [frame] }')
-      const next = run('explore',...title,'--recipe',recipe,'--page',name,'--sources',first.frames[0].id)
+      const next = run('explore', '--native-only',...title,'--recipe',recipe,'--page',name,'--sources',first.frames[0].id)
       assert.equal(apply(next).status, 'verified')
       proof(next)
       assert.equal(run('resident','status').resident,owner.resident)
@@ -768,7 +769,7 @@ for (const mode of ['direct','document']) {
       const a=apply(propose())
       resident=run('resident','start','--document','--from',a.operation).resident
       writeFileSync(recipe,'export async function poster(api){ const f=api.createFrame(); f.name="New print"; const t=api.createText(); t.characters=f.name; f.appendChild(t); return [f] }')
-      next=run('explore', ...title,'--page','Next','--sources',a.frames[0].id,'--recipe',recipe)
+      next=run('explore', '--native-only', ...title,'--page','Next','--sources',a.frames[0].id,'--recipe',recipe)
     } else next=propose()
     try {
       const start=trace().length
@@ -802,7 +803,7 @@ test('browser CLI can append twice to one page, then inspect each batch and the 
   const original = run('read', ...target, '--once').data.pages
   const subsequent = []
   for (let i = 0; i < 2; i++) {
-    const next = run('explore',...title,'--recipe',recipe,'--destination',first.pageId)
+    const next = run('explore', '--native-only',...title,'--recipe',recipe,'--destination',first.pageId)
     subsequent.push(apply(next))
   }
   assert.deepEqual(run('read', ...target, '--once').data.pages, original)
@@ -812,4 +813,52 @@ test('browser CLI can append twice to one page, then inspect each batch and the 
     assert.deepEqual(current.files, batch.files)
   }
   assert.equal(trace().filter(e=>e.endsWith('/authorize')).length,3)
+})
+
+test('source-free print creates an independent page in a populated file and supports later edits', t => {
+  const { setup, run, propose, apply, recipe, root, proof } = install(t)
+  setup()
+  const existing = apply(propose())
+  const bytes = readFileSync(join(existing.directory, 'frame-1.png'))
+  const sha = data => createHash('sha256').update(data).digest('hex')
+  const frame = sha(bytes)
+  const options = { caption: 'Series ' }
+  const hashes = { recipe: sha(readFileSync(recipe)), options: sha(JSON.stringify(options)) }
+  const layoutHash = sha('{}')
+  const print = JSON.stringify({ kind: 'cape-print', version: 1, language: 'compat',
+    options, hashes, layoutHash, selection: 'frames', roots: 2, frames: [frame, frame],
+    comparison: frame, sourceIds: [] })
+  const path = join(root, 'print-' + sha(print) + '.json')
+  writeFileSync(path, print)
+  writeFileSync(join(root, 'layout.json'), '{}')
+  for (const name of ['frame-01', 'frame-02', 'comparison']) writeFileSync(join(root, name + '.png'), bytes)
+  writeFileSync(join(root, 'render.json'), JSON.stringify({ kind: 'local-render', version: 1,
+    print: sha(print), hashes, layoutHash, selection: 'frames', returned: [1, 2],
+    frames: [{ sha256: frame }, { sha256: frame }], comparison: { sha256: frame }, warningCount: 0 }))
+  const pair = ['--recipe', recipe, '--print', path]
+  const create = (...flags) => run('explore', ...title, '--page', 'Separate page', ...flags, ...pair)
+  assert.throws(() => create('--blank'), err => err.stderr.includes('document-not-blank'))
+  const proposal = create()
+  assert.equal(proposal.plan.independentPage, true)
+  assert.equal(proposal.plan.blank, undefined)
+  assert.equal(proposal.plan.reference, null)
+  assert.equal(proposal.plan.effect, 'create-one-new-draft-page')
+  const draft = run('apply', '--operation', proposal.plan.operation, ...pair)
+  assert.equal(draft.status, 'verified')
+  assert.deepEqual(draft.order, proof(proposal).result.frameIds)
+  assert.ok(draft.pageId && existing.pageId)
+  assert.notEqual(existing.pageId, draft.pageId)
+  assert.throws(() => create(), err => err.stderr.includes('destination-exists'))
+  const review = run('review', '--operation', draft.operation)
+  const { frames: [first] } = JSON.parse(readFileSync(join(review.directory, 'layers.json')))
+  const edits = [{ frame: first.id, node: first.layers[1].id, property: 'x', value: 2 }]
+  const change = run('revise', '--from', draft.operation, '--baseline', basename(review.directory),
+    '--edits', JSON.stringify(edits))
+  assert.equal(change.plan.independentIndexHash, proposal.plan.indexHash)
+  const revised = apply(change)
+  assert.equal(revised.status, 'verified')
+  const promotion = run('promote', '--from', revised.operation, '--baseline', basename(revised.directory),
+    '--frame', draft.order[0], '--new-page', 'Chosen')
+  assert.equal(apply(promotion).status, 'verified')
+  assert.deepEqual(run('status').attention, [])
 })

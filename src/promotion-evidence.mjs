@@ -274,5 +274,5 @@ export function independentOfPromotion(plan, ack, copies, target, inputs = [], o
   // A legacy direct reference is pinned to a top-level node by baselines().
   // Every ID in each affected subtree is included, even under instances.
   if (typeof target.referenceId === 'string') return directId(target.referenceId) && !affected.has(target.referenceId)
-  return target.referenceId === null && (target.action !== 'explore' || target.blank === true)
+  return target.referenceId === null && (target.action !== 'explore' || target.blank === true || target.independentPage === true)
 }

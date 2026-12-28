@@ -1,9 +1,30 @@
 ---
 name: creative-figma
-description: Use Creative Figma CLI with Figma Desktop on macOS or a dedicated Chrome profile to inspect a Design file, draw editable alternatives, revise or promote a draft, verify a change or investigate an interrupted operation.
+description: Use for Figma design requests, new screens, variants, revisions, promotion, inspection and recovery with Creative Figma CLI. Start new drawings locally with CAPE Render and deliver verified editable layers in Figma.
 ---
 
 # Creative Figma CLI
+
+## Default for new drawings
+
+CAPE Render ships with this command. Try `creative-figma preview --recipe night-bloom` without a connection. For a new idea, save a trusted module like this and pass its path as `RECIPE`. The function returns a drawing. Use JavaScript for composition, repetition and exceptions.
+
+```js
+export default function eclipse({ svg, circle }) {
+  return svg({ width: 360, height: 240, fill: '#141426' }, [
+    circle({ cx: 180, cy: 120, r: 80, fill: '#FF462E' }),
+    circle({ cx: 205, cy: 105, r: 64, fill: '#141426' })
+  ])
+}
+```
+
+Use the installed `creative-figma` directly from any project. Do not fetch a registry version or reinstall it. For new creative work, use CAPE Render first, without asking the user to pick a renderer.
+
+1. Write one trusted standalone `.mjs` recipe. Use the bundled SVG-style vocabulary or keep a compatible native recipe. The separate cape-render skill is optional. Run `creative-figma preview --recipe "$RECIPE"`. Supply options, fonts and ordered reference IDs here if needed. Use `--sources ID,ID` for compatible source-aware recipes. No editor connection or write is involved.
+2. **Look at the PNG** at `imagePath` with the host image tool. Inspect individual frame PNGs for detail. In image-capable integrations, `--agent` returns image blocks in `content`. Never paste base64 into chat. Iterate locally until the brief is satisfied. Use the optional standalone `cape-verify` only when a specific comparison helps.
+3. When a Figma change is requested, use the exact `print.path` as `$PRINT`. Keep the print directory together. For an existing print use `creative-figma check-print --recipe "$RECIPE" --print "$PRINT"` first. Pass the original recipe and print together to `explore` and to `apply` or `approve`. The print carries options and IDs. Never re-enter them or regenerate the print during application. Check fidelity warnings and independently verify live results.
+4. A direct drawing proposal also previews automatically. Inspect `preview.imagePath` before application and use `handoff.recipe` and `handoff.print` for the next step. If an adapter limit prevents delivery, retain the preview and explain the specific limit. Never substitute an image for editable layers.
+5. Keep edits, native reference copies, promotions, verification and recovery on their native paths. Use `--native-only` on exploration only for a trusted recipe that specifically needs the native runtime. Never replay a write.
 
 **Maximize expressive freedom. Minimize uncertainty about the consequences of actions.**
 
@@ -29,7 +50,7 @@ Design freely within the brief. Keep the file, reference, intended changes and e
 
 Use disposable Design files on both macOS and Windows. Preserve the original private home and proof files. A local verification cannot establish that Figma saved the change to the cloud. After an interruption, check the reopened file by reading only. Never replay the write.
 
-Use a separate absolute `CREATIVE_FIGMA_HOME` for the profile and evidence. On Windows use `creative-figma.cmd` and a new local directory. Only explicit `creative-figma setup --browser` may launch Chrome. The operator signs in personally in the dedicated profile. Use `creative-figma setup --browser --file-key "$KEY" --title "$TITLE"` to bind the exact file. During setup only, `--open` may open the missing file by key. Never use an everyday profile, expose debugging access or copy credentials.
+Use a separate absolute `CREATIVE_FIGMA_HOME` for the profile and evidence. On Windows use `creative-figma.cmd` and a new local directory. Only explicit `creative-figma setup --browser` may launch Chrome. The operator signs in personally in the dedicated profile. Use `creative-figma setup --browser --file-key "$KEY" --title "$TITLE"` to bind the exact file. During setup only, `--open` may open the missing file by key. For windowless startup on macOS with an already signed-in dedicated profile, use `creative-figma setup --browser --background --open --file-key "$KEY" --title "$TITLE" --json`. Keep `--background` on subsequent setup calls. If setup cannot confirm a hidden target, stop. Never fall back to a visible browser or close another session. Never use an everyday profile, expose debugging access or copy credentials.
 
 Check `creative-figma browser status` and `creative-figma health --title "$TITLE" --file-key "$KEY"`. Require one matching background tab, a verified editor and the expected workspace and file. A title alone is insufficient. Require confirmed sign-in and write capability before applying a proposal. Stop on takeover, ambiguity, changed context or navigation. Rebind explicitly in setup. Never switch backend to complete an operation.
 
@@ -74,12 +95,12 @@ Use `creative-figma read "$PAGE_ID" --scope children --title "$TITLE"` to list a
 Use one of these starting points. Each gathers read evidence and records a local proposal without changing the design. On Desktop with a trusted file key, append `--background-key "$KEY"` to these commands. Use the same option for a live `promote` proposal. Chrome handles pairing automatically and omits this option. For interactive Desktop pairing use a private terminal.
 
 ```sh
-creative-figma explore --title "$TITLE" --destination "$PAGE_ID" --recipe "$RECIPE"
+creative-figma explore --title "$TITLE" --destination "$PAGE_ID" --recipe "$RECIPE" --print "$PRINT"
 creative-figma explore --title "$TITLE" --destination "$PAGE_ID" --from-node "$REFERENCE_ID" --recipe "$RECIPE"
 creative-figma explore --title "$TITLE" --destination "$PAGE_ID" --sources "$TITLE_ID,$GRID_ID" --recipe "$RECIPE"
 ```
 
-Use `--from-node` for a top-level reference on the current page. For an explicitly requested new page use `--page "$NEW_PAGE"` in place of `--destination`, with references or with `--blank` only for an empty single-page file. Use `--sources` for one to sixteen specific layers across pages of one document. The recipe can read their IDs in order from `api.sourceIds` and look them up via `api.getNodeByIdAsync(id)`. Confirm every path and hash in the proposal. For an offline proposal, pass `--index "$INDEX_ID" --reference "$READ_ID"` from the same reader without `--background-key`. A pairing, read or pin never approves a write.
+Use `--from-node` for a top-level reference on the current page. For an explicitly requested new page use `--page "$NEW_PAGE"` in place of `--destination`. A CAPE drawing or checked print with no reference layers can start a new page in a populated file. Omit `--blank` in that case. The proposal pins the file index and requires an unused page name. Use `--blank` only to require an empty single-page file. Use `--sources` for one to sixteen specific layers across pages of one document. The recipe can read their IDs in order from `api.sourceIds` and look them up via `api.getNodeByIdAsync(id)`. Confirm every path and hash in the proposal. For an offline proposal, pass `--index "$INDEX_ID" --reference "$READ_ID"` from the same reader without `--background-key`. A pairing, read or pin never approves a write.
 
 For exact native copies, use `explore --destination "$PAGE_ID" --derive --sources "$HEADING,$GRID" --recipe "$RECIPE"`. With explicit receipts, first use `read --sources "$HEADING,$GRID" --native`. The bundled `stack-sources` recipe places sections vertically. For other layouts use `api.cloneIn(parent, id)` with an owned draft container and an exact pin. Place every pin at least once. Translate each copy at its root and preserve its descendants. Use ordinary `--sources` to reinterpret content freely. Inspect the private `derivation.json` mapping or use `focus --operation ID --node COPY_ID` for the source of a single copied layer. Check `derivedAfter` for a separately verified revision.
 
@@ -93,9 +114,9 @@ Give editable text an explicit layer name. Automatically named text is ineligibl
 
 Check the proposal against the user's brief. Confirm the backend, exact target, digest, effects, protected state, recipe and options, and expiry. Set `ID` to this proposal's `plan.operation`. Writes can be visible to collaborators. Read the mode in the original private home. Never switch modes, broaden a scope, change homes or rebind a target to bypass a refusal.
 
-- **Autonomous (default).** Carry out the requested work directly with `creative-figma apply --operation "$ID"`. For an exploration add `--recipe "$RECIPE"` using the same source. Do not ask for per-write confirmation.
+- **Autonomous (default).** Carry out the requested work directly with `creative-figma apply --operation "$ID"`. For an exploration add `--recipe "$RECIPE"` using the same source and include `--print "$PRINT"` for a print handoff. Do not ask for per-write confirmation.
 - **Scoped.** Use the same `apply` command inside the unexpired file, page or author session scope. A page scope covers revisions and additions on that page and promotions into it. It excludes creating pages. Stop if the operation falls outside scope or the scope expires. Report the boundary.
-- **Manual.** Show the operator the proposal details above and the operation ID. The operator runs `creative-figma approve --operation "$ID"` in a private terminal, adding `--recipe "$RECIPE"` for an exploration. **Never approve your own proposal.** Never synthesize a grant, automate consent or supply terminal input for the operator.
+- **Manual.** Show the operator the proposal details above and the operation ID. The operator runs `creative-figma approve --operation "$ID"` in a private terminal, adding `--recipe "$RECIPE"` for an exploration and `--print "$PRINT"` for a print handoff. **Never approve your own proposal.** Never synthesize a grant, automate consent or supply terminal input for the operator.
 
 End a standalone reader first. On Desktop, add `--background-key "$KEY"` to `apply` or the operator’s `approve` command with the same trusted file key. Use this for a Desktop file or page scope. Keep the managed resident for follow-up checks. Chrome uses the configured file and workspace. All modes check the live target before authorization, recheck before issuing a single-use permit and automatically verify the outcome with a fresh read-only observation. A writer reply alone is insufficient.
 

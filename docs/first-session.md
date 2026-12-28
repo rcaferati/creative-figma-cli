@@ -58,26 +58,28 @@ Choose **one** starting point. These examples use Desktop with a trusted file ke
 
 ```sh
 # Additional frames on the existing page
-creative-figma explore --title "My design" --destination "$PAGE_ID" --recipe last-light --background-key "$KEY"
+creative-figma preview --recipe last-light
+# Inspect imagePath and set PRINT to print.path from the preview.
+creative-figma explore --title "My design" --destination "$PAGE_ID" --recipe last-light --print "$PRINT" --background-key "$KEY"
 
 # Known top-level reference on the current page
 creative-figma explore --title "My design" --destination "$PAGE_ID" --from-node "$REFERENCE_ID" --recipe ./poster.mjs --background-key "$KEY"
 ```
 
-The first command checks the index and binds the destination page by ID. It creates no reference layer. The second captures the index and the named layer tree together. A missing reference, busy bridge, changed recipe or nonempty file in blank mode stops the proposal. For previously gathered evidence, the [explicit receipt path](explore.md#prepare-a-proposal) uses `--index` and `--reference` from the same reader without a pairing flag.
+The first exploration checks the index and binds the destination page by ID. It creates no reference layer. The second captures the index and the named layer tree together. A missing reference, busy bridge, changed recipe or nonempty file in blank mode stops the proposal. For previously gathered evidence, the [explicit receipt path](explore.md#prepare-a-proposal) uses `--index` and `--reference` from the same reader without a pairing flag.
 
 On Desktop, `creative-figma resident status` shows the managed worker and current exploration ID in `from`. Save the `plan.operation` returned for each round. The CLI reads pages by ID and leaves your active page, selection and viewport alone. Keep the document and plugin open. You can use other apps, tabs or Spaces after pairing. If the initial connection is blocked, follow [Desktop startup diagnostics](local.md#when-a-new-connection-is-needed).
 
 To reuse a title from one page and a grid from another, [inspect each layer and capture both together](sources.md). Use `--sources "$TITLE_ID,$GRID_ID"` in place of `--from-node`. The order becomes part of the proposal.
 
-Each command saves a local plan, leaving the document unchanged. The Last Light example proposes two posters and a shared mark. For your own design, replace `last-light` with a trusted recipe file. The agent controls typography, layout, native components, drawing helpers, alternatives and optional JSON data. A path such as `./last-light` always means a file.
+Each exploration saves a local plan, leaving the document unchanged. The Last Light example proposes two posters and a shared mark. For your own design, replace `last-light` with a trusted recipe file. The agent controls typography, layout, native components, drawing helpers, alternatives and optional JSON data. A path such as `./last-light` always means a file.
 
 ## Authorize one change
 
 Check the backend, file, digest, recipe, intended effects, protected state and expiry. Set `ID` to the exact operation UUID from `plan.operation`. In Autonomous or a matching Scoped mode, the agent runs the following command for the bundled example.
 
 ```sh
-creative-figma apply --operation "$ID" --recipe last-light --background-key "$KEY"
+creative-figma apply --operation "$ID" --recipe last-light --print "$PRINT" --background-key "$KEY"
 ```
 
 Use the same pairing options as for `explore`. Omit `--background-key "$KEY"` for Chrome or interactive Desktop pairing. For a custom drawing, supply the same recipe path. Review the source, options, file, reference and destination. Trusted code has native editor access. A page in a shared file can be visible to collaborators.
@@ -88,7 +90,7 @@ Use the same pairing options as for `explore`. Omit `--background-key "$KEY"` fo
 
 ### Manual approval
 
-In Manual mode or for an explicit one-off exception, the operator runs `creative-figma approve --operation "$ID" --recipe last-light` in a private terminal. For keyed Desktop pairing append `--background-key "$KEY"`. This requests one decision and preserves the configured mode. Review the live check and full proposal. Type the last 12 characters of the digest on macOS. On Windows type the fresh challenge, a space and the final 12 characters of the digest. Return alone cancels. Keep the decision outside the proposing agent's control. A terminal refuses piped consent but cannot authenticate a human against another process running as the same user.
+In Manual mode or for an explicit one-off exception, the operator runs `creative-figma approve --operation "$ID" --recipe last-light --print "$PRINT"` in a private terminal. For keyed Desktop pairing append `--background-key "$KEY"`. This requests one decision and preserves the configured mode. Review the live check and full proposal. Type the last 12 characters of the digest on macOS. On Windows type the fresh challenge, a space and the final 12 characters of the digest. Return alone cancels. Keep the decision outside the proposing agent's control. A terminal refuses piped consent but cannot authenticate a human against another process running as the same user.
 
 ## Check the result and choose the next step
 

@@ -23,7 +23,7 @@ async function rounds(t, switchPage = false) {
   const a = await env.execute()
   if (switchPage) figma.currentPage = figma.root.children[1]
   const next = async (page, values) => {
-    const { plan, digest } = await prepareExplore(root, { title: input.title, page, ...values }, runtime)
+    const { plan, digest } = await prepareExplore(root, { 'native-only': true, title: input.title, page, ...values }, runtime)
     return apply(root, plan.operation, values.recipe, () => ({ operation: plan.operation, approve: digest }), runtime)
   }
   const b = await next('Draft 02', { recipe: input.recipe, sources: '1:3,2:3' })

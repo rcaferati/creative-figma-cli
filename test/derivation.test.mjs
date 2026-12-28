@@ -182,7 +182,7 @@ test('native copies require an explicit source set and matching evidence', async
     await assert.rejects(prepareExplore(d.root, { ...input, ...mode }, d.runtime), /invalid-reference-mode/)
   }
   assert.equal(d.driver.launches, before)
-  const ordinary = await prepareExplore(d.root, { title, page, recipe, sources: '1:2,2:2' }, d.runtime)
+  const ordinary = await prepareExplore(d.root, { 'native-only': true, title, page, recipe, sources: '1:2,2:2' }, d.runtime)
   const receipts = { index: ordinary.plan.index, reference: ordinary.plan.reference }
   await assert.rejects(prepareExplore(d.root, { ...input, ...receipts }, d.runtime), /invalid-reference-mode/)
   assert.equal(authorizationRequests(d), 0)

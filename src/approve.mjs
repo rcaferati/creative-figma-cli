@@ -61,7 +61,7 @@ function summary({ plan, hash, file }, verifiedAt, session, backgroundKey) {
   if (plan.action === 'explore') {
     lines.push(plan.appendTo ? 'Append to  ' + quote(plan.page) + ' (' + plan.appendTo + ')' : 'New page   ' + quote(plan.page), 'Index      ' + quote(plan.index),
       plan.sources ? 'Sources    ' + plan.sources.length + ' / receipt ' + quote(plan.reference)
-        : 'Reference  ' + (plan.referenceId === null ? (plan.appendTo ? 'None (append)' : 'None (blank start)')
+        : 'Reference  ' + (plan.referenceId === null ? (plan.appendTo ? 'None (append)' : plan.independentPage ? 'None (new page, file index pinned)' : 'None (blank start)')
           : quote(plan.referenceId) + ' / receipt ' + quote(plan.reference)),
       'Recipe     ' + quote(file), 'SHA-256    ' + quote(plan.recipeHash),
       'Options    ' + quote(plan.options),
@@ -161,10 +161,10 @@ export async function confirmPolicy(prompt, hash) {
   return confirm(prompt + '\nDigest     ' + hash, { plan, hash }, new AbortController().signal, 'change this policy')
 }
 
-export const approveCommand = args => executeCommand(args, false)
-export const applyCommand = args => executeCommand(args, true)
+export const approveCommand = (args,checked) => executeCommand(args, false,checked)
+export const applyCommand = (args,checked) => executeCommand(args, true,checked)
 
-async function executeCommand(args, automatic) {
+async function executeCommand(args, automatic,checked) {
   const { tokens, values } = parseArgs({ args, tokens: true, allowPositionals: false,
     options: { operation: { type: 'string' }, recipe: { type: 'string' }, session: { type: 'string' },
       'background-key': { type: 'string' } } })
@@ -176,6 +176,13 @@ async function executeCommand(args, automatic) {
   const { backgroundKey } = backgroundBinding(values['background-key'])
   const root = home()
   const review = proposal(root, values)
+  if(checked) {
+    const p=review.plan
+    const ids=p.sources?.map(s=>s.target) ?? (p.referenceId ? [p.referenceId] : [])
+    check(p.action==='explore' && !p.derive && p.recipeHash===checked.executionHash &&
+      digest(JSON.stringify(p.options??{}))===checked.optionsHash &&
+      digest(JSON.stringify(ids))===checked.idsHash,'print-plan-mismatch')
+  }
   const binding = review.plan.binding
   if (binding !== undefined) {
     check(binding?.backend === 'browser' && validKey(binding.fileKey) && uuid(binding.workspace), 'invalid-write-preflight')

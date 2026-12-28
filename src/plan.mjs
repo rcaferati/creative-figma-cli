@@ -12,6 +12,7 @@ import { automaticAuthorization } from './authorization.mjs'
 import { verify } from './verify.mjs'
 import { derivationPins } from './derive-proof.mjs'
 import { nonExecution } from './non-execution.mjs'
+import { compilePrint } from './print-recipe.mjs'
 
 export { read, stamp, uuid }
 const hash = value => digest(JSON.stringify(value))
@@ -77,6 +78,7 @@ export function sourceSummary(plan) {
 export function recipe(path) {
   const bytes = readFileSync(path)
   check(bytes.length > 0 && bytes.length <= 1024 * 1024, 'invalid-recipe-size')
+  if (/(?:^|[/\\])print-[0-9a-f]{64}\.json$/.test(path)) return compilePrint(path,bytes)
   const text = bytes.toString('utf8')
   const match = text.match(/^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*export\s+(async\s+function\s+[a-zA-Z_$][\w$]*\s*\([\s\S]*)$/)
   check(match, 'expected-standalone-recipe')
@@ -101,14 +103,21 @@ export function validateExplore({ title, page, appendTo, options = {} }) {
     Buffer.byteLength(JSON.stringify(options)) < 65536, 'invalid-recipe-options')
 }
 
-function baselines({ base, binding }, { index, reference, blank, page, title, derive, appendTo }) {
+function baselines({ base, binding }, { index, reference, blank, page, title, derive, appendTo, independentPage }) {
   check(derive === undefined || (derive === true && !blank), 'invalid-reference-mode')
   const a = verifiedRead(base, index, ['index'])
   checkBinding(a.record.browser, binding)
   if (binding) check(a.record.titleHash === digest(title), 'unrelated-reference')
   let b = null
   let sources
-  if (blank || (appendTo && reference === null)) {
+  if (independentPage !== undefined) {
+    // Capture returns blank:true whenever no layer was requested. The
+    // proposal records a different promise, bound to the actual file index.
+    check(independentPage === true && !appendTo && !derive &&
+      ((blank === true && reference === undefined) || (blank === undefined && reference === null)),
+      'invalid-reference-mode')
+    check((binding || a.record.documentHash) && a.record.titleHash === digest(title), 'unrelated-reference')
+  } else if (blank || (appendTo && reference === null)) {
     // An index describes only the current page's children. Multiple pages
     // can never establish a blank file, even if the active page is empty.
     if (!appendTo) check(a.data.pages.length === 1 && !a.data.children.length, 'document-not-blank')
@@ -181,7 +190,8 @@ export function preview(root, input, operation = randomUUID()) {
     ...(input.appendTo ? { appendTo: input.appendTo, page: data.index.pages.find(p => p.id === input.appendTo).name } : { page }),
     ...(data.documentHash && { documentHash:data.documentHash }),
     ...(binding && { binding, readEvidenceHash: data.readEvidenceHash }),
-    ...(blank ? { ...(input.appendTo ? {} : { blank:true }), reference:null } : { reference }),
+    ...(input.independentPage ? { independentPage:true, reference:null } :
+      blank ? { ...(input.appendTo ? {} : { blank:true }), reference:null } : { reference }),
     ...(input.derive && { derive: true }),
     ...(data.sources ? { sources: data.sources } : {}),
     referenceId: data.sources?.[0].target ?? data.reference?.target ?? null, indexHash: hash(data.index),
@@ -197,6 +207,15 @@ export function preview(root, input, operation = randomUUID()) {
   return result
 }
 
+export function validReferenceMode(plan) {
+  if (plan.independentPage !== undefined && (plan.independentPage !== true || plan.reference !== null ||
+    plan.appendTo !== undefined || plan.effect !== 'create-one-new-draft-page' ||
+    !(plan.binding || plan.documentHash))) return false
+  if (plan.reference !== null) return plan.blank === undefined && uuid(plan.reference)
+  return (plan.appendTo || plan.independentPage ? plan.blank === undefined : plan.blank === true) &&
+    plan.referenceId === null && plan.referenceHash === null && plan.sources === undefined && plan.derive === undefined
+}
+
 export function loadPlan(root, operation) {
   check(uuid(operation), 'invalid-operation')
   const paths = ready(root)
@@ -206,9 +225,8 @@ export function loadPlan(root, operation) {
     hash(plan) === digest, 'plan-changed')
   checkBinding(plan.binding, paths.binding)
   validateExplore(plan)
-  check(!plan.appendTo || (plan.page && plan.effect === 'append-draft-frames'), 'plan-changed')
-  check(plan.reference !== null ? plan.blank === undefined && uuid(plan.reference) :
-    (plan.appendTo ? plan.blank === undefined : plan.blank === true) && plan.reference === null && plan.referenceId === null && plan.referenceHash === null,
+  check(plan.effect === (plan.appendTo ? 'append-draft-frames' : 'create-one-new-draft-page'), 'plan-changed')
+  check(validReferenceMode(plan),
   'plan-changed')
   const { index, reference, sources, readEvidenceHash, documentHash } = baselines(paths, plan)
   check(documentHash === plan.documentHash, 'document-mismatch')

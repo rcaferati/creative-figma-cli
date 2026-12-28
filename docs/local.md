@@ -12,7 +12,7 @@ The native helper requires macOS, Swift command line tools, an existing Accessib
 
 ## One-time setup
 
-1. After [installation](../README.md#install-and-run-the-guide), grant the app running the CLI access in **System Settings → Privacy & Security → Accessibility**. In Figma Desktop, leave **Plugins → Development → Hot reload plugin** off.
+1. After [installation](../README.md#install-and-draw), grant the app running the CLI access in **System Settings → Privacy & Security → Accessibility**. In Figma Desktop, leave **Plugins → Development → Hot reload plugin** off.
 2. For initial setup, open a uniquely named Design file in Figma’s main window. Run setup from a terminal with the file selected, Figma visible in the background and the Mac unlocked. Setup needs an unminimized window without an open menu or dialog.
 3. Run `creative-figma setup`, or `./bin/creative-figma setup` from a checkout. Setup discovers the selected title, creates missing bridge files and checks registration. If the bridge is missing, setup tries once to import its manifest automatically. An existing registration goes straight to the read-only connection check.
 4. Only the one-time import may bring Figma to the front. Let the helper finish. It tries to return to your previous app when safe. To skip the picker or [recover from an interrupted import](#manual-import-and-recovery), use `creative-figma setup --manual`.

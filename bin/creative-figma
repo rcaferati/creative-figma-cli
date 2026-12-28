@@ -12,7 +12,14 @@ import { guide, setupHint } from '../src/setup.mjs'
 
 try {
   const args = process.argv.slice(2)
-  if (args[0] === '--version' || args[0] === '-v') {
+  const checked = args.includes('--print') || args[0]==='check-print'
+    ? (await import('../src/print-cli.mjs')).preparePrint(args) : undefined
+  if (args[0] === 'preview') {
+    const {previewCommand} = await import('../src/cape-preview.mjs')
+    console.log(JSON.stringify(await previewCommand(args.slice(1))))
+  } else if (args[0] === 'check-print') {
+    console.log(JSON.stringify(checked))
+  } else if (args[0] === '--version' || args[0] === '-v') {
     check(args.length === 1, 'unexpected-options')
     console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version)
   } else if (args[0] === 'browser' || (args[0] === 'setup' && args.includes('--browser'))) {
@@ -36,17 +43,20 @@ try {
     console.log(JSON.stringify(await authCommand(home(), args.slice(1), confirmPolicy), null, 2))
   } else if (args[0] === 'approve' || args[0] === 'apply') {
     const { approveCommand, applyCommand } = await import('../src/approve.mjs')
-    const report = await (args[0] === 'approve' ? approveCommand : applyCommand)(args.slice(1))
-    console.log(JSON.stringify(guidedResult(report, args), null, 2))
+    const report = await (args[0] === 'approve' ? approveCommand : applyCommand)(args.slice(1),checked)
+    const result=guidedResult(report,args)
+    if(checked) result.printFidelity=checked.fidelity
+    console.log(JSON.stringify(result, null, 2))
   } else if (args[0] === 'resident') {
     const { residentCommand } = await import('../src/resident.mjs')
     console.log(JSON.stringify(await residentCommand(args.slice(1)), null, 2))
   } else if (['author', 'end-author', 'explore', 'review', 'revise', 'promote', 'status', 'history',
     'inspect', 'context', 'focus', 'reconcile'].includes(args[0])) {
     const { exploreCommand } = await import('../src/explore.mjs')
-    const report = await exploreCommand(args)
+    const report = await exploreCommand(args,checked)
     const policy = report.plan && report.digest ? proposalAuthorization(home(), report) : undefined
     const result = guidedResult(report, args, process.platform, policy)
+    if(checked) result.printFidelity=checked.fidelity
     console.log(JSON.stringify(result, null, args[0] === 'author' ? undefined : 2))
     if ((args[0] === 'reconcile' && !['verified', 'not-executed'].includes(report.status)) || report.status === 'superseded') process.exitCode = 2
   } else {
@@ -72,6 +82,8 @@ try {
       ...(details.reason === 'browser-font-unavailable' && { guidance: browserHints['browser-font-unavailable'] }),
       next: 'creative-figma inspect --operation ' + details.operation }))
   } else console.error(JSON.stringify({ error: errorCode, ...fontFields(error),
+    ...(error.localPreview && {preview:error.localPreview}),
+    ...(Number.isInteger(error.element)?{element:error.element,stage:'native-conversion',documentWrites:0}:{}),
     ...(errorCode === 'pairing-deferred' && { status:'deferred', queued:false, userActionRequired:false }),
     ...(['pair-start-interrupted','dispatch-interrupted','background-plugin-unconfirmed'].includes(errorCode) &&
       { pairing:errorCode === 'pair-start-interrupted' ? 'not-sent' : 'unconfirmed', queued:false, userActionRequired:false }),

@@ -1,0 +1,17 @@
+[
+  {
+    "family": "Inter",
+    "style": "Black",
+    "path": "fonts/inter-latin-wght-normal.woff2"
+  },
+  {
+    "family": "Inter",
+    "style": "Medium",
+    "path": "fonts/inter-latin-wght-normal.woff2"
+  },
+  {
+    "family": "IBM Plex Mono",
+    "style": "Medium",
+    "path": "fonts/ibm-plex-mono-latin-500-normal.woff2"
+  }
+]
