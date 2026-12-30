@@ -13,7 +13,7 @@ import { inspect } from '../src/journal.mjs'
 import { context } from '../src/context.mjs'
 import { focus } from '../src/focus.mjs'
 import { digest, paths, ready } from '../src/local.mjs'
-import { reuse } from '../src/socket.mjs'
+import { openSocket, reuse } from '../src/socket.mjs'
 import { once, uuid } from '../src/plan.mjs'
 import { previewPromotion } from '../src/promote.mjs'
 import { applyRevision, previewRevision } from '../src/revise.mjs'
@@ -34,10 +34,10 @@ async function write(send, { action, operation, grant }) {
 // before the writer (preflight and live recheck), then a fresh verifier.
 const writeTasks = [['complete'], ['complete'], ['authorize', 'captured', 'complete'], ['complete']]
 
-async function draft(t, { multi, derive, layout } = {}) {
+async function draft(t, { multi, derive, layout, documentHash } = {}) {
   const hooks = {}
   const tasks = new Map()
-  const ctx = await setup(t, { fetch(url, { headers }) {
+  const ctx = await setup(t, { documentHash, fetch(url, { headers }) {
     const path = new URL(url).pathname
     if (path === '/next') return hooks.poll?.()
     if (!path.startsWith('/task/')) return
@@ -137,6 +137,19 @@ async function residentFixture(t, run, idle = 15000, options) {
     controller.abort()
   }
 }
+
+test('a pre-upgrade explicit author cannot supply a desktop write preflight', async t => {
+  const d = await setup(t)
+  const session = randomUUID(), operation = randomUUID()
+  const stop = await openSocket(paths(d.root).socket+'.a', command => {
+    assert.equal(command.action,'preflight')
+    return {operation, action:'revise', digest:'a'.repeat(64), preflight:randomUUID(),
+      desktopReleased:true, verifiedAt:new Date().toISOString(), writeAuthority:false}
+  })
+  try {
+    await assert.rejects(sendAuthor(d.root,{session,action:'preflight',operation}),/resident-handoff-required/)
+  } finally { await stop() }
+})
 
 test('author preflight reports the exact proposal, has no write authority and leaves no journal entry', t =>
   attached(t, async d => {
@@ -670,7 +683,8 @@ test('keyed startup retains separate authorization, write and verification tasks
     assert.equal(d.tasks.size, writeTasks.length)
     assert.deepEqual(d.writes, [0.5])
     assert.deepEqual(d.clones, [])
-  }, { backgroundKey: 'Expected123', codeFromEditor() { assert.fail('unrequested prompt') } }))
+  }, { backgroundKey: 'Expected123', codeFromEditor() { assert.fail('unrequested prompt') } },
+  { documentHash:digest('Expected123') }))
 
 test('an idle reconnect retains the pairing and deadlines without retaining write authority', t =>
   attached(t, async d => {

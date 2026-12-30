@@ -1,19 +1,24 @@
+import { deadline, remaining } from './availability.mjs'
+import { revalidateRoute } from './pool.mjs'
+import { readdirSync } from 'node:fs'
+import { routeOwner, yieldReader, savedDocument, otherDocument } from './routing.mjs'
 // Desktop clients borrow a short attachment, never the owner's authority.
 // The paired plugin receives only typed operations, never a recipe or a path.
 import { randomUUID } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { check, backgroundBinding } from './commands.mjs'
-import { digest, paths, home } from './local.mjs'
+import { currentRoute, withRoute, digest, paths, home } from './local.mjs'
 import { reuse, reason } from './socket.mjs'
-import { read, uuid, preview } from './plan.mjs'
+import { read, uuid, preview, verifiedRead } from './plan.mjs'
 import { checkBinding } from './browser-home.mjs'
 import { browserRequest } from './browser-client.mjs'
 import { inspect } from './journal.mjs'
+import { interruptedAppend } from './append-hold.mjs'
 import { kinds } from './outcomes.mjs'
 import { start } from './resident.mjs'
 import { handoffCheck, sendAuthor, writerBuild } from './author.mjs'
-import { canAttemptPairing, waitForPairing } from './pair-readiness.mjs'
+import { canAttemptPairing, pairingBudget, waitForPairing } from './pair-readiness.mjs'
 import * as desktop from '../desktop/mac.mjs'
 
 const transient = new Set(['author-session-unavailable','bridge-disconnected','bridge-timeout',
@@ -70,7 +75,15 @@ export async function residentHealth(root, title, key) {
   try { info = await control(root, { action:'status' }) }
   catch (error) { if (error.code === 'ENOENT') return; throw error }
   if (!info) return
-  await match(root, info, title, key)
+  try { await match(root, info, title, key) }
+  catch (error) {
+    if (info.managed && !paths(root).binding && reason(error) === 'document-mismatch' && key) {
+      const plan = savedDocument(root,info.from)
+      if (plan.documentHash && plan.title !== title && plan.documentHash !== digest(key))
+        return otherDocument('resident')
+    }
+    throw error
+  }
   const ready = !info.attached && info.state === 'connected'
   return { local:'initialized', manifest:paths(root).manifest, ready, identityVerified:false,
     resident:info, desktop:{ ready, transport:'resident', ...(ready ? {} : {
@@ -95,7 +108,10 @@ async function handoff(root, info, title, key, runtime) {
   try {
     await match(root, info, title, key)
     hadProposal = handoffCheck(root, info.from)
-    const health = await waitForPairing(runtime.driver ?? desktop, { title, backgroundKey:key, signal:runtime.signal })
+    const driver = runtime.driver ?? desktop
+    driver.registration?.(root, true)
+    const budget = pairingBudget()
+    const health = await waitForPairing(driver, { title, backgroundKey:key, signal:runtime.signal }, undefined, budget)
     check(canAttemptPairing(health), health.reason || 'editor-not-ready')
     const { resident, from, attachments } = info
     if (!info.guardedHandoff) {
@@ -110,6 +126,7 @@ async function handoff(root, info, title, key, runtime) {
       check(live.attachments === attachments, 'author-busy')
     }
     runtime.signal?.throwIfAborted()
+    check(remaining(budget.end)>0,'pairing-deferred')
     const result = await control(root, info.guardedHandoff
       ? { action:'handoff', resident, from, title, fileHash:digest(key), attachments, hadProposal }
       : { action:'stop', resident })
@@ -137,9 +154,39 @@ async function select(root, info, next, title, key, path) {
   return result
 }
 
+// An older worker reports a count but no round IDs. Its read-only index
+// receipts bind each captured round to that exact worker. If the count
+// cannot be accounted for, leave the worker running.
+function checkLegacyWork(root, owner, fileHash) {
+  const ids = new Set([owner.from])
+  if (owner.rounds > 1) {
+    for (const id of readdirSync(join(root,'operations')).filter(uuid)) {
+      const {plan} = read(join(root,'operations',id,'plan.json'))
+      if (plan.documentHash !== fileHash) continue
+      const {record} = verifiedRead(root, plan.index, ['index'])
+      if (record.session === owner.resident && record.documentHash === fileHash) ids.add(id)
+    }
+  }
+  check(ids.size === owner.rounds, 'route-owner-busy')
+  for (const id of ids) {
+    handoffCheck(root, id, false)
+    check(inspect(root,id).status === 'verified', 'route-owner-busy')
+  }
+}
+
+// An older coordinator owns a fixed plugin entry until its last client
+// leaves. Do not retire a useful worker to start an incompatible writer.
+export function checkWriterRoute() {
+  const route = currentRoute()
+  check(!route || route.writerIdentity === true, 'resident-handoff-required')
+}
+
 export async function prepareDocument(root, input, request, runtime, retryRead = true) {
+  checkWriterRoute()
   const { backgroundKey } = runtime
-  const prior = await control(root, { action:'status' })
+  await yieldReader(root, input.title, backgroundKey, runtime, true)
+  const prior = await routeOwner(root, await control(root, { action:'status' }),
+    input.title, backgroundKey, runtime, control, match, checkLegacyWork)
   const from = randomUUID(), recipePath = resolve(input.recipe)
   if (reusable(prior, backgroundKey)) {
     await match(root, prior, input.title, backgroundKey)
@@ -163,6 +210,7 @@ export async function prepareDocument(root, input, request, runtime, retryRead =
       // persisting proposal or a browser attachment cannot be displaced.
       if (preparing || !retryRead || !lostConnection(error) || paths(root).binding) throw error
       await delay(300, undefined, {signal:runtime.signal})
+      await revalidateRoute(root,backgroundKey)
       const current = await control(root, {action:'status'})
       if (current && (current.resident !== prior.resident || current.from !== prior.from || current.attached)) throw error
       return prepareDocument(root, input, request, runtime, false)
@@ -181,6 +229,7 @@ export async function prepareDocument(root, input, request, runtime, retryRead =
 // Never wrap work in a retry. A lost attach reply may have created a handle.
 // Only a failed probe with no live owner can fall back to a keyed cold start.
 export async function withDocument(root, { title, from, backgroundKey, recipe, optional, requireCurrentWriter, pinned }, runtime, work) {
+  if (requireCurrentWriter) checkWriterRoute()
   const binding = backgroundBinding(backgroundKey)
   const job = { action:'start', from, managed:true, ...binding, ...(recipe && { recipePath:resolve(recipe) }) }
   let info
@@ -188,6 +237,14 @@ export async function withDocument(root, { title, from, backgroundKey, recipe, o
   catch (error) { if (optional && error.code === 'ENOENT') return; throw error }
   if (pinned) check(info?.resident === pinned.resident && info.from === pinned.from &&
     info.attachments === pinned.attachments, 'resident-mismatch')
+  if (!pinned && backgroundKey && ((!optional && from) || runtime.routeRead)) {
+    if (from && runtime.driver?.routeHealth && !paths(root).binding) {
+      const plan = savedDocument(root, from)
+      check(plan.title === title && (!plan.documentHash || plan.documentHash === digest(backgroundKey)), 'document-mismatch')
+      await yieldReader(root, title, backgroundKey, runtime, true)
+    }
+    info = await routeOwner(root, info, title, backgroundKey, runtime, control, match, checkLegacyWork)
+  }
   if (!info && optional) return
   if (from && info?.from !== from && reusable(info, backgroundKey)) {
     if (optional) return
@@ -235,6 +292,34 @@ export async function withDocument(root, { title, from, backgroundKey, recipe, o
   }
 }
 
+// After discovery has detached, a managed Desktop reader can supply the
+// missing membership evidence. It gets one typed read, never the recipe or
+// permit. Only the journal can decide whether that read was independent.
+async function observeAppendPage(root, runtime, command, report) {
+  const { backgroundKey:fileKey, driver = desktop, signal, number } = runtime
+  if (command.action !== 'reconcile' || !fileKey || signal?.aborted || !report?.appendPageId ||
+      report.operation !== command.operation || report.reason !== 'draft-checkpoint-missing') return report
+  const { operation, appendPageId } = report
+  try {
+    const { plan } = read(join(root, 'operations', operation, 'plan.json'))
+    if (plan.binding || paths(root).binding || plan.documentHash !== digest(fileKey) ||
+        plan.appendTo !== appendPageId || inspect(root, operation).appendPageId !== appendPageId) return report
+    const { run } = await import('./main.mjs')
+    const { start:readOnce } = await import('./session.mjs')
+    await run({ action:'read', target:{title:plan.title,fileKey}, once:true,
+      request:{kind:'children',target:appendPageId} }, { root, driver, number,
+      launch:job => readOnce(job, {root, driver, signal, number, autoReader:true}) })
+    const current = inspect(root, operation)
+    const { appendPageId:requested, ...result } = report
+    return { ...result, restriction:current.outcomes?.restriction ?? 'document', next:current.next,
+      ...(current.heldAppend && {heldAppend:current.heldAppend}),
+      ...(current.appendPageId && {appendPageId:current.appendPageId}) }
+  } catch {
+    // An unavailable reader cannot clear a hold or hide the original error.
+    return report
+  }
+}
+
 export async function observeDocument(root, target, runtime, command) {
   let attempted = false
   const observe = () => withDocument(root, { ...target, backgroundKey:runtime.backgroundKey }, runtime,
@@ -242,7 +327,7 @@ export async function observeDocument(root, target, runtime, command) {
       attempted = true
       return sendAuthor(root, { ...command, session })
     })
-  try { return await observe() }
+  try { return await observeAppendPage(root, runtime, command, await observe()) }
   catch (error) {
     // Only a known read may be repeated after a transport loss. Do not
     // replay a launch, a local proposal, a changed view or a document refusal.
@@ -250,6 +335,7 @@ export async function observeDocument(root, target, runtime, command) {
       !['review','verify','observe'].includes(command.action) ||
       !lostConnection(error)) throw error
     await delay(300, undefined, {signal:runtime.signal})
+    await revalidateRoute(root,runtime.backgroundKey)
     return observe()
   }
 }
@@ -260,12 +346,26 @@ export async function recoverWrite(root, operation, runtime, error) {
   const row = inspect(root, operation)
   const code = row.interruption?.reason ?? disconnect(error)
   const { browserBinding, authorSession } = runtime
-  if (!row.issued || (!row.permitReturned && !transient.has(code)) || (!runtime.backgroundKey && !authorSession && !browserBinding) ||
+  if (!row.issued || (!runtime.backgroundKey && !authorSession && !browserBinding) ||
       runtime.signal?.aborted || row.status === 'damaged' || row.supersededBy) throw error
+  if (!row.permitReturned && !transient.has(code)) {
+    // A partial recipe can have a runtime error with a healthy transport.
+    // Only reconcile a newly interrupted, keyed Desktop append here.
+    if (row.action !== 'explore' || row.acknowledged || row.latestAttempt || authorSession ||
+        browserBinding || !runtime.backgroundKey) throw error
+    const dir = join(root, 'operations', operation)
+    const {plan} = read(join(dir, 'plan.json'))
+    if (plan.documentHash !== digest(runtime.backgroundKey) ||
+        !interruptedAppend(plan, read(join(dir, 'issued.json')), row.interruption)) throw error
+  }
   // Recovery has no recipe, grant or write callback. A disconnected client
   // may have missed a completed write. Preserve its original binding and
   // use a fresh observer even when there is already a successful receipt.
   const target = targetFor(root, operation)
+  // The write may outlast its original startup budget. The independent
+  // observer has its own bounded wait, shared across both status checks.
+  const route = currentRoute()
+  const observer = route && {...route,deadline:deadline()}
   const request = {action:'reconcile', operation}
   async function recheck() {
     checkBinding(paths(root).binding, browserBinding)
@@ -288,7 +388,10 @@ export async function recoverWrite(root, operation, runtime, error) {
     try {
       const current = inspect(root, operation)
       if (!current.issued || current.status === 'damaged' || current.supersededBy) break
-      const result = await recheck()
+      const result = observer ? await withRoute(observer,async ()=>{
+        if (runtime.backgroundKey) await revalidateRoute(root,runtime.backgroundKey)
+        return recheck()
+      }) : await recheck()
       if (['verified', 'not-executed'].includes(result.status) && result.operation === operation) {
         return { ...result, recovery:{mode:'read-only', replayed:false} }
       }

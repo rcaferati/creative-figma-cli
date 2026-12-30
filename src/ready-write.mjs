@@ -1,3 +1,4 @@
+import { revalidateRoute } from './pool.mjs'
 import { writeTimeout } from './task-budget.mjs'
 import { resolve, join } from 'node:path'
 import { backgroundBinding, check } from './commands.mjs'
@@ -41,7 +42,7 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
   current()
   // Check before starting a new pairing or asking for authority. The writer
   // checks again after authorization, immediately before spending the proposal.
-  checkDesktopWrites(root, ctx.plan)
+  checkDesktopWrites(root, ctx.plan, backgroundKey)
   let prompted = false
   async function request(receipt, cancelled) {
     current()
@@ -89,7 +90,7 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
       if (!row.permitReturned && !(row.issued && row.interruption?.reason === 'bridge-timeout')) throw error
     }
     try {
-      return await recoverWrite(root, operation, { signal:runtime.signal, driver:runtime.driver,
+      return await recoverWrite(root, operation, { signal:runtime.signal, driver:runtime.driver, number:runtime.number,
         launchResident:runtime.launchResident, backgroundKey:paired || backgroundKey,
         browserBinding:browser?.binding, authorSession:session }, error)
     } catch (failure) {
@@ -107,7 +108,7 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
   }
   if (paired || (!session && !browser && (runtime.driver === desktop || runtime.launchResident))) {
     const target = { title:ctx.plan.title, from:ctx.plan.parentOperation ?? operation, backgroundKey:paired || backgroundKey, recipe,
-      requireCurrentWriter: action === 'revise' || action === 'promote' }
+      requireCurrentWriter:true }
     let submitted = false, failedRead
     async function verifiedWrite(handle) {
       check(!submitted && !prompted, 'operation-not-prepared')
@@ -124,8 +125,9 @@ export async function runReadyWrite(root, { operation, recipe, session, backgrou
         // Only a lost read before the first authorization can start over.
         // The new attachment must verify the same proposal from scratch.
         if (error !== failedRead || submitted || prompted || !backgroundKey || !lostConnection(error)) throw error
+        await revalidateRoute(root,backgroundKey)
         current()
-        checkDesktopWrites(root, ctx.plan)
+        checkDesktopWrites(root, ctx.plan, backgroundKey)
         return await withDocument(root, target, runtime, verifiedWrite)
       }
     } catch (error) {

@@ -16,6 +16,7 @@ import { comparisonHTML, expectedRevision } from './layout-report.mjs'
 import { compareScope, protectedInk } from './verify-copy.mjs'
 import { reviewedSnapshot, compare, compareObservation, documentViews, loadSample, restore, referenceFile, validView, verifiedWriterView, viewChanges } from './revision-evidence.mjs'
 import { diagnosticFields } from './one-shot.mjs'
+import { appendHold } from './append-hold.mjs'
 import { observedResult } from './observed-append.mjs'
 import { proof as browserProof } from './browser-proof.mjs'
 import { sameDestination, checkAppend, destinationFrames } from './destination.mjs'
@@ -30,6 +31,7 @@ import { nonExecution, validateRefusal } from './non-execution.mjs'
 const hash = data => digest(JSON.stringify(data))
 const stat = path => lstatSync(path, { throwIfNoEntry: false })
 const node = id => typeof id === 'string' && /^\d+:\d+$/.test(id)
+const fileHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 const stamp = value => typeof value === 'string' && new Date(value).toISOString() === value
 const later = (a, b) => (a.at ?? '').localeCompare(b.at ?? '')
 const valid = condition => check(condition, 'invalid-journal')
@@ -42,6 +44,7 @@ const reasons = new Set(`
   authorization-expired authorization-changed authorization-busy invalid-authorization outside-authorization-scope manual-approval-required
   bridge-timeout bridge-disconnected bridge-busy bridge-changed bridge-not-idle
   desktop-context-lost desktop-timeout desktop-check-timeout desktop-closed
+  route-owner-busy route-owner-unavailable route-view-busy route-unavailable route-editor-unavailable route-target-unconfirmed route-restore-unconfirmed other-desktop editor-off-space accessibility-incomplete
   document-mismatch context-changed dispatch-interrupted pair-start-interrupted editor-not-ready menu-busy
   browser-disconnected browser-context-changed browser-target-required browser-duplicate-tab
   browser-api-unavailable browser-editor-active browser-file-missing browser-sign-in-required
@@ -68,6 +71,7 @@ const reasons = new Set(`
   confirmation-mismatch pending-promotion invalid-promotion-history record-readback-failed
   destination-stamp-mismatch invalid-placement invalid-text-width invalid-view unexpected-ink-bounds
   target-exceeds-frame unsupported-before-render invalid-review review-changed invalid-reference
+  bridge-home-mismatch bridge-registration-ambiguous bridge-registration-unverified
   invalid-task wrong-frame unsafe-text plan-changed bridge-registration-required init-required
   unsafe-bridge-file unsafe-private-directory unsafe-private-file different-manifest different-plugin
   desktop-busy desktop-check-busy desktop-check-limit desktop-check-cancelled
@@ -398,6 +402,10 @@ function guidance(row) {
       reason === 'render-difference' ? 'Independent pixels disagree.' : 'Required visual evidence is unavailable.'
     return why + ' Check the evidence and reconcile read-only. Never replay the write.'
   }
+  if (row.appendPageId) return 'Read page ' + row.appendPageId +
+    ' with --scope children in the original document, then inspect again. Keep the document on hold if unresolved. Never replay the append.'
+  if (row.heldAppend) return 'Incomplete append. Keep page ' + row.heldAppend.pageId +
+    ' on hold. Use a fresh index for unrelated source-free work in this file. You can revise or promote that verified work outside the held page. Never replay the append or redirect the user to another file.'
   if (row.restriction === 'affected-designs') {
     if (row.action === 'explore' && row.disputedBounds === 0) return 'Archived measurements now agree. Reconcile read-only to confirm the current draft. Never repeat creation.'
     if (row.action === 'explore') return 'Two observations isolate painted bounds on the derived page. Keep that draft and its inputs on hold. Reconcile read-only. Never repeat creation.'
@@ -476,11 +484,13 @@ function inspectEntry({ dir, operation, action }, target) {
     Number.isSafeInteger(issued.deadline) && (!Object.hasOwn(issued, 'checkpoint') ||
       (action === 'explore' || (plan.binding && action === 'promote')) && uuid(issued.checkpoint)))
   const ack = get(receipt)
+  let pinnedRoots
   if (issued && action === 'explore' && plan.appendTo) {
     valid(/^[a-f0-9]{64}$/.test(issued.appendHash))
     if (issued.siblingHash !== undefined || entries.has('siblings.json')) {
       const { roots, trees } = JSON.parse(checkFile(dir, 'siblings.json', issued.siblingHash))
       valid(hash({ roots, trees }) === issued.appendHash)
+      pinnedRoots = roots
     }
   }
   if (issued?.referenceInkHash !== undefined) {
@@ -565,6 +575,10 @@ function inspectEntry({ dir, operation, action }, target) {
     summary.rendering = failedRecheck(summary) ? 'recheck-failed' : proof.rendering
   }
   const last = attempts.findLast(event => !unavailableRead(event)) ?? interruption
+  if (pinnedRoots && !proof && !ack && !recovered && !stopped && !plan.binding &&
+      !['refusal.json','absence.json','browser-proof.json','writer-view.json'].some(file => entries.has(file))) {
+    Object.assign(summary, appendHold(dirname(dirname(dir)), plan, pinnedRoots, issued, interruption, attempts, target))
+  }
   if (!proof && last?.inkReview) {
     valid(issued && ack && last.at >= issued.at && (!interruption || last.at >= interruption.at))
     const evidence = inspectInkReview(dir, plan, issued, ack, last.inkReview)
@@ -580,7 +594,9 @@ function inspectEntry({ dir, operation, action }, target) {
     valid(issued && ack && last.status === 'promoted-unverified' &&
       (!interruption || last.at >= interruption.at))
     const scope = capture(privateDir(join(dir, 'before')), issued.before, plan)
-    const { copies } = renderProof(dir, plan, ack, scope, last.renderCheck, null)
+    // A historical dispute is never cleared by a new rendering proof.
+    // Only fresh, independently observed success can supersede it.
+    const { copies } = renderProof(dir, plan, ack, scope, last.renderCheck, null, false)
     valid(copies.some(c => c.renderEvidence?.classification === 'mismatch'))
     summary.execution = 'confirmed'
     if (unavailableRead(latestAttempt)) {
@@ -918,14 +934,21 @@ function checkPriorWrite(entry, entries, target) {
     if (verifiedEntries.size >= 256) verifiedEntries.delete(verifiedEntries.keys().next().value)
     verifiedEntries.set(key, trace)
   }
-  check(row.issued && (row.status === 'not-executed' || (row.status === 'verified' && !needsAttention(row)) ||
-    (row.restriction === 'affected-designs' && row.independent === true)), 'write-unresolved')
+  if (row.issued && (row.status === 'not-executed' || (row.status === 'verified' && !needsAttention(row)) ||
+    (row.restriction === 'affected-designs' && row.independent === true))) return
+  // This is a different operation from the proposal being checked. Don't
+  // attribute the earlier permit or interruption to the new request.
+  const error = new Error('write-unresolved')
+  error.blocker = { operation:row.operation, restriction:row.outcomes?.restriction ?? 'document',
+    ...(row.heldAppend && {heldAppend:row.heldAppend}),
+    ...(row.appendPageId && {appendPageId:row.appendPageId}) }
+  throw error
 }
 
 // A managed worker can disappear after issuing a permit. Reconstruct the
 // same-file barrier for a later writer, even when it targets another round.
 // Legacy receipts have no file-key evidence. Never infer it from a title.
-export function checkDesktopWrites(root, target) {
+export function checkDesktopWrites(root, target, backgroundKey) {
   if (target.binding) return
   const parents = new Map()
   function fileOf(plan) {
@@ -943,9 +966,11 @@ export function checkDesktopWrites(root, target) {
     check(parent.digest === plan.parentDigest, 'write-unresolved')
     return parent.plan.documentHash
   }
-  const documentHash = fileOf(target)
-  if (documentHash === undefined) return
-  check(/^[a-f0-9]{64}$/.test(documentHash), 'document-mismatch')
+  // A key from the transport may confirm the original capture, never
+  // substitute for it. Unkeyed targets cannot prove independence.
+  const pinned = fileOf(target)
+  const live = backgroundKey === undefined ? undefined : digest(backgroundKey)
+  check(pinned === undefined || (fileHash(pinned) && (live === undefined || pinned === live)), 'document-mismatch')
   const entries = catalog(root)
   for (const entry of entries.values()) {
     check(entry.action, 'write-unresolved')
@@ -955,10 +980,13 @@ export function checkDesktopWrites(root, target) {
     const { plan, digest } = read(join(dir, 'plan.json'))
     check(plan.operation === entry.operation && plan.action === entry.action &&
       hash(plan) === digest, 'write-unresolved')
-    if (plan.binding || fileOf(plan) !== documentHash) continue
+    if (plan.binding) continue
+    const prior = fileOf(plan)
+    if (prior === undefined || (pinned !== undefined && prior !== pinned)) continue
     check(issued, 'write-unresolved')
-    checkPriorWrite(entry, entries, target)
+    checkPriorWrite(entry, entries, pinned === undefined ? undefined : target)
   }
+  check(live === undefined || pinned === live, 'document-mismatch')
 }
 
 // Only for connection lifetime. A fresh review can describe the same work.

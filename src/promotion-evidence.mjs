@@ -101,7 +101,7 @@ export function placement(frames, picks) {
   })
 }
 
-export function comparePromotion(ctx, before, after, { reportMismatch = false } = {}) {
+export function comparePromotion(ctx, before, after, { reportMismatch = false, translatedInk = true } = {}) {
   const { plan } = ctx
   const { destination: prior, ...beforeScope } = before.scope
   const { destination: dest, ...afterScope } = after.scope
@@ -141,7 +141,7 @@ export function comparePromotion(ctx, before, after, { reportMismatch = false } 
     const j = ctx.request.frameIds.indexOf(pick.source)
     const source = before.data.frames[j]
     const png = result.pngs[k]
-    const { mapping, rounded, pixels, paintReview } = verifyRenderedCopy(source, frame, pick, before.pngs[j], png, { reportMismatch })
+    const { mapping, rounded, pixels, paintReview } = verifyRenderedCopy(source, frame, pick, before.pngs[j], png, { reportMismatch, translatedInk })
     // At the same placement the approved tree is also an independent anchor.
     if (sinceApproval.length && source.layers[0].x === pick.x && source.layers[0].y === pick.y) {
       verifyRenderedCopy(ctx.approved.data.frames[j], frame, pick, ctx.approved.pngs[j], png, { reportMismatch })
@@ -205,7 +205,7 @@ export function confirmPair(first, second) {
 // A failure code alone is never enough to narrow a write hold. Rebuild the
 // actual comparison from the pinned baseline and both independent captures.
 // Receipts point only to private child directories, never absolute paths.
-export function renderProof(dir, plan, ack, scope, pair, baseline) {
+export function renderProof(dir, plan, ack, scope, pair, baseline, translatedInk = true) {
   const valid = value => check(value, 'invalid-render-evidence')
   valid(plan.action === 'promote' && Array.isArray(pair) && pair.length === 2 &&
     pair[0].receipt !== pair[1].receipt && scope.parentOperation === plan.parentOperation)
@@ -227,7 +227,7 @@ export function renderProof(dir, plan, ack, scope, pair, baseline) {
     // View changes between observations are checked separately by the
     // normal reader. No other differences between observations are allowed.
     const proof = compareObservation(ctx, before, after, baseline,
-      (a, b) => comparePromotion(ctx, a, b, { reportMismatch: true }))
+      (a, b) => comparePromotion(ctx, a, b, { reportMismatch: true, translatedInk }))
     valid(needsConfirmation(proof))
     witness(dir, plan, ack, proof)
     const current = { changes: proof, after }

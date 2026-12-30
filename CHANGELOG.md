@@ -1,5 +1,14 @@
 # Creative Figma CLI changes
 
+## 0.2.2
+
+- **Keep projects separate.** On macOS, keyed Desktop commands find the registered bridge across workspaces. Each document can keep its own reader or author. A new writer rejects conflicting file keys before pairing. Existing approvals and operation records stay in their original private home.
+- **Protect interrupted work.** A new proposal cannot evade a pending write by changing how it connects. When independent evidence identifies the affected page and confirms its membership, unrelated work can continue on another existing page in the same file. The incomplete append stays protected. Missing or contradictory evidence keeps the broader hold. [Recovery instructions](docs/recovery.md) use the correct keyed read.
+- **Keep editing verified work.** After an interrupted append, you can revise a separate, verified drawing or promote its original or revised frames to another unaffected page. The CLI checks the saved review, component dependencies and destination without repeating the interrupted write.
+- **Respect the current view.** Before a temporary tab change, Desktop checks whether an inactive editor is covered and whether the requested title conflicts with a known key. The helper checks restoration on failure and stops navigating if it loses coverage. A cold launch on another macOS Space waits for a reachable editor within the availability window.
+- **Keep working connections available.** Detaching a session can complete while another command waits. Expired handoffs preserve the current reader. Cold helper startup observes the same deadline, and a confirmed tab restoration survives cancellation.
+- **Verify translated copies.** Native promotions can account for bounded raster differences along translated edges after editable layers, geometry and placement match. Reports preserve the measured differences.
+
 ## 0.2.1
 
 - **Bundled CAPE Render 0.1.1.** Local previews and drawing proposals reuse the same background engine as standalone renders on macOS. Each drawing keeps its own evaluation and context.

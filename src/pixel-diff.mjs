@@ -214,8 +214,165 @@ export function pixelDiffRegions(before, after, regions) {
 
 // Only native promotions opt in, after the layer and placement proof. Keep
 // the exact counts even when a translated copy passes with edge variation.
-export function copyPixelDiff(before, after, frame, translated) {
-  return compare(before, after, [{ x: 0, y: 0, width: frame.width, height: frame.height }], translated === true)
+export function copyPixelDiff(before, after, frame, translated, verifiedCopy) {
+  const region = { x: 0, y: 0, width: frame.width, height: frame.height }
+  const ink = translated === true && verifiedCopy && roundedInk(frame, verifiedCopy)
+  return compare(before, after, [region], ink ? { ink } : translated === true)
+}
+
+// Native vector paths use absolute M/L commands for straight segments.
+// Never approximate a curve with its chord. Project the segment into both
+// frames using the two independent bounding origins of an unrotated path.
+function strokeSegments(node, other, start, end, budget) {
+  if (node.type !== 'VECTOR' || node.strokeAlign !== 'CENTER' ||
+      !(node.strokeWeight > 0 && node.strokeWeight <= 4) || node.dashPattern?.length ||
+      node.strokes?.length !== 1 || node.strokes[0].type !== 'SOLID' || !node.strokes[0].visible ||
+      !(node.strokes[0].opacity > 0) || node.fills?.length || node.vectorPaths.length !== 1) return
+  const a = node.absoluteBoundingBox, b = other.absoluteBoundingBox
+  if (!a || !b || a.width !== node.width || b.width !== node.width ||
+      a.height !== node.height || b.height !== node.height) return
+  const data = node.vectorPaths[0].data
+  if (typeof data !== 'string' || data.length > 65536) return
+  const coords = data.trim().split(/\s+/), lines = []
+  let last, first
+  for (let k = 0; k < coords.length;) {
+    const op = coords[k++]
+    if (op === 'C') {
+      // Skip the two control points. The curve's end can start a line,
+      // but no segment is ever drawn between the ends of the curve.
+      if (!last || k+6 > coords.length || !coords.slice(k,k+6).map(Number).every(Number.isFinite)) return
+      last = [Number(coords[k+4]),Number(coords[k+5])]
+      k += 6
+      continue
+    }
+    if (op !== 'M' && op !== 'L' && op !== 'Z') return
+    const next = op === 'Z' ? first : [Number(coords[k++]),Number(coords[k++])]
+    if (!next?.every(Number.isFinite) || next[0] < 0 || next[0] > node.width ||
+        next[1] < 0 || next[1] > node.height) return
+    if (op === 'M') first = next
+    else {
+      if (!last || lines.length >= budget) return
+      const dx = next[0] - last[0], dy = next[1] - last[1]
+      const length = Math.hypot(dx,dy)
+      if (length > 0) lines.push({ x:last[0], y:last[1], dx:dx/length, dy:dy/length, length })
+    }
+    last = next
+  }
+  if (lines.length) return { lines, radius:node.strokeWeight/2,
+    ax:a.x-start.x, ay:a.y-start.y, bx:b.x-end.x, by:b.y-end.y }
+}
+
+function onStroke(stroke, x, y, crossing) {
+  if (!stroke) return false
+  const { lines, radius, ax, ay, bx, by } = stroke
+  return lines.find(line => {
+    if (crossing && Math.abs(line.dx*crossing.dy - line.dy*crossing.dx) < 0.5) return false
+    function crosses(u,v) {
+      const along = u*line.dx + v*line.dy
+      const across = Math.abs(u*line.dy - v*line.dx)
+      const halo = crossing ? Math.SQRT2 : 0
+      return along >= -halo && along <= line.length + halo && Math.abs(across-radius) <= Math.SQRT1_2 + halo
+    }
+    const u = x + 0.5 - line.x, v = y + 0.5 - line.y
+    return crosses(u-ax,v-ay) && crosses(u-bx,v-by)
+  })
+}
+
+// Native copies can move from a coarse float32 grid to a finer one. The
+// complete editable tree and both sets of computed bounds must have passed
+// before calling this. Only visible descendants with demonstrably rounded
+// paint can explain raster differences, and only inside BOTH ink boxes.
+function roundedInk(source, copy) {
+  const start = source.layers[0], end = copy.layers[0]
+  const axes = [['x', 'width'], ['y', 'height']].filter(([k]) =>
+    start[k] !== end[k] && Math.max(Math.abs(start[k]), Math.abs(end[k])) >= 4096)
+  if (!axes.length) return
+  const visible = new Set([start.id])
+  const boxes = []
+  const unrotated = new Set([start.id])
+  let budget = 4096
+  for (let i = 1; i < source.layers.length; i++) {
+    const node = source.layers[i]
+    if (!visible.has(node.parentId) || !node.visible || !(node.opacity > 0) || node.isMask) continue
+    visible.add(node.id)
+    const m = node.relativeTransform
+    if (unrotated.has(node.parentId) && m?.[0]?.[0] === 1 && m[1]?.[1] === 1 &&
+        !m[0][1] && !m[1][0]) unrotated.add(node.id)
+    if (!['VECTOR','TEXT','RECTANGLE','ELLIPSE','LINE'].includes(node.type) ||
+        node.effects?.length !== 0 || (node.type === 'VECTOR' && !node.vectorPaths?.length) ||
+        ![node.fills, node.strokes].some(paints =>
+          Array.isArray(paints) && paints.some(f => f.type === 'SOLID' && f.visible && f.opacity > 0))) continue
+    const a = node.absoluteRenderBounds, b = copy.layers[i].absoluteRenderBounds
+    if (!a || !b || a.width * a.height > source.width * source.height / 2) continue
+    const drift = axes.some(([k, size]) => {
+      const offset = (a[k] - start[k]) - (b[k] - end[k])
+      const distance = Math.max(Math.abs(offset), Math.abs(offset + a[size] - b[size]))
+      return distance > 0 && distance <= 1 / 256
+    })
+    if (!drift) continue
+    const x = a.x - start.x, y = a.y - start.y, u = b.x - end.x, v = b.y - end.y
+    const stroke = budget > 0 && unrotated.has(node.id) &&
+      strokeSegments(node, copy.layers[i], start, end, budget)
+    if (stroke) budget -= stroke.lines.length
+    const wash = node.type === 'RECTANGLE' && unrotated.has(node.id) && node.cornerRadius === 0 &&
+      !node.strokes?.length && node.fills?.length === 1 && node.fills[0].opacity === 1 &&
+      node.fills[0].blendMode === 'NORMAL' && ['NORMAL','PASS_THROUGH'].includes(node.blendMode) &&
+      node.opacity >= 0.5 && node.opacity <= 0.8
+    boxes.push({ stroke, vector:node.type === 'VECTOR', transmission:wash && 1-node.opacity,
+      left:Math.max(x,u), top:Math.max(y,v),
+      right:Math.min(x + a.width,u + b.width), bottom:Math.min(y + a.height,v + b.height) })
+  }
+  if (boxes.length) return boxes
+}
+
+// A line may cover adjacent samples. Require contrast in both exports
+// and independent geometric support for intersections and dimmed edges.
+function thinEdge(a, b, x, y, i, j, boxes) {
+  if (alpha(a,i) !== 255 || alpha(b,j) !== 255 || !x || !y || x+1 >= a.width || y+1 >= a.height) return
+  const delta = [0,1,2].map(k => Math.abs(a.pixels[i+k] - b.pixels[j+k]))
+  const peak = Math.max(...delta)
+  let adjacent = 0, contrast = 0, supported = false, paired = false, mask = 0
+  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    if (!dx && !dy) continue
+    const p = i + dy*a.stride + dx*a.channels, q = j + dy*b.stride + dx*b.channels
+    if (alpha(a,p) !== 255 || alpha(b,q) !== 255) continue
+    const edge = delta.map((_,k) => Math.min(Math.abs(a.pixels[i+k] - a.pixels[p+k]),
+      Math.abs(b.pixels[j+k] - b.pixels[q+k])))
+    const strength = Math.max(...edge.map((v,k) => delta[k] ? v : 0))
+    const channels = edge.every((d,k) => d >= delta[k])
+    if (delta.some((_,k) => a.pixels[p+k] !== b.pixels[q+k])) {
+      if (++adjacent > 6) return
+      if (channels && strength >= Math.max(24,1.5*peak)) paired = true
+      mask |= 1 << ((dy+1)*3 + dx+1)
+    } else {
+      contrast = Math.max(contrast, strength)
+      if (channels) supported = true
+    }
+  }
+  // The four possible 2x2 squares containing the centre of a 3x3 grid.
+  const dense = adjacent > 4 || [0b000001011,0b000100110,0b011001000,0b110100000]
+    .some(bits => (mask & bits) === bits)
+  const local = boxes.filter(r => x+1 > r.left && x < r.right && y+1 > r.top && y < r.bottom)
+  if (!local.length) return
+  const path = local.find(r => onStroke(r.stroke,x,y))
+  if (adjacent > 2 && !path) return
+  if (dense) {
+    // Intersections must have a second, nonparallel segment on the
+    // same pixel or its one-pixel halo, in both registered frames.
+    const first = onStroke(path.stroke,x,y)
+    if (!boxes.some(r => r.stroke && r !== path && onStroke(r.stroke,x,y,first))) return
+  }
+  if (!supported || contrast < Math.max(24,1.5*peak)) {
+    // A translucent wash attenuates both contrast and raster differences.
+    // It must lie above the shifted vector and cover the full sample halo.
+    const dimmed = supported && peak <= 8 && local.some((r,k) =>
+      r.transmission && x-1 >= r.left && x+2 <= r.right && y-1 >= r.top && y+2 <= r.bottom &&
+      peak <= 24*r.transmission && contrast >= Math.max(12*r.transmission,1.25*peak) &&
+      local.slice(0,k).some(prior => prior.vector))
+    // On a proven stroke, both ends of the same contrast pair can shift.
+    if (!dimmed && !(path && paired && contrast > 0)) return
+  }
+  return { path:!!path, diagonal:adjacent > 2 }
 }
 
 const alpha = (image, i) => image.channels === 4 ? image.pixels[i + 3] : 255
@@ -271,6 +428,10 @@ function compare(before, after, regions, translated) {
 function counter(a, cells, translated) {
   const totalPixels = a.width * a.height
   const pixelLimit = Math.min(64, Math.floor(totalPixels / 100000))
+  const ink = translated?.ink
+  const traceLimit = ink ? Math.min(512, Math.floor(totalPixels / 4096)) : 0
+  const strokeLimit = Math.min(2048, Math.floor(totalPixels / 1024))
+  let trace = traceLimit > 0, coverage = 0, pathPixels = 0, pathCoverage = 0, diagonal = false
   const points = []
   let maxChannelDelta = 0
   let changedPixels = 0, outsidePixels = 0
@@ -287,6 +448,19 @@ function counter(a, cells, translated) {
         maxChannelDelta = Math.max(maxChannelDelta, Math.abs(a.pixels[i] - b.pixels[j]),
           Math.abs(a.pixels[i + 1] - b.pixels[j + 1]), Math.abs(a.pixels[i + 2] - b.pixels[j + 2]),
           Math.abs(alpha(a, i) - alpha(b, j)))
+        if (trace) {
+          const amount = Math.max(Math.abs(a.pixels[i] - b.pixels[j]), Math.abs(a.pixels[i+1] - b.pixels[j+1]),
+            Math.abs(a.pixels[i+2] - b.pixels[j+2]))
+          coverage += amount
+          const edge = changedPixels <= strokeLimit && maxChannelDelta <= 32 && coverage <= totalPixels / 64 &&
+            thinEdge(a,b,col,row,i,j,ink)
+          if (edge?.path) { pathPixels++; pathCoverage += amount }
+          if (edge?.diagonal) diagonal = true
+          // Each extra sample must lie on a proven segment. Unexplained
+          // differences cannot borrow a longer line's allowance.
+          trace = !!edge &&
+            changedPixels - pathPixels <= traceLimit && coverage - pathCoverage <= totalPixels / 256
+        }
         if (changedPixels <= pixelLimit) points.push({ x:col, y:row, edge:edgeSample(a,b,{ x:col, y:row, i,j }) })
       }
       // Scan the union in x order. Never authorize the gap between two
@@ -309,8 +483,14 @@ function counter(a, cells, translated) {
       // neighbourhood may contain a changed point and at most one partner.
       const bounded = translated && !outsidePixels && changedPixels <= pixelLimit && maxChannelDelta <= 16 &&
         points.every(p => p.edge) && isolated(points)
-      result.renderEvidence = { classification: bounded ? 'bounded-edge' : 'mismatch',
-        changedPixels, totalPixels, maxChannelDelta, pixelLimit }
+      // Preserve the original proof and its receipt format whenever it passes.
+      const extended = diagonal || changedPixels > traceLimit || coverage > totalPixels / 256
+      result.renderEvidence = !bounded && trace && !outsidePixels
+        ? { classification:'bounded-edge', method:extended ? 'translated-stroke' : 'translated-ink',
+          changedPixels, totalPixels, maxChannelDelta, pixelLimit:extended ? strokeLimit : traceLimit, coverage,
+          ...(extended && { pathPixels, pathCoverage }) }
+        : { classification: bounded ? 'bounded-edge' : 'mismatch',
+          changedPixels, totalPixels, maxChannelDelta, pixelLimit }
     }
     return result
   }

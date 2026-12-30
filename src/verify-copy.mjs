@@ -194,7 +194,7 @@ export function protectedInk(original, observed, before, after, reason, picks) {
   } catch { throw new Error(reason) }
 }
 
-export function verifyRenderedCopy(source, copy, pick, beforePNG, afterPNG, { reportMismatch = false } = {}) {
+export function verifyRenderedCopy(source, copy, pick, beforePNG, afterPNG, { reportMismatch = false, translatedInk = true } = {}) {
   const rounded = []
   const original = source.layers[0]
   let compared = copy
@@ -222,7 +222,7 @@ export function verifyRenderedCopy(source, copy, pick, beforePNG, afterPNG, { re
     } })
   const moved = Number.isFinite(original.x) && Number.isFinite(original.y) &&
     (original.x !== pick.x || original.y !== pick.y)
-  const pixels = copyPixelDiff(beforePNG, afterPNG, source, moved)
+  const pixels = copyPixelDiff(beforePNG, afterPNG, source, moved, translatedInk ? copy : undefined)
   check(!pixels.changedPixels || pixels.renderEvidence.classification === 'bounded-edge' ||
     reportMismatch === true, 'copy-pixels-mismatch')
   return { mapping, rounded, pixels, ...(paintReview && { paintReview }) }

@@ -177,6 +177,15 @@ function withPrivateFile(path, reason, max, read) {
 // Retain hashes and directory membership, never file contents or write authority.
 let recording
 const listing = path => JSON.stringify(readdirSync(path).sort())
+// Identifying a resident must not read the staged recipe or its private payload.
+export function privateStartsWith(path, prefix, reason) {
+  const bytes = Buffer.from(prefix)
+  return withPrivateFile(path, reason, Infinity, fd => {
+    const header = Buffer.alloc(bytes.length)
+    return readSync(fd, header, 0, header.length, 0) === header.length && bytes.equals(header)
+  })
+}
+
 export function readPrivate(path, reason = 'unsafe-private-file', max = Infinity) {
   const data = withPrivateFile(path, reason, max, readFileSync)
   if (recording) {

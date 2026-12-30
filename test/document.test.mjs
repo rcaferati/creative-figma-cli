@@ -5,13 +5,14 @@ import { once } from 'node:events'
 import { Socket } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { basename, join } from 'node:path'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { setup } from './support/drawing.mjs'
 import { editableFrames } from './support/editable.mjs'
 import { prepareExplore } from '../src/explore.mjs'
 import { sendAuthor, startAuthor } from '../src/author.mjs'
 import { observeDocument, recoverWrite, targetFor } from '../src/document.mjs'
-import { paths } from '../src/local.mjs'
+import { digest, paths } from '../src/local.mjs'
+import { deadline } from '../src/availability.mjs'
 import { openSocket, reuse } from '../src/socket.mjs'
 import { runReadyWrite } from '../src/ready-write.mjs'
 import { inspect } from '../src/journal.mjs'
@@ -66,6 +67,15 @@ async function fixture(t, work, options = {}) {
     if (info && !info.attached) await control({ action:'stop', resident:info.resident })
   }
 }
+
+test('a direct resident refuses a contradictory key before observing the baseline', t =>
+  fixture(t, async d => {
+    d.figma.fileKey = 'B'.repeat(22)
+    const before = d.driver.endpoints.length
+    await assert.rejects(d.propose(), /document-mismatch/)
+    assert.ok(!d.driver.endpoints.slice(before).includes('/next'))
+    assert.equal(d.stats.pages,0)
+  }))
 
 test('idle shutdown holds a fresh proposal, closes after verification and reopens for a keyed read without replay', t =>
   fixture(t, async d => {
@@ -894,21 +904,164 @@ test('ambiguous Pair delivery remains terminal even when an earlier write needs 
     assert.equal(inspect(d.root,result.operation).status,'verified')
   }))
 
+test('a partial Desktop recipe collects separate page evidence automatically without a second permit', t =>
+  fixture(t, async d => {
+    const page = d.figma.createPage()
+    page.name = 'Interrupted'
+    const destination = d.figma.createPage()
+    destination.name = 'Other existing work'
+    const selected = d.figma.currentPage
+    const propose = id => prepareExplore(d.root, {title:d.input.title, recipe:d.input.recipe,
+      'native-only':true, destination:id, options:JSON.stringify(d.input.options)}, d.runtime)
+    const failed = await propose(page.id)
+    const create = d.figma.createText
+    d.figma.createText = () => { throw Error('interrupted') }
+    await assert.rejects(d.apply(failed))
+    d.figma.createText = create
+    const row = inspect(d.root, failed.plan.operation)
+    assert.equal(row.status, 'write-unresolved')
+    assert.equal(row.latestAttempt?.reason, 'draft-checkpoint-missing')
+    assert.equal(row.heldAppend?.pageId, page.id)
+    assert.equal(row.heldAppend.observedAdditions, 1)
+    assert.equal(d.driver.endpoints.filter(p => p === '/task/authorize').length, 1)
+    assert.equal(page.children.length, 1)
+    writeFileSync(d.input.recipe, readFileSync(d.input.recipe,'utf8').replace("'One', 'Two'", "'Three', 'Four'"))
+    const result = await d.apply(await propose(destination.id))
+    assert.equal(result.status, 'verified')
+    assert.equal(result.pageId, destination.id)
+    assert.equal(d.driver.endpoints.filter(p => p === '/task/authorize').length, 2)
+    assert.equal(page.children.length, 1)
+    assert.equal(d.figma.currentPage, selected)
+    assert.deepEqual(inspect(d.root, failed.plan.operation).heldAppend, row.heldAppend)
+  }))
+
 test('document bridge appends two recipes to one existing page and refuses a changed sibling before mutation', t =>
   fixture(t, async d => {
     const page = d.figma.createPage()
     page.name = 'Existing'
     const propose = () => prepareExplore(d.root, {title:d.input.title, recipe:d.input.recipe,
       'native-only': true, destination:page.id, options:JSON.stringify(d.input.options)}, d.runtime)
-    const first = await d.apply(await propose())
+    const firstProposal = await propose()
+    const first = await d.apply(firstProposal)
     assert.equal(first.pageId, page.id)
-    assert.equal((await d.apply(await propose())).pageId, page.id)
+    const secondProposal = await propose()
+    const begin = d.driver.endpoints.length
+    assert.equal((await d.apply(secondProposal)).pageId, page.id)
+    // One independent observer, the writer's own fresh comparison, and
+    // a separate post-write observer. No duplicate read before the writer.
+    const calls = d.driver.endpoints.slice(begin)
+    assert.deepEqual(calls.filter(p => ['/task/complete','/task/authorize'].includes(p)),
+      ['/task/complete','/task/authorize','/task/complete','/task/complete'])
+    for (const {plan} of [firstProposal,secondProposal]) {
+      assert.equal(inspect(d.root, plan.operation).issued, true)
+      assert.equal(inspect(d.root, plan.operation).status, 'verified')
+    }
     assert.equal(d.stats.pages, 1)
     assert.equal(d.driver.launches, d.launches + 1)
     assert.equal(page.children.length, 4)
     const next = await propose()
     await assert.rejects(d.apply(next, () => { page.children[0].children[0].characters = 'Concurrent' }), /stale-baseline|destination-changed/)
     assert.equal(inspect(d.root, next.plan.operation).issued, false)
-    assert.equal(d.driver.endpoints.filter(path => path === '/task/authorize').length, 2)
+    assert.equal(inspect(d.root, next.plan.operation).status, 'prepared')
+    assert.equal(existsSync(join(d.root,'operations',next.plan.operation,'started.json')), false)
+    // /authorize supplies fresh evidence. The third request was refused
+    // before issuing a permit or invoking the drawing.
+    assert.equal(d.driver.endpoints.filter(path => path === '/task/authorize').length, 3)
     assert.equal(page.children.length, 4)
+  }))
+
+test('replacing the recipe during a resident append recheck spends no proposal', async t => {
+  let replace
+  await fixture(t, async d => {
+    const page = d.figma.createPage()
+    page.name = 'Existing'
+    const next = await prepareExplore(d.root, {title:d.input.title, recipe:d.input.recipe,
+      'native-only':true, destination:page.id, options:JSON.stringify(d.input.options)}, d.runtime)
+    replace = () => writeFileSync(d.input.recipe, readFileSync(d.input.recipe,'utf8') + '\n// edited')
+    await assert.rejects(d.apply(next), /recipe-changed/)
+    assert.equal(inspect(d.root, next.plan.operation).status,'prepared')
+    assert.equal(page.children.length,0)
+    assert.equal(d.driver.endpoints.filter(p=>p==='/task/authorize').length,1)
+  }, { fetch(url) { if (url.endsWith('/task/authorize')) replace() } })
+})
+
+const tabReady = {ready:true,route:'tab',inactive:true,registered:true,launchVerified:false}
+const otherRead = (d, title = 'Another project', fileKey = 'B'.repeat(22)) =>
+  run({action:'read',target:{title,fileKey},request:{kind:'index'},once:true},
+    {root:d.root, driver:d.driver, launch:async () => ({cold:true})})
+
+test('cross-document access only yields an idle resolved worker to a distinct reachable document', t =>
+  fixture(t, async d => {
+    let probes = 0
+    d.driver.restartHealth = async () => restartable
+    d.driver.routeHealth = async () => { probes++; return tabReady }
+    const proposal = await d.propose()
+    const passive = await run({action:'health',target:{title:'Another project'},backgroundKey:'B'.repeat(22)},
+      {root:d.root,driver:d.driver})
+    assert.equal(passive.desktop.reason,'another-document')
+    assert.equal(passive.userActionRequired,false)
+    const {resident} = await d.status()
+    await assert.rejects(otherRead(d), /route-owner-busy/)
+    await d.apply(proposal, async () => {
+      await assert.rejects(otherRead(d), /author-busy|resident-attached/)
+    })
+    await assert.rejects(otherRead(d, d.input.title), /document-mismatch/)
+    await assert.rejects(otherRead(d, 'Renamed', key), /document-mismatch/)
+    await d.control({action:'hold',resident})
+    await assert.rejects(otherRead(d), /route-owner-busy/)
+    assert.equal(probes,0)
+    await d.control({action:'release',resident})
+    const {from,attachments} = await d.status()
+    await assert.rejects(d.control({action:'yield-route',resident,from,attachments,
+      titleHash:digest('Another project'),fileHash:digest('B'.repeat(22)),deadline:deadline(-1)}), /pairing-deferred/)
+    assert.equal((await d.status()).resident,resident)
+    d.driver.routeHealth = async () => ({ready:false,reason:'route-view-busy'})
+    await assert.rejects(otherRead(d), /route-view-busy/)
+    assert.equal((await d.status()).resident,resident)
+    d.driver.routeHealth = async () => {
+      await d.control({action:'hold',resident})
+      return tabReady
+    }
+    await assert.rejects(otherRead(d), /route-owner-busy/)
+    await d.control({action:'release',resident})
+    d.driver.routeHealth = async () => tabReady
+    assert.deepEqual(await otherRead(d), {cold:true})
+    assert.equal(await d.status(),null)
+    assert.equal(d.driver.endpoints.filter(path => path === '/task/authorize').length,1)
+  }))
+
+test('upgrade accounts for all older rounds and checks the lease again after the route probe', t =>
+  fixture(t, async d => {
+    d.driver.restartHealth = async () => restartable
+    await d.apply(await d.propose())
+    d.input.page = 'Another round'
+    await d.apply(await d.propose())
+    const info = await d.status()
+    assert.equal(info.rounds,2)
+    await d.control({action:'stop',resident:info.resident})
+    delete info.routeHandoff
+    const handoffs = []
+    let held = false
+    const close = await openSocket(paths(d.root).socket+'.r', async command => {
+      if (command.action === 'status') return {...info,...(held && {creativeHoldUntil:'held'})}
+      if (command.action === 'match') throw Error('document-mismatch')
+      assert.equal(command.action,'handoff')
+      handoffs.push(command)
+      return {resident:info.resident,stopped:true}
+    })
+    try {
+      d.driver.routeHealth = async () => {held=true;return tabReady}
+      await assert.rejects(otherRead(d),/route-owner-busy/)
+      assert.equal(handoffs.length,0)
+      held=false
+      d.driver.routeHealth = async () => tabReady
+      info.rounds++
+      await assert.rejects(otherRead(d),/route-owner-busy/)
+      info.rounds--
+      assert.deepEqual(await otherRead(d),{cold:true})
+      assert.equal(handoffs.length,1)
+      assert.equal(handoffs[0].title,d.input.title)
+      assert.equal(handoffs[0].hadProposal,false)
+      assert.equal(handoffs[0].attachments,info.attachments)
+    } finally { close() }
   }))

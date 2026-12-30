@@ -1,6 +1,6 @@
 // Serialized into the development plugin. Keep this function self-contained.
 // The reader accepts data requests only. It has no script or mutation path.
-export async function observe(figma, request, fonts, onGuard, documentResident) {
+export async function observe(figma, request, fonts, onGuard, documentResident, loaded) {
   const limit = 10000
   function check(condition, message) {
     if (!condition) throw new Error(message)
@@ -129,8 +129,9 @@ export async function observe(figma, request, fonts, onGuard, documentResident) 
       }
     }
     // Capture by value. Host objects and mixed text attributes must survive JSON.
+    const mixed = figma.mixed
     return JSON.stringify(entries, (key, value) =>
-      typeof value === 'symbol' || (value !== undefined && value === figma.mixed) ? 'MIXED' : value)
+      typeof value === 'symbol' || (value !== undefined && value === mixed) ? 'MIXED' : value)
   }
   const missing = layer => layer.type === 'TEXT' && layer.hasMissingFont === true
   if (kind === 'sources' || native) {
@@ -257,12 +258,17 @@ export async function observe(figma, request, fonts, onGuard, documentResident) 
     check(page && !page.removed, 'Missing target page')
     return page
   }
-  const root = await figma.getNodeByIdAsync(target)
+  // Only appendEvidence can pass a direct child of an already loaded page.
+  // This handle is local to one capture and never part of the wire request.
+  const root = loaded ? loaded.node : await figma.getNodeByIdAsync(target)
   checkContext()
   const page = owner(root)
   const pageId = page.id
   const parentId = root.parent.id
-  if (pageId !== figma.currentPage.id) {
+  if (loaded) {
+    check(kind === 'layers' && pageId === loaded.page.id && parentId === pageId,
+      'Target moved during read')
+  } else if (pageId !== figma.currentPage.id) {
     await page.loadAsync()
     checkContext()
     check(owner(root).id === pageId && root.parent.id === parentId, 'Target moved during read')

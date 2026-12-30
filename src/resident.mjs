@@ -1,3 +1,4 @@
+import { progress } from './availability.mjs'
 import { browserHome } from './browser-home.mjs'
 import { browserRequest } from './browser-client.mjs'
 import { fork } from 'node:child_process'
@@ -5,13 +6,13 @@ import { dirname } from 'node:path'
 import { parseArgs } from 'node:util'
 import { backgroundBinding, check } from './commands.mjs'
 import { codeFromEditor } from './explore.mjs'
-import { home, paths } from './local.mjs'
+import { currentRoute, home, paths } from './local.mjs'
 import { uuid } from './plan.mjs'
 import { reuse } from './socket.mjs'
 
 function request([action, ...args]) {
   const flags = {
-    start: ['from', 'background-key', 'document'], status: [], attach: ['resident', 'from'], stop: ['resident'],
+    start: ['from', 'background-key', 'document'], status: ['background-key'], attach: ['resident', 'from'], stop: ['resident'],
     hold: ['resident'], release: ['resident']
   }
   check(Object.hasOwn(flags, action), 'invalid-resident-command')
@@ -19,7 +20,11 @@ function request([action, ...args]) {
     options: Object.fromEntries(flags[action].map(name => [name, { type:name === 'document' ? 'boolean' : 'string' }])) })
   check(tokens.every(t => t.kind === 'option') && Object.keys(values).length === tokens.length, 'unexpected-options')
   const { from, resident } = values
-  if (action === 'status') return { action }
+  if (action === 'status') {
+    const {backgroundKey} = backgroundBinding(values['background-key'])
+    if (backgroundKey) check(currentRoute(), 'resident-unavailable')
+    return {action}
+  }
   if (action !== 'start') check(uuid(resident), 'invalid-resident')
   if (['stop','hold','release'].includes(action)) return { action, resident }
   check(uuid(from), 'invalid-operation')
@@ -60,8 +65,9 @@ export function start(job) {
       child.send(message, error => { if (error) lost() })
     }
     async function receive(message) {
+      if (progress(message)) return
       if (done) return
-      if (message?.error) throw new Error(message.error)
+      if (message?.error) throw Object.assign(new Error(message.error),{navigation:message.navigation})
       if (message?.prompt === true) {
         check(!job.backgroundKey && !prompted && !receipt, 'unexpected-worker-message')
         prompted = true
@@ -84,7 +90,7 @@ export function start(job) {
     child.once('disconnect', lost)
     child.once('error', lost)
     child.on('message', message => receive(message).catch(finish))
-    send(job)
+    send(currentRoute() ? { route:currentRoute(), job } : job)
   })
 }
 

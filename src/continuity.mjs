@@ -161,7 +161,7 @@ export function idleChannel(fail, wait, { author = false } = {}) {
   }
   return {
     token, accept, ready, send, complete, reconnect, close,
-    ...(author ? { probe, pulse, settleRenewal } : {}),
+    settleRenewal, ...(author ? { probe, pulse } : {}),
     status: () => ({ state: phase === 'reconnecting' ? phase :
       ['initial', 'returning', 'renewing'].includes(phase) ? 'renewing' :
         phase === 'waiting' ? 'connected' : phase, reconnects, duplicatePolls })

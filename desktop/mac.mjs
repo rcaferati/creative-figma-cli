@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { spawn } from 'node:child_process'
+import { checkColdTitle, checkRegistration, registrationHints } from '../src/desktop-home.mjs'
 import { posix } from 'node:path'
 import { createInterface } from 'node:readline'
 import { compiledHelper } from './swift-helper.mjs'
@@ -11,6 +12,10 @@ const system = {
   checkTimeout: 15_000
 }
 
+export function registration(root, required = false) {
+  if (system.platform === 'darwin') return checkRegistration(root, { required })
+}
+
 function failure(code) {
   return Object.assign(new Error('Background Figma check failed (' + code + ')'), { code })
 }
@@ -20,17 +25,33 @@ function validSetupTitle(title) {
     title === title.trim() && !/\p{Cc}/u.test(title)
 }
 
+// Compiler startup can outlast a cold readiness probe. Cancel the actual
+// subprocess and let the caller leave while the toolchain unwinds.
+async function prepareHelper(runtime, signal) {
+  if (!signal) return runtime.compiledHelper()
+  signal.throwIfAborted()
+  const cancelled = Promise.withResolvers()
+  const abort = () => cancelled.reject(failure('aborted'))
+  signal.addEventListener('abort', abort, { once:true })
+  try {
+    return await Promise.race([runtime.compiledHelper({ signal }), cancelled.promise])
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
+}
+
 // The native process exits through its reporting cleanup on EOF. Its stdin
 // stays open for the full read session, even when the plugin is already up.
 async function start({ title, fileKey, backgroundKey, manifest, onReady, signal }, command, runtime) {
   if (runtime.platform !== 'darwin') throw failure('macos-required')
   const restart = command === 'RestartHealth'
-  const probe = command === 'Health' || restart
+  const routing = command === 'RouteHealth'
+  const probe = command === 'Health' || restart || routing
   const importing = command === 'Import'
   const lookup = command === 'SetupTitle'
   const oneShot = probe || importing || lookup
   const background = backgroundKey !== undefined
-  if (restart && !background) throw failure('invalid-target')
+  if ((restart || routing) && !background) throw failure('invalid-target')
   if (background && ((!probe && command !== 'Pair') || fileKey !== undefined || !validSetupTitle(title) ||
       typeof backgroundKey !== 'string' || !/^[A-Za-z0-9]{1,128}$/.test(backgroundKey))) {
     throw failure('invalid-target')
@@ -41,16 +62,30 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
     throw failure('invalid-target')
   }
   if (signal?.aborted) throw failure('aborted')
+  const verifyBridge = () => {
+    if (runtime !== system || (oneShot && !restart && !routing)) return
+    checkRegistration(manifest && posix.dirname(posix.dirname(manifest)))
+  }
+  verifyBridge()
   let helper, executable
   try {
-    helper = await runtime.compiledHelper()
+    helper = await prepareHelper(runtime, signal)
+    signal?.throwIfAborted()
     executable = helper.executable()
   } catch (error) {
+    if (signal?.aborted) throw failure('aborted')
     if (['swift-toolchain-unavailable', 'swift-cache-unsafe', 'swift-build-timeout', 'swift-build-failed']
       .includes(error?.code)) throw failure(error.code)
     throw failure('swift-helper-unavailable')
   }
   if (signal?.aborted) throw failure('aborted')
+  if (runtime === system && background && (routing || command === 'Pair')) {
+    try { checkColdTitle(title, backgroundKey) }
+    catch (error) {
+      if (error.message === 'document-mismatch') throw failure('document-mismatch')
+      throw error
+    }
+  }
   const child = runtime.spawn(executable, [command], {
     detached: true, stdio: ['pipe', 'pipe', 'ignore'], shell: false
   })
@@ -59,8 +94,8 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
   const started = Promise.withResolvers()
   let phase = oneShot ? 'checking' : 'waiting'
   let result, error, completion, pending, checkTimer
-  let checks = 0, pinRequested = false
-  const timeout = importing ? runtime.importTimeout ?? 110_000 : restart ? 45_000 : oneShot ? 20_000 : background ? 150_000 : 110_000
+  let checks = 0, pinRequested = false, route, restoration
+  const timeout = importing ? runtime.importTimeout ?? 110_000 : restart || routing ? 45_000 : oneShot ? 20_000 : background ? 150_000 : 110_000
   const timer = setTimeout(() => stop('desktop-timeout'), timeout)
   function settleCheck(err, value) {
     if (!pending) return
@@ -105,6 +140,10 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
   child.on('error', () => stop('helper-unavailable'))
   child.stdin.on('error', () => stop('helper-disconnected'))
   function receive(line) {
+    if (background && !probe && /^RESTORE (checking|requested|confirmed)$/.test(line)) {
+      restoration = line.slice(8)
+      return
+    }
     if (error) return
     if (/^ERROR [a-z-]+$/.test(line)) return stop(line.slice(6))
     if (phase === 'checking' && importing && line === 'IMPORTED') {
@@ -126,6 +165,9 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
       try {
         result = JSON.parse(line.slice(7))
         if (typeof result.ready !== 'boolean') throw Error()
+        if (routing && result.ready && (!['tab','open','selected'].includes(result.route) ||
+          result.registered !== true || result.inactive !== true || result.launchVerified !== false ||
+          result.reason !== undefined)) throw Error()
         if (restart && result.ready && (result.inactive !== true || result.selected !== true ||
           result.registered !== true || result.menuAvailable !== true || result.menuBusy !== false ||
           result.documentKey !== 'matching' || result.offSpace !== false || result.reportingRequired !== false ||
@@ -136,6 +178,10 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
       phase = 'checked'
       return
     }
+    if (phase === 'waiting' && background && !route && /^ROUTED (tab|open)$/.test(line)) {
+      route = line.slice(7)
+      return
+    }
     if (phase === 'waiting' && /^READY (matching|unavailable|unverified)$/.test(line)) {
       phase = 'arming'
       const documentKey = line.slice(6)
@@ -144,6 +190,7 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
       }
       Promise.resolve().then(async () => {
         if (error) return
+        verifyBridge()
         const checkStage = await onReady({ documentKey })
         // Let Desktop process the staged development file before dispatch.
         // A file-change notification after launch can unload the new reader.
@@ -151,9 +198,10 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
         if (error) return
         if (helper.executable() !== executable) return stop('helper-changed')
         if (background && typeof checkStage === 'function') checkStage()
+        verifyBridge()
         phase = 'armed'
         child.stdin.write('ARMED\n')
-      }).catch(() => stop('arming-failed'))
+      }).catch(error => stop(Object.hasOwn(registrationHints, error?.message) ? error.message : 'arming-failed'))
       return
     }
     if (phase === 'armed' && line === 'SENT') {
@@ -162,7 +210,7 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
       completion = Promise.withResolvers()
       // A takeover can occur while the caller is awaiting its plugin receipt.
       completion.promise.catch(() => {})
-      started.resolve({ closed: completion.promise, close, checkContext,
+      started.resolve({ closed: completion.promise, close, checkContext, ...(route && {route}),
         ...(background ? { readPairingCode } : {}) })
       return
     }
@@ -180,20 +228,28 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
     // Readline accepts an unterminated final line at EOF. The private code
     // must be a complete, newline-delimited frame on the helper's pipe.
     let buffer = ''
+    let invalid = false
+    function rejectFrame() {
+      invalid = true
+      buffer = ''
+      stop('unexpected-helper-message')
+    }
     child.stdout.setEncoding('utf8')
     child.stdout.on('error', () => stop('helper-disconnected'))
     child.stdout.on('data', chunk => {
-      if (error) return
+      // EOF requests cleanup on a local timeout or cancellation. Drain
+      // complete restoration frames even after failure. receive() ignores
+      // all other messages once the launcher has stopped.
+      if (invalid) return
       buffer += chunk
       let end
       while ((end = buffer.indexOf('\n')) !== -1) {
-        if (end > 1024) return stop('unexpected-helper-message')
+        if (end > 1024) return rejectFrame()
         const line = buffer.slice(0, end)
         buffer = buffer.slice(end + 1)
         receive(line)
-        if (error) return
       }
-      if (buffer.length > 1024) stop('unexpected-helper-message')
+      if (buffer.length > 1024) rejectFrame()
     })
     child.stdout.once('end', () => {
       if (buffer.length || phase !== 'closed') stop('helper-interrupted')
@@ -207,6 +263,8 @@ async function start({ title, fileKey, backgroundKey, manifest, onReady, signal 
     clearTimeout(timer)
     signal?.removeEventListener('abort', abort)
     if (code !== 0 || (phase !== 'checked' && phase !== 'closed')) error ??= failure('helper-interrupted')
+    if ((route || restoration) && restoration !== 'confirmed') error = failure('route-restore-unconfirmed')
+    if (error && (route || restoration)) error.navigation = {route,restoration:restoration ?? 'unknown'}
     settleCheck(error)
     if (error) (completion ?? started).reject(error)
     else if (probe) started.resolve({ ...result, cache: helper.cache })
@@ -228,6 +286,14 @@ export async function health(options = {}, runtime = system) {
 
 // A managed resident may opt into a bounded reporting check before giving
 // up its plugin. Like health, this command has no arming or dispatch path.
+export async function routeHealth(options, runtime = system) {
+  try {
+    return await start(options, 'RouteHealth', runtime)
+  } catch (error) {
+    return {ready:false, reason:error.code ?? (Object.hasOwn(registrationHints,error.message) ? error.message : 'probe-failed')}
+  }
+}
+
 export async function restartHealth(options = {}, runtime = system) {
   try {
     return await start(options, 'RestartHealth', runtime)
@@ -243,6 +309,9 @@ export async function importBridge({ manifest, title, signal } = {}, runtime = s
     throw failure('invalid-manifest')
   }
   if (title !== undefined && title !== '' && !validSetupTitle(title)) throw failure('invalid-target')
+  if (runtime === system && registration(posix.dirname(posix.dirname(manifest))) === 'matched') {
+    throw failure('bridge-registration-unverified')
+  }
   return start({ manifest, title: title || undefined, signal }, 'Import', runtime)
 }
 

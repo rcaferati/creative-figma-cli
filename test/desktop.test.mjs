@@ -7,7 +7,7 @@ import { setImmediate as tick, setTimeout as delay } from 'node:timers/promises'
 import { mkdtempSync, rmSync, writeFileSync, chmodSync, symlinkSync, readFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { health, importBridge, launch, restartHealth, setupTitle } from '../desktop/mac.mjs'
+import { health, importBridge, launch, restartHealth, routeHealth, setupTitle } from '../desktop/mac.mjs'
 import { compiledHelper } from '../desktop/swift-helper.mjs'
 import { initialize } from '../src/local.mjs'
 
@@ -849,4 +849,44 @@ test('passive health distinguishes foreground, hidden, minimized, modal, ambiguo
   execFileSync('/usr/bin/swift', ['-module-cache-path', join(temporary(t), 'modules'), '-'], {
     input: code, timeout: 120_000
   })
+})
+
+test('route probe accepts only the three inactive modes, never dispatches Pair or sends a key via argv',async () => {
+  for (const route of ['selected','tab','open','unknown']) {
+    const d = desktop()
+    const response = routeHealth(backgroundTarget,d.runtime)
+    await tick()
+    assert.deepEqual(d.calls[0].args,['RouteHealth'])
+    const health = {ready:true,route,inactive:true,registered:true,launchVerified:false}
+    d.send('HEALTH '+JSON.stringify(health))
+    d.finish()
+    assert.deepEqual(await response,route === 'unknown' ? {ready:false,reason:'invalid-health'} : {...health,cache:'hit'})
+    assert.deepEqual(d.writes,[JSON.stringify(backgroundTarget)+'\n'])
+  }
+  for (const backgroundKey of ['','file/Other','foo?node-id=x','../Other','key#location']) {
+    const d = desktop()
+    assert.equal((await routeHealth({...backgroundTarget,backgroundKey},d.runtime)).reason,'invalid-target')
+    assert.equal(d.calls.length,0)
+  }
+})
+
+test('a lost restoration acknowledgement overrides a clean close and preserves the last stage',async ()=>{
+  for (const restored of [true,false]) {
+    const d = desktop()
+    const pairing = launch({...backgroundTarget,command:'Pair',onReady:()=>{}},d.runtime)
+    await tick()
+    d.send('ROUTED tab')
+    d.send('READY unavailable')
+    await tick()
+    d.send('SENT')
+    const handle = await pairing
+    handle.close()
+    d.send('RESTORE checking')
+    d.send('RESTORE requested')
+    if (restored) d.send('RESTORE confirmed')
+    d.send('CLOSED')
+    d.finish()
+    if (restored) await handle.closed
+    else await assert.rejects(handle.closed,{code:'route-restore-unconfirmed',navigation:{route:'tab',restoration:'requested'}})
+  }
 })

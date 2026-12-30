@@ -6,7 +6,7 @@ const unavailable = new Set([
   'browser-owner-outdated', 'browser-editor-active', 'browser-font-unavailable', 'desktop-check-timeout', 'desktop-timeout',
   'bridge-not-idle', 'window-minimized', 'figma-hidden', 'inactive-window-required',
   'background-pairing-unavailable', 'pairing-notification-unavailable', 'tab-unavailable',
-  'editor-not-ready', 'menu-busy', 'figma-foreground', 'pairing-deferred', 'session-reconnecting'
+  'editor-not-ready', 'editor-off-space', 'menu-busy', 'figma-foreground', 'pairing-deferred', 'session-reconnecting'
 ])
 export function unavailableRead(event) {
   return event?.role === 'observer' && !event.assignments && unavailable.has(event.reason)

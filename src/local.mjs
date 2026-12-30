@@ -13,6 +13,9 @@ import { privateAddress, privateDir, readPrivate, windowsPath, writePrivate } fr
 import { browserHome, checkBinding } from './browser-home.mjs'
 
 export { privateDir }
+const documentRoute = new AsyncLocalStorage()
+export const currentRoute = () => documentRoute.getStore()
+export const withRoute = (route, run) => documentRoute.run(route, run)
 const delivery = new AsyncLocalStorage()
 export function deliverBrowser(binding, stage, ready) {
   return delivery.run({ binding, stage }, ready)
@@ -20,14 +23,14 @@ export function deliverBrowser(binding, stage, ready) {
 
 export const port = 47859
 export const origin = 'http://localhost:' + port
-const manifest = JSON.stringify({
+export const manifest = JSON.stringify({
   name: 'Creative Figma Bridge', id: 'creative-figma-bridge-local', api: '1.0.0',
   main: 'code.js', editorType: ['figma'], documentAccess: 'dynamic-page',
   menu: [{ name: 'Read only', command: 'read' }, { name: 'Pair', command: 'pair' }],
   networkAccess: { allowedDomains: ['none'], devAllowedDomains: [origin] }
 }, null, 2) + '\n'
-const marker = '// Creative Figma Bridge · managed local build\n'
-const idle = marker + 'figma.closePlugin()\n'
+export const marker = '// Creative Figma Bridge · managed local build\n'
+export const idle = marker + 'figma.closePlugin()\n'
 
 export const digest = data => createHash('sha256').update(data).digest('hex')
 export const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value)
@@ -50,7 +53,8 @@ export function paths(root, create = false) {
     return { ...browser, socket: privateAddress(base) }
   }
   const bridge = privateDir(join(base, 'bridge'), create)
-  const socket = privateAddress(base)
+  const route = currentRoute()
+  const socket = route?.base === base ? join(route.directory, 'd-' + digest(route.generation + route.hash).slice(0,40)) : privateAddress(base)
   return { base, socket, code: join(bridge, 'code.js'), manifest: join(bridge, 'manifest.json') }
 }
 
@@ -130,7 +134,10 @@ export function ready(root) {
   const p = receiptPaths(root)
   if (p.binding) return p
   const pin = authorOwner.getStore()
-  check(readManaged(p.code) === (pin?.path === p.code ? pin.bytes : idle), 'bridge-not-idle')
+  const route = currentRoute()
+  const code = readManaged(p.code)
+  if (route?.base === p.base) check(digest(code) === route.build, 'bridge-changed')
+  else check(code === (pin?.path === p.code ? pin.bytes : idle), 'bridge-not-idle')
   return p
 }
 

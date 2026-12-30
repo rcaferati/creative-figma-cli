@@ -5,6 +5,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathS
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { skillCommand } from '../src/skill.mjs'
+import { parse } from '../src/commands.mjs'
 import { privateDir, privateFile } from '../src/private-platform.mjs'
 
 function fixture(t) {
@@ -14,6 +15,19 @@ function fixture(t) {
 }
 
 const install = dir => skillCommand(['install', '--dir', dir])
+
+test('the recovery examples parse as keyed children reads of the held page', () => {
+  for (const path of [skillCommand([]).path, new URL('../docs/recovery.md',import.meta.url)]) {
+    const line = readFileSync(path,'utf8').split('\n').find(s => s.includes('appendPageId') && s.includes('--scope children'))
+    const sample = line.split('`').find(s => s.includes('--scope children'))
+    const args = sample.replace(/^creative-figma /,'').replace(/["$]/g,'').split(' ')
+    const values = {PAGE_ID:'18:2', TITLE:'Example', KEY:'ExpectedFile'}
+    const job = parse(args.map(s => values[s] ?? s))
+    assert.equal(job.action,'read')
+    assert.deepEqual(job.request,{kind:'children',target:'18:2'})
+    assert.equal(job.target.fileKey,values.KEY)
+  }
+})
 
 test('the bundled skill is self-contained and keeps creative work and approval separate', () => {
   const info = skillCommand([])

@@ -12,6 +12,8 @@ By default previews are saved beside the CLI home in a directory with the suffix
 
 The CLI reads file and page identifiers, layers, text, styles and geometry to inspect a design, plan edits and check their results. It can export images for verification. The default Autonomous mode lets your agent make requested changes without a separate confirmation for each write. Changes in Figma can be visible to collaborators.
 
+To locate the Desktop bridge on macOS, the CLI reads the local development plugin registrations in Figma Desktop’s settings file. It uses the bridge name, plugin ID and manifest path. For a request with a file key, the CLI also checks local tab paths and titles to recognize a renamed file or detect a conflicting title. The live editor must still confirm the target. The CLI does not copy account data or modify Figma settings.
+
 The Desktop bridge communicates with the CLI on your machine. The optional Chrome workflow uses a dedicated browser profile. Figma handles your account, document storage and synchronization. Your agent may send prompts, command output and any files it reads to its provider according to its settings. Use only trusted recipes and check what your agent is allowed to read and share.
 
 The distributed skill and CLI do not include publisher analytics or upload designs or operation records to a Caferati server. Figma, your agent, marketplaces and package hosts handle data under their own terms.

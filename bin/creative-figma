@@ -6,12 +6,23 @@ import { run, present } from '../src/main.mjs'
 import { reason } from '../src/socket.mjs'
 import { fontFields } from '../src/font-diagnostics.mjs'
 import { browserSetup, browserStatus, browserRequest, browserHints } from '../src/browser-client.mjs'
-import { home } from '../src/local.mjs'
+import { configureDesktopHome, registrationHints } from '../src/desktop-home.mjs'
+import { describe, refusal, uncertainPair } from '../src/operation-state.mjs'
+import { inspect } from '../src/journal.mjs'
+import { uuid, home } from '../src/local.mjs'
 import { authCommand, proposalAuthorization } from '../src/authorization.mjs'
 import { guide, setupHint } from '../src/setup.mjs'
 
 try {
   const args = process.argv.slice(2)
+  configureDesktopHome(args)
+  const { routeCommand } = await import('../src/pool.mjs')
+  await routeCommand(args, job => dispatch(args,job))
+} catch (error) {
+  await failure(error)
+}
+
+async function dispatch(args,parsed) {
   const checked = args.includes('--print') || args[0]==='check-print'
     ? (await import('../src/print-cli.mjs')).preparePrint(args) : undefined
   if (args[0] === 'preview') {
@@ -46,10 +57,11 @@ try {
     const report = await (args[0] === 'approve' ? approveCommand : applyCommand)(args.slice(1),checked)
     const result=guidedResult(report,args)
     if(checked) result.printFidelity=checked.fidelity
-    console.log(JSON.stringify(result, null, 2))
+    console.log(JSON.stringify(describe(result), null, 2))
   } else if (args[0] === 'resident') {
     const { residentCommand } = await import('../src/resident.mjs')
-    console.log(JSON.stringify(await residentCommand(args.slice(1)), null, 2))
+    const report = await residentCommand(args.slice(1))
+    console.log(JSON.stringify(report.stopped ? report : describe(report), null, 2))
   } else if (['author', 'end-author', 'explore', 'review', 'revise', 'promote', 'status', 'history',
     'inspect', 'context', 'focus', 'reconcile'].includes(args[0])) {
     const { exploreCommand } = await import('../src/explore.mjs')
@@ -57,10 +69,10 @@ try {
     const policy = report.plan && report.digest ? proposalAuthorization(home(), report) : undefined
     const result = guidedResult(report, args, process.platform, policy)
     if(checked) result.printFidelity=checked.fidelity
-    console.log(JSON.stringify(result, null, args[0] === 'author' ? undefined : 2))
+    console.log(JSON.stringify(['status','history','end-author','context','focus'].includes(args[0]) ? result : describe(result), null, args[0] === 'author' ? undefined : 2))
     if ((args[0] === 'reconcile' && !['verified', 'not-executed'].includes(report.status)) || report.status === 'superseded') process.exitCode = 2
   } else {
-    const job = parse(args)
+    const job = parsed ?? parse(args)
     if (job.action === 'help') console.log(help)
     else if (job.action === 'setup') {
       const report = await guide(job, run)
@@ -68,28 +80,50 @@ try {
     }
     else {
       const result = await run(job)
-      console.log(JSON.stringify(present(result), null, 2))
+      console.log(JSON.stringify(['health','read','pair','probe','reconnect','session-status'].includes(job.action) ? describe(present(result)) : present(result), null, 2))
       if (job.action === 'health' && !result.ready) process.exitCode = 2
     }
   }
-} catch (error) {
+}
+
+async function failure(error) {
   const errorCode = reason(error)
+  const blocker = errorCode === 'write-unresolved' && uuid(error.blocker?.operation) ? error.blocker : undefined
+  const details = error.operationFailure
+  const args = process.argv.slice(2)
+  const operation = details?.operation ?? args.find(t=>t.startsWith('--operation='))?.slice(12) ??
+    (args.includes('--operation') ? args[args.indexOf('--operation')+1] : undefined)
+  let row = details
+  if (uuid(operation)) {
+    try { row = inspect(home(),operation) } catch { /* keep the original failure */ }
+  }
+  const state = refusal(details?.reason ?? errorCode,row)
+  if (error.navigation) state.routing.navigation = error.navigation
+  if (uncertainPair(details?.reason ?? errorCode)) {
+    // Directory query only. Never arm, attach or inspect the current window.
+    try {
+      const {lookup} = await import('../src/pool.mjs')
+      const live = await lookup(home(),500)
+      state.routing.coordinator = live ? 'available' : 'absent'
+    } catch { state.routing.coordinator = 'unknown' }
+  }
+  if (row && uuid(operation)) state.routing.operation = operation
   if (process.argv[2] === 'setup' && !process.argv.slice(3).includes('--json')) {
     console.error('Setup stopped (' + errorCode + '). ' + (browserHints[errorCode] ?? setupHint(errorCode)))
   } else if (error.operationFailure) {
-    const details = error.operationFailure
-    console.error(JSON.stringify({ error: errorCode, ...details,
+    console.error(JSON.stringify({ error: errorCode, ...state, ...details,
       ...(details.reason === 'browser-font-unavailable' && { guidance: browserHints['browser-font-unavailable'] }),
       next: 'creative-figma inspect --operation ' + details.operation }))
   } else console.error(JSON.stringify({ error: errorCode, ...fontFields(error),
+    ...(blocker && {blocker}),
+    ...(Object.hasOwn(registrationHints, errorCode) && { queued:false, registration:errorCode }),
     ...(error.localPreview && {preview:error.localPreview}),
     ...(Number.isInteger(error.element)?{element:error.element,stage:'native-conversion',documentWrites:0}:{}),
     ...(errorCode === 'browser-standby-required' && {
       status:'deferred', launched:false, queued:false, documentWrites:0, userActionRequired:false }),
-    ...(errorCode === 'pairing-deferred' && { status:'deferred', queued:false, userActionRequired:false }),
-    ...(['pair-start-interrupted','dispatch-interrupted','background-plugin-unconfirmed'].includes(errorCode) &&
-      { pairing:errorCode === 'pair-start-interrupted' ? 'not-sent' : 'unconfirmed', queued:false, userActionRequired:false }),
-    next: browserHints[errorCode] ?? (error.missingFonts || error.failedFontLoad ? browserHints['browser-font-unavailable'] :
+    ...state,
+    next: blocker ? 'creative-figma inspect --operation ' + blocker.operation :
+      registrationHints[errorCode] ?? browserHints[errorCode] ?? (error.missingFonts || error.failedFontLoad ? browserHints['browser-font-unavailable'] :
       process.argv[2] === 'setup' ? setupHint(errorCode) : hint(errorCode)) }))
   process.exitCode = 1
 }

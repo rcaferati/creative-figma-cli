@@ -119,6 +119,10 @@ Supply JSON data with `--options`. Return one to eight top-level frames in logic
 
 ## Verify and recover
 
+When appending to an existing page, the resident Desktop bridge reads the protected frames before approval. The writer compares a fresh capture against that evidence before it spends the proposal. It checks the live layers again when the permit arrives. A separate observer verifies the completed batch and the original frames afterward.
+
+Large pages can take longer to check. The CLI uses completed frames and measured capture time to budget the remaining work within the existing phase limit. The permit still expires within ten seconds. A timeout alone never authorizes a retry or a change of destination.
+
 The operation directory under the private home stores the plan and the milestones `started.json`, `issued.json` and `created.json`. Failed preflight and declined approval leave the proposal unspent. Once the CLI records `started.json`, the attempt is spent even if the next check refuses a permit. After `issued.json`, a lost reply can mean an unresolved write. Inspect the journal before any further drawing. Never repeat a write to obtain a missing receipt.
 
 For a missing creation acknowledgment, use [read-only reconciliation](recovery.md). The observer checks a Desktop page marker or [private browser proof](recovery.md#browser-proof) against the local permit, then verifies the current draft. A successful recovery stores `recovered.json` separately and keeps `acknowledged: false`. No command recreates a missing writer receipt.

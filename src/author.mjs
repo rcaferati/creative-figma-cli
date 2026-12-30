@@ -1,10 +1,12 @@
+import { distinct } from './routing.mjs'
+import { remaining } from './availability.mjs'
 import { writeTimeout, readTimeout } from './task-budget.mjs'
 // Separate from the reusable reader. Only the owner of this paired plugin
 // accepts operation IDs, and only an exact, independent grant can spend one.
 import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { join, isAbsolute } from 'node:path'
 import { statSync } from 'node:fs'
-import { backgroundBinding, check, sessionControl, validate as validateControl } from './commands.mjs'
+import { backgroundBinding, check, checkWriterIdentity, sessionControl, validate as validateControl } from './commands.mjs'
 import { idleChannel, persistent, sessionInfo } from './continuity.mjs'
 import { ready, paths, stageAuthor, digest, record, idleRecorder } from './local.mjs'
 import { checkBinding, readiness } from './browser-home.mjs'
@@ -19,18 +21,26 @@ import { previewPromotion, preflightPromotion, applyPromotion } from './promote.
 import { dispatch } from './one-shot.mjs'
 import { verify } from './verify.mjs'
 import { apply } from './explore.mjs'
+import { inlineAppendRecheck } from './write-attempt.mjs'
+import { documentListener } from './pool.mjs'
 import { authorBundle } from '../bridge/author.mjs'
 import { idleShutdown } from './resident-idle.mjs'
 
 // The plugin and its host retain their staged code until they exit. Include
 // the host policy revision, never a document, recipe or pairing ticket.
-export const writerBuild = digest('document-v3-precommit\n' + authorBundle({resident:true,documentResident:true}))
+export const writerBuild = digest('document-v8-append-followups\n' + authorBundle({resident:true,documentResident:true}))
+
+// A scoped append hold survives a handoff. Every new writer checks the
+// private journal before it can submit a different proposal.
+function holdsConnection(row) {
+  return !row.heldAppend && (needsAttention(row) || (row.issued && !['verified', 'not-executed'].includes(row.status)))
+}
 
 // Existing proposals can be the reason for a handoff (e.g. an upgrade
 // before applying a revision). Don't displace work that arrived meanwhile.
 export function handoffCheck(root, from, hadProposal) {
   const row = inspect(root, from)
-  check(!needsAttention(row) && (!row.issued || ['verified', 'not-executed'].includes(row.status)), 'write-unresolved')
+  check(!holdsConnection(row), 'write-unresolved')
   const { unresolved, proposal } = residentWork(root, from)
   check(!unresolved.size, 'write-unresolved')
   check(!proposal || hadProposal !== false, 'author-busy')
@@ -104,6 +114,11 @@ export async function sendAuthor(root, command) {
     check(reply.operation === operation && write(reply.action) && uuid(reply.preflight) &&
       reply.writeAuthority === false && (binding ? reply.browserVerified === true : reply.desktopReleased === true) &&
       /^[0-9a-f]{64}$/.test(reply.digest) && Number.isFinite(Date.parse(reply.verifiedAt)), 'invalid-author-response')
+    if (!binding) {
+      check(reply.writerBuild === writerBuild, 'resident-handoff-required')
+      // The peer version stays local to this exchange.
+      delete reply.writerBuild
+    }
   }
   return reply
 }
@@ -156,15 +171,18 @@ async function execute(root, from, command, runtime, previous) {
     check(row.digest === previous.digest, 'plan-changed')
     check(previous.digest === grant.approve, 'independent-approval-required')
   }
-  // The observer gets neither the grant nor edit instructions. An
-  // intervening change must fail before apply* consumes the proposal.
+  // The observer gets neither the grant nor edit instructions. Recheck
+  // before consuming the proposal, using the writer's own fresh capture
+  // for document-bound appends and a separate observer otherwise.
   if (row.action === 'explore') {
     check(runtime.recipePath && recipe(runtime.recipePath).sha256 === runtime.link.recipeHash, 'recipe-changed')
     const ctx = loadPlan(root, operation)
     if (action === 'preflight') delete runtime.link.appendPin
-    const report = await preflightPrepared({ ...ctx, request: { baseline: true } }, runtime, () => {})
-    check(report.digest === row.digest, 'plan-changed')
-    if (action === 'preflight') return { ...report, preflight: randomUUID() }
+    if (action === 'preflight' || !inlineAppendRecheck(ctx.plan, runtime.link)) {
+      const report = await preflightPrepared({ ...ctx, request: { baseline: true } }, runtime, () => {})
+      check(report.digest === row.digest, 'plan-changed')
+      if (action === 'preflight') return { ...report, preflight: randomUUID() }
+    }
     return apply(root, operation, runtime.recipePath, grant, { ...runtime, verifiedAt: previous.verifiedAt })
   }
   const observe = row.action === 'revise' ? preflightRevision : preflightPromotion
@@ -213,6 +231,7 @@ export async function startAuthor(root, from, {
   const key = ctx.paths.binding?.fileKey ?? backgroundKey
   const documentResident = !!(documentMode && managed && key)
   if (ctx.plan.documentHash) check(backgroundKey && ctx.plan.documentHash === digest(backgroundKey), 'document-mismatch')
+  if (prepared && !capture && !ctx.paths.binding && backgroundKey) check(ctx.plan.documentHash, 'document-mismatch')
   const rounds = new Set([from])
   const owner = resident ? randomUUID() : undefined
   let session = resident ? undefined : randomUUID()
@@ -256,7 +275,7 @@ export async function startAuthor(root, from, {
         if (row.status === 'prepared' && Date.parse(ctx.plan.expiresAt) > Date.now()) {
           return { held:'proposal', detail:'exploration' }
         }
-        if (needsAttention(row) || (row.issued && !['verified', 'not-executed'].includes(row.status))) {
+        if (holdsConnection(row)) {
           return { held:'verification', detail:'exploration' }
         }
         for (const id of rounds) {
@@ -351,6 +370,7 @@ export async function startAuthor(root, from, {
     preflight = undefined
     if (resident && session && Date.now() < until && !failure && !closing) {
       session = undefined
+      server.session?.(null)
       borrower = undefined
       available(false)
     } else close().catch(() => {})
@@ -371,6 +391,8 @@ export async function startAuthor(root, from, {
   function residentInfo() {
     const creativeHoldUntil = automatic?.creativeHoldUntil()
     return { resident: owner, from, pageId, writerBuild, ...channel.status(),
+      ...(desktop?.route && releasing && {desktopRoute:{method:desktop.route,restored:true}}),
+      ...(automatic && documentResident && { routeHandoff:true }),
       ...(managed && { managed: true, guardedHandoff: true }),
       ...(documentResident && {documentResident:true, rounds:rounds.size}),
       ...(creativeHoldUntil && { creativeHoldUntil }),
@@ -426,9 +448,11 @@ export async function startAuthor(root, from, {
     const action = command?.action
     const borrow = action === 'borrow'
     const select = action === 'select' && documentResident
+    const route = automatic && documentResident && ['check-route','yield-route'].includes(action)
     const handoff = action === 'handoff'
     const lease = action === 'hold' || action === 'release'
-    check((lease || select || ['status','attach','borrow','stop','match','handoff'].includes(action)) && sameFields(command,
+    check((route || lease || select || ['status','attach','borrow','stop','match','handoff'].includes(action)) && sameFields(command,
+      route ? ['action','resident','from','attachments','titleHash','fileHash',...(action === 'yield-route' ? ['deadline'] : [])] :
       select ? ['action','resident','from','attachments','fileHash','next','recipePath'] :
       handoff ? ['action','resident','from','title','fileHash','attachments','hadProposal'] :
       action === 'status' ? ['action'] : action === 'match' ? ['action','resident','title','fileHash'] : action === 'stop' || lease ? ['action','resident'] :
@@ -459,6 +483,20 @@ export async function startAuthor(root, from, {
       return residentInfo()
     }
     check(action === 'stop' || command.from === from, 'author-target-mismatch')
+    if (route) {
+      check(distinct(command,title,key), 'document-mismatch')
+      check(command.attachments === attachments && !automatic.creativeHoldUntil(), 'route-owner-busy')
+      const held = automatic.blocker()
+      check(!held, held?.held === 'verification' ? 'write-unresolved' : 'route-owner-busy')
+      // Existing rounds can each have independent work in the journal.
+      for (const id of rounds) handoffCheck(root, id, false)
+      if (action === 'check-route') return {resident:owner, available:true}
+      check(Number.isSafeInteger(command.deadline) && remaining(command.deadline)>0, 'pairing-deferred')
+      // No await between revalidation, claiming the worker and closing it.
+      retiring = true
+      await close()
+      return {resident:owner, stopped:true}
+    }
     if (select) {
       check(command.fileHash === digest(key), 'document-mismatch')
       check(uuid(command.next) && command.next !== from, 'invalid-operation')
@@ -503,6 +541,7 @@ export async function startAuthor(root, from, {
       lastProofAt = new Date().toISOString()
       attachments++
       session = randomUUID()
+      server.session?.(session)
       borrower = borrow ? command.pid : undefined
       available()
       return { ...residentInfo(), session, idleTimeoutMs: idle, verificationRequired: stillPending() }
@@ -573,7 +612,7 @@ export async function startAuthor(root, from, {
     const verified = verify(request, result)
     if (capture && !ctx.index.pageId) ctx.index.pageId = verified.data.pageId
     return record(ctx.paths, { id:randomUUID(), session:owner, read:++reads, reused:reads > 1,
-      request, titleHash:digest(title), ...(documentResident && !ctx.paths.binding && {documentHash:digest(key)}), binding:'paired-instance', documentWrites:0, reader:'resident',
+      request, titleHash:digest(title), ...(backgroundKey && !ctx.paths.binding && {documentHash:digest(backgroundKey)}), binding:'paired-instance', documentWrites:0, reader:'resident',
       observedAt:new Date().toISOString(), ...(ctx.paths.binding
         ? {backend:'browser', browser:ctx.paths.binding, instance:driver.instance, browserVerified:true}
         : {desktopReleased:true}) }, verified)
@@ -614,6 +653,7 @@ export async function startAuthor(root, from, {
       if (command.action === 'end') {
         if (resident) {
           session = undefined
+          server.session?.(null)
           borrower = undefined
           return { ended:true, resident:owner, detached:true }
         }
@@ -633,6 +673,7 @@ export async function startAuthor(root, from, {
       if (command.action === 'preflight') preflight = { ...report, session, reconnects: channel.status().reconnects }
       if (['reconcile','review','verify'].includes(command.action) && ['verified','not-executed'].includes(report.status)) pending.delete(command.operation)
       renew = report.status === 'verified' || !!report.plan
+      if (command.action === 'preflight' && !ctx.paths.binding) return { ...report, writerBuild }
       return report
     } catch (error) {
       if (write(command.action)) {
@@ -681,9 +722,10 @@ export async function startAuthor(root, from, {
       }
       if (req.url === '/claim' && phase === 'armed') {
         phase = 'claimed'
-        return reply({code})
+        return reply({code, expectedKey:backgroundKey})
       }
       if (req.url === '/bind' && phase === 'claimed') {
+        checkWriterIdentity(backgroundKey, JSON.parse(Buffer.concat(parts).toString('utf8'))?.pluginKey)
         phase = 'pairing'
         await launched.promise
         await desktop.checkContext()
@@ -720,15 +762,16 @@ export async function startAuthor(root, from, {
   const launched = Promise.withResolvers()
   launched.promise.catch(()=>{})
   try {
-    server = await listen(receive, number)
+    server = await listen(receive, number ?? (documentResident && !ctx.paths.binding ?
+      documentListener({role:'author',key, driver,title, resident:owner,signal:launch.signal,onFailure:fail}) : undefined))
     pending = unresolvedWrites(root, from)
     if (managed && !prepared && inspect(root, from).status !== 'verified') pending.add(from)
     signal?.addEventListener('abort',cancel,{once:true})
     signal?.throwIfAborted()
-    desktop = await retryingObserver(driver).launch({title,...binding,write:false,command:'Pair',signal:launch.signal,onReady({documentKey}){
+    desktop = await retryingObserver(driver).launch({title,manifest:ctx.paths.manifest,...binding,park:server.park,write:false,command:'Pair',signal:launch.signal,onReady({documentKey}){
       active()
       check(['unavailable','unverified'].includes(documentKey),'document-mismatch')
-      stage=stageAuthor(ctx.paths,authorBundle({url:server.url,ticket,proof,title,page:ctx.plan.page,appendTo:ctx.plan.appendTo,referenceId:ctx.plan.referenceId,documentResident,
+      stage=server.arm ? server.arm({ticket,proof,title}) : stageAuthor(ctx.paths,authorBundle({url:server.url,ticket,proof,title,page:ctx.plan.page,appendTo:ctx.plan.appendTo,referenceId:ctx.plan.referenceId,documentResident,
         sourceIds:ctx.plan.sources?.map(pin => pin.target), derive:ctx.plan.derive,
         parentOperation:from,pageId,frameIds,basePageId:ctx.index.pageId, resident:resident && (!ctx.paths.binding || documentResident),
         bootstrap:!!capture,discovery,options:prepared && ctx.plan.options}, !!ctx.paths.binding, documentResident ? undefined : prepared?.source))
@@ -753,6 +796,7 @@ export async function startAuthor(root, from, {
     desktop.close()
     await desktop.closed
     active()
+    server.released?.()
     until=Date.now()+persistent.lifetime
     if (resident) {
       await channel.probe()

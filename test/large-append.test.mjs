@@ -1,9 +1,72 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { appendEvidence } from '../bridge/once.mjs'
+import { observe } from '../bridge/observe.mjs'
 import { expandSiblings } from '../src/one-shot.mjs'
 import { taskBudget, phaseLimit, taskTimeout, writeTimeout } from '../src/task-budget.mjs'
 import { roundedChild } from '../src/geometry.mjs'
+
+test('slow append preparation adapts to measured reads only after progress, without extending execution', () => {
+  let now = 0
+  const scope = taskBudget({appendTo:'2:1'}, () => now)
+  const page = { trees:[{layers:Array(13000).fill(1)}] }
+  const initial = scope.begin(page)
+  now += 220872
+  const measured = scope.elapsed()
+  assert.equal(scope.begin(page, measured), initial)
+  now += 1000
+  assert.equal(scope.progress(), initial-1000)
+  assert.equal(scope.progress('append'), 2*measured-1000)
+  now += 315449-1000
+  assert(scope.progress() > 0)
+  assert.equal(scope.begin(page), initial)
+  assert.equal(scope.progress('append'), initial)
+  scope.begin(page, measured)
+  now += initial
+  assert.throws(() => scope.progress('append'), /bridge-timeout/)
+  scope.begin(page, phaseLimit)
+  assert.equal(scope.progress('append'), phaseLimit)
+  now += phaseLimit
+  assert.throws(() => scope.progress('append'), /bridge-timeout/)
+  // A faster first observation must not hide a much slower guard sweep.
+  scope.begin(page, 43731)
+  now += 225449
+  assert.equal(scope.progress('append',true),225449)
+  now += 90000
+  assert(scope.progress()>0)
+})
+
+test('append loads an off-page destination once and still pins all roots, nested values and order', async () => {
+  let loads=0, lookups=0, mixedReads=0
+  const mixed = {}
+  const page={id:'1:2',type:'PAGE',name:'Drafts',getPluginData:()=>'',async loadAsync(){loads++}}
+  page.children=Array.from({length:12}, (_,i)=>{
+    const node={id:'2:'+i,type:'FRAME',name:'Frame '+i,parent:page}
+    node.children=[{id:'3:'+i,type:'TEXT',name:'Title',parent:node,characters:'Hello',fontSize:mixed}]
+    return node
+  })
+  const api={root:{id:'0:0',name:'Study',children:[page]},currentPage:{id:'1:1'},
+    get mixed(){mixedReads++;return mixed},
+    async getNodeByIdAsync(id){lookups++;return page.children.find(n=>n.id===id)}}
+  const guards=[]
+  const capture=await appendEvidence(api,{appendTo:page.id,page:page.name},observe,()=>{},fn=>guards.push(fn))
+  assert.deepEqual([loads,lookups,mixedReads],[1,0,12])
+  assert.equal(capture.trees.length,12)
+  for (const tree of capture.trees) {
+    assert.equal(tree.layers[1].fontSize, 'MIXED')
+    assert.deepEqual(tree, await observe(api,{kind:'layers',target:tree.target}))
+  }
+  function validate(){ for (const guard of guards) guard() }
+  validate()
+  page.children[0].children[0].characters='Edited'
+  assert.throws(validate,/reference-changed/)
+  page.children[0].children[0].characters='Hello'
+  page.children.reverse()
+  assert.throws(validate,/destination-changed/)
+  page.children.reverse()
+  page.children.at(-1).parent={id:'1:3',type:'PAGE'}
+  await assert.rejects(appendEvidence(api,{appendTo:page.id,page:page.name},observe,()=>{},()=>{}),/Target moved/)
+})
 
 test('large baseline, execution and observation use separate bounded clocks', () => {
   let now = 0

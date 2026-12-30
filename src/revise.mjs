@@ -25,9 +25,9 @@ import { compare, compareObservation, evidence, restore, save } from './revision
 
 const hash = data => digest(JSON.stringify(data))
 
-export function baseline(root, from, name) {
+export function baseline(root, from, name, resolvePaths = ready) {
   check(typeof name === 'string' && name.startsWith('review-') && uuid(name.slice(7)), 'invalid-review')
-  const ctx = loadPlan(root, from)
+  const ctx = loadPlan(root, from, resolvePaths)
   const directory = privateDir(join(ctx.dir, name))
   const receipt = read(join(directory, 'verified.json'))
   checkBinding(receipt.binding, ctx.plan.binding)
@@ -181,15 +181,15 @@ export function previewRevision(root, input) {
   return result
 }
 
-export function loadRevision(root, operation) {
+export function loadRevision(root, operation, resolvePaths = ready) {
   check(uuid(operation), 'invalid-operation')
-  const paths = ready(root)
+  const paths = resolvePaths(root)
   const dir = privateDir(join(privateDir(join(paths.base, 'revisions')), operation))
   const { plan, digest } = read(join(dir, 'plan.json'))
   check(plan.action === 'revise' && plan.operation === operation && plan.version === 1 &&
     hash(plan) === digest, 'plan-changed')
   checkBinding(plan.binding, paths.binding)
-  const base = baseline(root, plan.parentOperation, plan.baseline)
+  const base = baseline(root, plan.parentOperation, plan.baseline, resolvePaths)
   const parent = base.ctx.plan
   checkBinding(plan.binding, parent.binding)
   const batch = Array.isArray(plan.edit)
@@ -235,14 +235,14 @@ function prepare(ctx, result, persist = true) {
 export async function preflightPrepared(ctx, runtime, validate) {
   check(runtime?.link, 'author-session-unavailable')
   const { operation, action } = ctx.plan
-  checkPrepared(ctx)
+  checkPrepared(ctx, runtime)
   const result = await dispatch(ctx, { link: runtime.link, signal: runtime.signal, request: ctx.request })
   await runtime.link.confirmPreflight?.()
   validate(ctx, result, false)
   // A proposal can be replaced, spent or expire while the plugin exports.
   const current = read(join(ctx.dir, 'plan.json'))
   check(current.digest === ctx.digest && equal(current.plan, ctx.plan), 'plan-changed')
-  checkPrepared(ctx)
+  checkPrepared(ctx, runtime)
   if (ctx.plan.binding) checkBinding(ready(ctx.paths.base).binding, ctx.plan.binding)
   return { operation, action, digest: ctx.digest, verifiedAt: stamp(), writeAuthority: false,
     ...readiness(ctx.plan.binding) }

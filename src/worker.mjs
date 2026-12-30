@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import * as desktop from '../desktop/mac.mjs'
-import { home } from './local.mjs'
+import { home, withRoute } from './local.mjs'
 import { start } from './session.mjs'
 import { reason } from './socket.mjs'
 
@@ -11,7 +11,8 @@ process.once('SIGTERM', cancel)
 process.once('SIGINT', cancel)
 process.once('disconnect', cancel)
 
-process.once('message', async job => {
+process.once('message', packet => withRoute(packet.route, () => run(packet.route ? packet.job : packet)))
+async function run(job) {
   let reply
   try {
     const root = home()
@@ -24,7 +25,7 @@ process.once('message', async job => {
     reply = { result: await start(job, { root, driver: desktop, signal: controller.signal, onError,
       autoReader:job.action === 'read' && !!job.target?.fileKey }) }
   } catch (error) {
-    reply = { error: reason(error) }
+    reply = { error: reason(error), navigation:error.navigation }
   }
   if (!process.connected) return cancel()
   process.send(reply, error => {
@@ -32,4 +33,4 @@ process.once('message', async job => {
     process.off('disconnect', cancel)
     if (process.connected) process.disconnect()
   })
-})
+}

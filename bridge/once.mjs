@@ -19,19 +19,20 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
   let notice
   try {
     const key = () => { try { return figma.fileKey || '' } catch { return '' } }
-    function view() {
+    function view(fileKey = key()) {
       const v = figma.viewport
-      return JSON.stringify([key(), figma.root.id, figma.currentPage.id,
+      return JSON.stringify([fileKey, figma.root.id, figma.currentPage.id,
         figma.currentPage.selection.map(node => node.id), v.center, v.zoom, v.bounds])
     }
-    const initial = view()
+    const originalKey = key()
+    const initial = view(originalKey)
     function check() {
       if (figma.editorType !== 'figma' || (transport ? !transport.valid() : figma.command !== 'pair') ||
           figma.root.name !== job.title || view() !== initial) throw Error('context-changed')
     }
     transfer.monitor(check, post)
     let previous
-    async function snapshot(onGuard) {
+    async function snapshot(onGuard, deferToDraw) {
       check()
       const request = job.sourceIds ? { kind: 'sources', targets: job.sourceIds }
         : { kind: 'layers', target: job.referenceId }
@@ -50,7 +51,7 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
         ? await referenceImages(figma, reference, job.derive, observe, check, pin) : undefined
       const rounds = await roundStamps(figma, check, job.roundBaseIds, onGuard, job.roundBatches)
       check()
-      for (const guard of guards) guard()
+      if (!deferToDraw) for (const guard of guards) guard()
       if (onGuard) for (const guard of guards) onGuard(guard)
       if (check.afterRead) {
         check.afterRead()
@@ -68,9 +69,10 @@ export async function oneShot(figma, job, observe, task, reasons, roundStamps, t
     const claim = await post('claim', {})
     step('pair')
     check()
-    if (!transport) notice = figma.notify('Creative Figma Bridge · ' + claim.code, { timeout: 60000 })
-    const bound = await post('bind', {})
-    if (bound.accept !== true) return
+    const pluginKey = transfer.keySignal(claim, originalKey)
+    if (!transport && pluginKey !== 'mismatch') notice = figma.notify('Creative Figma Bridge · ' + claim.code, { timeout: 60000 })
+    const bound = await post('bind', { pluginKey })
+    if (pluginKey === 'mismatch' || bound.accept !== true) return
     if (notice) notice.cancel()
     notice = null
     check()
@@ -155,7 +157,9 @@ export async function draw(figma, job, snapshot, post, check, step, recipe, make
     }
   }
   const guards = []
-  const before = await snapshot(fn => guards.push(fn))
+  // Run the capture guards once after the last await, then again when the
+  // permit arrives. Observers still validate inside snapshot itself.
+  const before = await snapshot(fn => guards.push(fn), true)
   for (const guard of guards) guard()
   checkRoots()
   const existing = job.appendTo && figma.root.children.find(p => p.id === job.appendTo)
@@ -496,7 +500,8 @@ export async function appendEvidence(figma, job, observe, check, pin, previous) 
   let budget = 24 * 1024 * 1024
   for (const root of roots) {
     if (added.has(root.id)) continue
-    const tree = await observe(figma, { kind:'layers', target:root.id }, undefined, pin)
+    const node = children.get(root.id)
+    const tree = await observe(figma, { kind:'layers', target:root.id }, undefined, pin, undefined, { page, node })
     check()
     // Only the final capture in this one writer can reuse the permit's
     // snapshot. Re-read and guard EVERY tree. An observer always starts cold.
@@ -510,7 +515,6 @@ export async function appendEvidence(figma, job, observe, check, pin, previous) 
     }
     trees.push(tree)
     let png = null
-    const node = children.get(root.id)
     if (budget > 0 && typeof node?.exportAsync === 'function' &&
         tree.layers.some(n => ['VECTOR','ELLIPSE','RECTANGLE'].includes(n.type) && n.absoluteRenderBounds)) {
       let bytes

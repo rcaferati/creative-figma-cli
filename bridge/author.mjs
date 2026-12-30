@@ -40,7 +40,8 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
     }
     // Never inherit a camera or selection from a previous task. Keep the
     // editor identity pinned even during long idle intervals.
-    const identity = JSON.stringify([key(), figma.root.id])
+    const originalKey = key()
+    const identity = JSON.stringify([originalKey, figma.root.id])
     // A document resident targets explicit IDs. A user's ongoing navigation
     // is not a change to those IDs. Enable this only in the paired Desktop
     // runtime, never via a job field or the browser transport.
@@ -50,7 +51,7 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
     if (documentResident) {
       check.documentResident = true
       const read = observe, inspectFrames = inspectDrafts
-      observe = (f, request, fonts, guard) => read(f, request, fonts, guard, true)
+      observe = (f, request, fonts, guard, _, loaded) => read(f, request, fonts, guard, true, loaded)
       inspectDrafts = (f, request, guard, fonts, frame) => inspectFrames(f, request, guard, fonts, frame, true)
     }
     let initial = documentResident ? null : view()
@@ -67,7 +68,7 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
           (check?.tags ? check.tags.read(draft, tag) : draft.getPluginData(tag)) !== config.parentOperation) throw Error('wrong-draft')
     }
     transfer.monitor(check, (route, value) => post(task, route, value))
-    async function snapshot(onGuard) {
+    async function snapshot(onGuard, deferToDraw) {
       check()
       const request = config.sourceIds ? { kind: 'sources', targets: config.sourceIds }
         : { kind: 'layers', target: config.referenceId }
@@ -85,7 +86,7 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
         ? await referenceImages(figma, reference, config.derive, observe, check, pin) : undefined
       const rounds = await roundStamps(figma, check, task.roundBaseIds, onGuard, task.roundBatches)
       check()
-      for (const guard of guards) guard()
+      if (!deferToDraw) for (const guard of guards) guard()
       if (onGuard) for (const guard of guards) onGuard(guard)
       if (check.afterRead) {
         check.afterRead()
@@ -183,9 +184,10 @@ async function author(figma, config, validate, observe, inspectDrafts, inspect, 
     if (typeof claim.code !== 'string' || !/^\d{8}$/.test(claim.code)) throw Error('invalid-code')
     step('pair')
     check()
-    if (!transport) notice = figma.notify('Creative Figma Bridge · ' + claim.code, { timeout: 60000 })
-    const bound = await post(config, 'bind', {})
-    if (bound.accept !== true) throw Error('refused')
+    const pluginKey = transfer.keySignal(claim, originalKey)
+    if (!transport && pluginKey !== 'mismatch') notice = figma.notify('Creative Figma Bridge · ' + claim.code, { timeout: 60000 })
+    const bound = await post(config, 'bind', { pluginKey })
+    if (pluginKey === 'mismatch' || bound.accept !== true) throw Error('refused')
     if (notice) notice.cancel()
     notice = null
     const display = panel ? panel(figma) : () => {}
@@ -432,6 +434,14 @@ export function authorBundle({ url, ticket, proof, title, page, appendTo, refere
   const dynamic = resident && documentResident === true
   const config = dynamic ? { url, ticket, proof, title, resident, documentResident:true } : { url, ticket, proof, title, page, appendTo, referenceId, sourceIds, derive, parentOperation, pageId, frameIds, basePageId, resident, bootstrap, discovery, options, fresh: !!source }
   const data = JSON.stringify(JSON.stringify(config)).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+  return invocation('JSON.parse(' + data + ')', dynamic, browser, source, derive)
+}
+
+export function authorFactory() {
+  return '(figma,config)=>' + invocation('config', true, false)
+}
+
+function invocation(data, dynamic, browser, source, derive) {
   const { observe, inspectDrafts } = readers(browser)
   const create = dynamic
     ? '(f,j,s,a,c,t,exchange) => (' + draw + ')(f,j,s,a,c,t,(...args) => (' + nativeRecipe +
@@ -440,5 +450,5 @@ export function authorBundle({ url, ticket, proof, title, page, appendTo, refere
     source + '\n);return fn(...values)},' + (derive ? derivationTools : 'undefined') + ')' : 'undefined'
   const functions = [validate, observe, inspectDrafts, inspect, capture, revise, inspectPromotion, readPromotion, promote, idleRequests, roundStamps, create,
     browser ? 'undefined' : statusPanel, stagedTransfer, appendEvidence, referenceImages]
-  return '(' + author + ')(figma,JSON.parse(' + data + '),' + functions.join(',') + (browser ? ',transport' : '') + ')\n'
+  return '(' + author + ')(figma,' + data + ',' + functions.join(',') + (browser ? ',transport' : '') + ')\n'
 }

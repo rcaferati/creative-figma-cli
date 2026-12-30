@@ -59,6 +59,14 @@ async function observe(root, operation, { driver, number, codeFromEditor, signal
       error.operationFailure = record
       throw error
     }
+    if (record.reason === 'draft-checkpoint-missing' && action === 'explore') {
+      const current = inspect(root, operation)
+      if (current.heldAppend || current.appendPageId) return {
+        ...record, action, acknowledged, previouslyVerified:false, replayed:false,
+        restriction:current.outcomes.restriction, next:current.next,
+        ...(current.heldAppend ? {heldAppend:current.heldAppend} : {appendPageId:current.appendPageId})
+      }
+    }
     if (row.status === 'verified') {
       const current = inspect(root, operation)
       if (current.observation === 'unavailable' && !needsAttention(current)) {

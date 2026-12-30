@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import test from 'node:test'
 import { crc32, deflateSync } from 'node:zlib'
-import { preview, appendDependencies } from '../src/plan.mjs'
+import { preview, appendDependencies, verifiedRead } from '../src/plan.mjs'
 import { setup, multiDraft, pinRead } from './support/drawing.mjs'
 import { prepareExplore, apply, review as refresh } from '../src/explore.mjs'
 import { context } from '../src/context.mjs'
@@ -12,8 +12,9 @@ import { applyRevision, previewRevision } from '../src/revise.mjs'
 import { applyPromotion, previewPromotion, promotionStatus, reconcile } from '../src/promote.mjs'
 import { runReadyWrite } from '../src/ready-write.mjs'
 import { reconcileOperation } from '../src/recovery.mjs'
-import { inspect, pendingProposal, status as journalStatus } from '../src/journal.mjs'
-import { ready, stageEntry } from '../src/local.mjs'
+import { checkDesktopWrites, inspect, needsAttention, pendingProposal, status as journalStatus } from '../src/journal.mjs'
+import { handoffCheck } from '../src/author.mjs'
+import { ready, record, paths, digest, stageEntry } from '../src/local.mjs'
 
 // A text-dependent pixel exercises the real revision and PNG comparison paths.
 // The synthetic editor uses 12 × 8 frames with one editable text child.
@@ -1617,4 +1618,294 @@ test('streaming a populated page retains every guard and a complete observation 
   assert.equal((await op.recover()).status,'verified')
   assert.equal(d.permits(),1)
   assert.equal(inspect(d.root,op.id).status,'verified')
+})
+
+async function failedAppend(t, otherPage = false) {
+  const documentHash = digest('appendTest')
+  const d = await draft(t, { documentHash })
+  const { root, figma, runtime } = d
+  const page = otherPage ? d.page : figma.currentPage
+  metadata(page)
+  page.appendChild = appendChild
+  const op = await extend(d, page)
+  const { record:original, data } = verifiedRead(root, op.plan.index, ['index'])
+  const before = page.children.length
+  const create = figma.createText
+  figma.createText = () => { throw Error('interrupted') }
+  await assert.rejects(op.run())
+  figma.createText = create
+  assert.equal(page.children.length, before + 1)
+  const failure = inspect(root, op.operation)
+  assert.equal(failure.reason, 'plugin-task-failed')
+  assert.equal(failure.stage, 'run-recipe')
+  const read = await reconcileOperation(root, op.operation, runtime)
+  assert.equal(read.reason, 'draft-checkpoint-missing')
+  assert.equal(read.appendPageId, page.id)
+  assert.equal(read.restriction, 'document')
+  assert.equal(inspect(root, op.operation).outcomes.restriction, 'document')
+  const children = page.children.map(({id, type, name}) => ({id, type, name}))
+  const capture = (data, extras = {}) => record(paths(root), { ...original, id:randomUUID(), session:randomUUID(),
+    observedAt:new Date(Date.parse(read.at) + (data.kind === 'index' ? 2 : 1)).toISOString(),
+    request:data.kind === 'index' ? {kind:'index'} : {kind:'children',target:page.id}, ...extras }, {data})
+  const listing = (nodes = children, fields) => capture({kind:'children',target:page.id,children:nodes}, fields)
+  const newIndex = () => capture(otherPage ? data : {...data, children}).id
+  const recipe = join(root, 'unrelated.mjs')
+  writeFileSync(recipe, readFileSync(d.input.recipe,'utf8').replace("'One', 'Two'", "'Three', 'Four'"))
+  const proposal = (index, fields) => preview(root, { index, title:op.plan.title, page:'Separate page',
+    independentPage:true, blank:true, recipe, ...fields })
+  return { ...d, op, listing, newIndex, children, before, proposal, recipe, original }
+}
+
+test('a runtime failure during wait-for-result protects its page while a different existing page verifies', async t => {
+  const d = await failedAppend(t)
+  const { root, op, approved, runtime, recipe } = d
+  // Reproduce the host's diagnostic with the same simulated partial write.
+  const file = join(root, 'operations', op.operation, 'interruption.json')
+  const original = JSON.parse(readFileSync(file))
+  const incident = JSON.stringify({...original, reason:'recipe-runtime-failed', stage:'wait-for-result'})
+  writeFileSync(file, incident)
+  const inspectFailure = () => inspect(root, op.operation)
+  assert.equal(inspectFailure().outcomes.restriction, 'document')
+  assert.equal(inspectFailure().appendPageId, op.plan.appendTo)
+  assert.throws(() => checkDesktopWrites(root, op.plan), error =>
+    error.message === 'write-unresolved' && error.blocker.operation === op.operation &&
+    error.blocker.restriction === 'document' && error.blocker.appendPageId === op.plan.appendTo)
+  d.listing()
+  const row = inspectFailure()
+  assert.equal(row.outcomes.restriction, 'affected-designs')
+  assert.equal(row.heldAppend.pageId, op.plan.appendTo)
+  const before = JSON.stringify(d.figma.currentPage.children)
+  const index = d.newIndex()
+  const prepare = fields => preview(root, { title:op.plan.title, appendTo:approved.id, recipe,
+    blank:true, index, options:d.input.options, ...fields })
+  const {plan, digest} = prepare()
+  const deny = target => assert.throws(() => checkDesktopWrites(root, target), /write-unresolved/)
+  deny(op.plan)
+  deny(prepare({index:op.plan.index}).plan)
+  const conflict = prepare({appendTo:op.plan.appendTo}).plan
+  assert.throws(() => checkDesktopWrites(root, conflict), error =>
+    error.message === 'write-unresolved' && error.blocker.operation === op.operation &&
+    error.blocker.restriction === 'affected-designs' && error.blocker.heldAppend.pageId === op.plan.appendTo)
+  assert.equal(inspect(root, conflict.operation).status, 'prepared')
+  deny(prepare({recipe:d.input.recipe}).plan)
+  deny({...plan, options:{changed:true}})
+  assert.equal(d.permits(), 1)
+  const {operation} = plan
+  const result = await runReadyWrite(root, {operation,recipe}, runtime, () => ({operation,approve:digest}))
+  assert.equal(result.status, 'verified')
+  assert.equal(result.pageId, approved.id)
+  assert.equal(d.permits(), 2)
+  assert.equal(JSON.stringify(d.figma.currentPage.children), before)
+  assert.equal(readFileSync(file, 'utf8'), incident)
+  assert.equal(inspectFailure().acknowledged, false)
+  assert.equal(inspectFailure().status, 'write-unresolved')
+  assert.deepEqual(inspectFailure().heldAppend, row.heldAppend)
+  deny(op.plan)
+})
+
+async function separateDraft(t, newPage = false) {
+  const d = await failedAppend(t)
+  const { root, runtime, recipe, approved, op } = d
+  d.listing()
+  const held = inspect(root, op.operation).heldAppend
+  const original = JSON.stringify(d.figma.currentPage)
+  const submit = ({ plan, digest }) => runReadyWrite(root, { operation:plan.operation,
+    ...(plan.action === 'explore' && { recipe }) }, runtime, () => ({ operation:plan.operation, approve:digest }))
+  const input = { index:d.newIndex(), title:op.plan.title, recipe, blank:true, options:d.input.options }
+  const result = await submit(newPage ? d.proposal(input.index, { options:input.options }) :
+    preview(root, { ...input, appendTo:approved.id }))
+  assert.equal(result.status, 'verified')
+  const page = d.figma.root.children.find(p => p.id === result.pageId)
+  const frame = page.children.find(f => f.id === result.frames[0].id)
+  const edit = () => previewRevision(root, { from:result.operation, baseline:basename(result.directory),
+    frame:frame.id, node:frame.children[0].id, property:'characters', value:'Updated' })
+  const copy = (dest, source = result) => d.propose(dest, frame.id, source)
+  function unchanged(permits) {
+    assert.equal(d.permits(), permits)
+    assert.equal(JSON.stringify(d.figma.currentPage), original)
+    const prior = inspect(root, op.operation)
+    assert.equal(prior.status, 'write-unresolved')
+    assert.deepEqual(prior.heldAppend, held)
+    assert.throws(() => checkDesktopWrites(root, op.plan), /write-unresolved/)
+  }
+  return { ...d, result, edit, copy, submit, unchanged }
+}
+
+test('an isolated append permits a verified revision and promotion of another batch without replay', async t => {
+  const d = await separateDraft(t)
+  const changed = await d.submit(d.edit())
+  assert.equal(changed.status, 'verified')
+  assert.equal(changed.after, 'Updated')
+  const promoted = await d.submit(await d.copy({newPage:'Delivery'}, changed))
+  assert.equal(promoted.status, 'verified')
+  assert.equal(promoted.copies.length, 1)
+  d.unchanged(4)
+})
+
+test('an isolated append permits a direct promotion from a separate new page to a verified existing page', async t => {
+  const d = await separateDraft(t, true)
+  const copy = await d.copy({destination:d.approved.id})
+  const promoted = await d.submit(copy)
+  assert.equal(promoted.status, 'verified')
+  assert.equal(promoted.destination.id, d.approved.id)
+  d.unchanged(3)
+})
+
+test('reviewed follow-ups check receipts while another worker owns the bridge', async t => {
+  const d = await separateDraft(t)
+  const edit = d.edit()
+  const copy = await d.copy({newPage:'Delivery'})
+  const linked = await d.propose({newPage:'From original reference'})
+  const release = stageEntry(ready(d.root), '// Another worker owns the bridge\n')
+  try {
+    assert.throws(() => ready(d.root), /bridge-not-idle/)
+    checkDesktopWrites(d.root, edit.plan)
+    checkDesktopWrites(d.root, copy.plan)
+    assert.throws(() => checkDesktopWrites(d.root, linked.plan), /write-unresolved/)
+    assert.throws(() => ready(d.root), /bridge-not-idle/)
+    d.unchanged(2)
+  } finally { release() }
+})
+
+test('an isolated append still rejects a held destination or damaged follow-up evidence before pairing', async t => {
+  const d = await separateDraft(t)
+  const { root, op, result } = d
+  const revision = d.edit()
+  const promotion = await d.copy({newPage:'Delivery'})
+  const launches = d.driver.launches
+  const deny = plan => assert.throws(() => checkDesktopWrites(root, plan), e =>
+    e.message === 'write-unresolved' && e.blocker?.operation === op.operation)
+  // A correctly hashed request is still ineligible when its destination is held.
+  const path = join(promotion.dir,'plan.json')
+  const plan = { ...promotion.plan, destination:{ ...promotion.plan.destination, create:false,
+    id:op.plan.appendTo, name:op.plan.page } }
+  const saved = readFileSync(path)
+  writeFileSync(path, JSON.stringify({plan, digest:digest(JSON.stringify(plan))}))
+  await assert.rejects(runReadyWrite(root, {operation:plan.operation}, d.runtime,
+    () => assert.fail('asked for an unsafe copy')), /write-unresolved/)
+  writeFileSync(path, saved)
+  const layers = join(result.directory, 'layers.json')
+  const bytes = readFileSync(layers)
+  for (const {plan} of [revision, promotion]) {
+    checkDesktopWrites(root, plan)
+    deny({...plan, pageId:op.plan.appendTo})
+    deny({...plan, reviewHash:'0'.repeat(64)})
+    appendFileSync(layers, ' ')
+    // Either the damaged drawing or the held append can be visited first.
+    assert.throws(() => checkDesktopWrites(root, plan), e => e.message === 'write-unresolved' &&
+      [op.operation, result.operation].includes(e.blocker?.operation))
+    writeFileSync(layers, bytes)
+    checkDesktopWrites(root, plan)
+  }
+  d.listing(d.children.slice(0,-1))
+  deny(revision.plan)
+  deny(promotion.plan)
+  assert.equal(d.driver.launches, launches)
+  assert.equal(d.permits(), 2)
+})
+
+test('an interactive append cannot bypass a keyed hold by supplying or omitting the launch key', async t => {
+  const d = await failedAppend(t)
+  const { root, runtime, input, op } = d
+  const { plan } = await prepareExplore(root, { 'native-only':true, title:input.title, destination:op.plan.appendTo,
+    recipe:input.recipe, options:JSON.stringify(input.options) }, runtime)
+  assert.equal(plan.documentHash, undefined)
+  assert.equal(plan.recipeHash, op.plan.recipeHash)
+  const launches = d.driver.launches
+  for (const restriction of ['document', 'affected-designs']) {
+    if (restriction === 'affected-designs') d.listing()
+    assert.equal(inspect(root, op.operation).outcomes.restriction, restriction)
+    for (const backgroundKey of [undefined, 'appendTest']) {
+      await assert.rejects(runReadyWrite(root, { operation:plan.operation, recipe:input.recipe, backgroundKey },
+        runtime, () => assert.fail('approval requested')), /write-unresolved/)
+      assert.equal(inspect(root, plan.operation).status, 'prepared')
+    }
+    assert.throws(() => checkDesktopWrites(root, plan, 'anotherFile'), /write-unresolved/)
+    const independent = { ...plan, documentHash:digest('anotherFile') }
+    assert.doesNotThrow(() => checkDesktopWrites(root, independent, 'anotherFile'))
+    assert.equal(d.driver.launches, launches)
+    assert.equal(d.permits(), 1)
+  }
+})
+
+test('a missing checkpoint isolates an interrupted append and a separate page can verify normally', async t => {
+  const d = await failedAppend(t)
+  const { root, op, listing, before, proposal, newIndex, recipe, runtime } = d
+  const receipt = listing()
+  // A directory allocated before the first byte of a read has no evidence.
+  mkdirSync(join(root, 'reads', randomUUID()), { mode:0o700 })
+  const row = inspect(root, op.operation)
+  assert.equal(row.status, 'write-unresolved')
+  assert(needsAttention(row))
+  assert.equal(row.outcomes.execution, 'unknown')
+  assert.equal(row.outcomes.restriction, 'affected-designs')
+  assert.deepEqual(row.heldAppend, {pageId:op.plan.appendTo, before, observedAdditions:1, childrenReceipt:receipt.id})
+  assert.doesNotThrow(() => handoffCheck(root, op.operation))
+  const again = await reconcileOperation(root, op.operation, runtime)
+  assert.deepEqual(again.heldAppend, row.heldAppend)
+  assert.equal(again.replayed, false)
+  const index = newIndex()
+  const deny = target => assert.throws(() => checkDesktopWrites(root,target), /write-unresolved/)
+  const { plan, digest } = proposal(index)
+  deny(op.plan)
+  deny(proposal(op.plan.index).plan)
+  deny(proposal(index, { recipe:d.input.recipe }).plan)
+  deny({...plan, page:op.plan.page})
+  deny({...plan, reference:randomUUID(), referenceId:d.children.at(-1).id})
+  deny({...plan, independentPage:undefined, effect:'append-draft-frames', appendTo:d.approved.id, page:d.approved.name})
+  await assert.rejects(op.run())
+  assert.equal(d.permits(), 1)
+  const { operation } = plan
+  const result = await runReadyWrite(root, { operation, recipe }, runtime, () => ({operation,approve:digest}))
+  assert.equal(result.status, 'verified')
+  assert.equal(d.permits(), 2)
+  assert.equal(d.figma.currentPage.children.length, before + 1)
+  assert.equal(inspect(root, op.operation).status, 'write-unresolved')
+  // A conflicting or damaged observation must revoke the exception even
+  // if a previous call in this process allowed the same independent work.
+  const conflict = listing(d.children.slice(0, before))
+  deny(plan)
+  const receiptPath = join(conflict.directory, 'receipt.json')
+  renameSync(receiptPath, receiptPath + '.missing')
+  assert.equal(inspect(root, op.operation).outcomes.restriction, 'document')
+  deny(plan)
+  writeFileSync(receiptPath, '{}', { mode:0o600 })
+  deny(plan)
+  assert.throws(() => handoffCheck(root, op.operation), /write-unresolved/)
+})
+
+test('a different file, old observation, same reader, corrupt data or reordered siblings cannot narrow a hold', async t => {
+  const {root, listing, op, children, original, proposal, newIndex} = await failedAppend(t)
+  const deny = () => assert.equal(inspect(root, op.operation).outcomes.restriction, 'document')
+  listing(children, {documentHash:digest('other file')})
+  listing(children, {observedAt:original.observedAt})
+  listing(children, {session:original.session})
+  deny()
+  const receipt = listing()
+  const plan = proposal(newIndex()).plan
+  assert.doesNotThrow(() => checkDesktopWrites(root, plan))
+  const file = join(receipt.directory,'data.json')
+  const bytes = readFileSync(file)
+  appendFileSync(file,' ')
+  deny()
+  assert.throws(() => checkDesktopWrites(root, plan), /write-unresolved/)
+  writeFileSync(file,bytes)
+  listing([...children].reverse())
+  deny()
+})
+
+test('a held append off the current page needs no navigation and cannot tolerate a conflicting recheck', async t => {
+  const {root, figma, op, listing, newIndex, proposal, runtime} = await failedAppend(t, true)
+  const selected = figma.currentPage.id
+  assert.notEqual(selected, op.plan.appendTo)
+  listing()
+  const {plan} = proposal(newIndex())
+  assert.doesNotThrow(() => checkDesktopWrites(root, plan))
+  const page = figma.root.children.find(p => p.id === op.plan.appendTo)
+  page.name += ' renamed'
+  const recheck = await reconcileOperation(root, op.operation, runtime)
+  assert.equal(recheck.reason, 'wrong-draft')
+  assert.equal(inspect(root, op.operation).outcomes.restriction, 'document')
+  assert.throws(() => checkDesktopWrites(root, plan), /write-unresolved/)
+  assert.equal(figma.currentPage.id, selected)
 })

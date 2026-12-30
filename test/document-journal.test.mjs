@@ -61,17 +61,54 @@ for (const action of ['explore', 'revise', 'promote']) {
     assert.throws(() => checkDesktopWrites(d.root, { action: 'promote',
       parentOperation: first.plan.operation, parentDigest: first.digest }), /write-unresolved/)
     assert.doesNotThrow(() => checkDesktopWrites(d.root, other.plan))
-    assert.doesNotThrow(() => checkDesktopWrites(d.root, { action: 'explore' }))
+    const interactive = preview(d.root, d.input).plan
+    assert.throws(() => checkDesktopWrites(d.root, interactive), /write-unresolved/)
     assert.doesNotThrow(() => checkDesktopWrites(d.root, { binding: { backend: 'browser' } }))
     const permits = () => d.driver.endpoints.filter(p => p === '/authorize').length
     const count = permits()
     const proof = await reconcileOperation(d.root, work.plan.operation, d.runtime)
     assert.equal(proof.status, 'verified')
     assert.doesNotThrow(() => checkDesktopWrites(d.root, next.plan))
+    assert.doesNotThrow(() => checkDesktopWrites(d.root, interactive))
     assert.equal(permits(), count)
     assert.equal(d.stats.pages, action === 'promote' ? 2 : 1)
   })
 }
+
+test('an interactive proposal cannot acquire a new file identity at application', async t => {
+  const d = await setup(t)
+  const { operation } = d.grant
+  const before = d.driver.launches
+  await assert.rejects(runReadyWrite(d.root, { operation, recipe:d.input.recipe, backgroundKey:'first' },
+    d.runtime, assert.fail), /document-mismatch/)
+  assert.equal(inspect(d.root, operation).status, 'prepared')
+  assert.equal(d.driver.launches, before)
+  assert.equal(d.stats.pages, 0)
+  assert.equal(d.driver.endpoints.includes('/authorize'), false)
+  const verified = await d.execute()
+  for (const action of ['promote', 'revise']) {
+    const followup = { action, parentOperation:verified.operation, parentDigest:d.grant.approve }
+    assert.throws(() => checkDesktopWrites(d.root, followup, 'other'), /document-mismatch/)
+  }
+})
+
+test('a keyed hold appearing after approval stops an interactive proposal at permit issuance', async t => {
+  let prior
+  const d = await setup(t, { fetch(url) {
+    if (!prior || !url.endsWith('/authorize')) return
+    const { operation } = prior.plan
+    const dir = join(d.root, 'operations', operation)
+    once(dir, 'started.json', { operation, at: stamp(), digest: prior.digest })
+    once(dir, 'issued.json', { operation, at: stamp(), deadline: Date.now() + 60000 })
+  } })
+  prior = preview(d.root, keyed(d))
+  const { operation } = d.grant
+  await assert.rejects(runReadyWrite(d.root, { operation, recipe:d.input.recipe },
+    d.runtime, () => d.grant), /write-unresolved/)
+  assert.equal(inspect(d.root, operation).status, 'refused')
+  assert.equal(inspect(d.root, prior.plan.operation).status, 'write-unresolved')
+  assert.equal(d.stats.pages, 0)
+})
 
 test('a permit issued during approval is detected before consuming a new keyed proposal', async t => {
   const d = await setup(t)

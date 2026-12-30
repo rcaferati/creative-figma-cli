@@ -105,3 +105,22 @@ test('keyed startup never repeats an uncertain, claimed, changed or unpinned act
     assert.equal(arm,1,mode)
   }
 })
+
+test('a cold editor returning from another Space resumes with a single Pair', async () => {
+  const states = [
+    {ready:false,offSpace:true,reason:'tab-unavailable',reportingRequired:true,inactive:true,registered:true},
+    {ready:true,offSpace:true,documentKey:'matching'},
+    {ready:false,inactive:true,registered:true,reason:'editor-key-unavailable'},
+    {ready:true,offSpace:false,documentKey:'matching'}
+  ]
+  let checks=0, presses=0
+  const driver = {
+    async health() { assert.equal(presses,0); return states[checks++] },
+    async pairingDelay() { assert.equal(presses,0) },
+    async launch() { presses++; return 'sent' }
+  }
+  assert.equal((await waitForPairing(driver,pair)).ready,true)
+  assert.equal(checks,4)
+  assert.equal(await retryingObserver(driver).launch(pair),'sent')
+  assert.equal(presses,1)
+})

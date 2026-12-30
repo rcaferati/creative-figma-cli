@@ -1,3 +1,4 @@
+import { registrationHints } from './desktop-home.mjs'
 import { check, validate } from './commands.mjs'
 import { reason } from './socket.mjs'
 
@@ -56,6 +57,7 @@ const hints = {
   'figma-hidden': 'The Figma window is hidden. Setup needs an accessible editor window.',
   'window-minimized': 'The Figma window is minimized. Setup needs an accessible editor window.',
   'inactive-window-required': 'Close any open Figma dialog. Keep the Mac unlocked and Figma visible, unminimized and in the background. Return to the terminal before rerunning setup.',
+  ...registrationHints,
   'bridge-registration-required': registration,
   'registration-conflict': 'A different or duplicate Creative Figma Bridge was detected. Check the development plugins and their manifest paths.',
   'registration-unknown': 'Check the English Plugins → Development menu in Figma Desktop. Setup could not confirm whether the bridge is installed.',

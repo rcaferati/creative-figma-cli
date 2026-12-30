@@ -1,6 +1,6 @@
 {
   "name": "creative-figma",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Preview designs locally with bundled CAPE Render, then create and revise editable Figma layers with independent verification of every write.",
   "author": "Rafael Caferati",
   "license": "MIT",

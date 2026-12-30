@@ -53,6 +53,10 @@ function transport(limits) {
     }
     return send(route, JSON.stringify({ parts, units: text.length }))
   }
+  // Only the authenticated claim carries the expected Desktop key. Never
+  // put it in the staged program, a task, or a persisted observation.
+  sendEvidence.keySignal = (claim, actual) => !claim.expectedKey ? 'unverified'
+    : !actual ? 'unavailable' : actual === claim.expectedKey ? 'matching' : 'mismatch'
   sendEvidence.monitor = (check, post) => {
     check.limits = limits
     check.entry = async data => {

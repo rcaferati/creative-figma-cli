@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import * as desktop from '../desktop/mac.mjs'
 import { startAuthor } from './author.mjs'
 import { backgroundBinding, check } from './commands.mjs'
-import { home } from './local.mjs'
+import { home, withRoute } from './local.mjs'
 import { uuid } from './plan.mjs'
 import { reason } from './socket.mjs'
 
@@ -28,8 +28,7 @@ async function next(message) {
   return answer
 }
 
-async function run() {
-  const job = await next()
+async function run(job) {
   check(job?.action === 'start' && uuid(job.from) &&
     Object.keys(job).every(k => ['action', 'from', 'backgroundKey', 'managed', 'capture', 'recipePath'].includes(k)), 'invalid-resident-command')
   const binding = backgroundBinding(job.backgroundKey)
@@ -55,10 +54,11 @@ async function run() {
 }
 
 try {
-  await run()
+  const packet = await next()
+  await withRoute(packet?.route, () => run(packet?.route ? packet.job : packet))
 } catch (error) {
   cancel()
-  if (process.connected) send({ error: reason(error) })
+  if (process.connected) send({ error: reason(error), navigation:error.navigation })
 } finally {
   if (process.connected) process.disconnect()
 }

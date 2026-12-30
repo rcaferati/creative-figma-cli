@@ -6,7 +6,7 @@ import { setup } from './support/drawing.mjs'
 import { runReadyWrite } from '../src/ready-write.mjs'
 import { apply } from '../src/explore.mjs'
 import { inspect } from '../src/journal.mjs'
-import { ready } from '../src/local.mjs'
+import { digest, ready } from '../src/local.mjs'
 
 function attempt(d, ask, runtime = d.runtime, input = {}) {
   return runReadyWrite(d.root, { operation: d.grant.operation, recipe: d.input.recipe, ...input }, runtime, ask)
@@ -127,8 +127,31 @@ test('recapture after approval detects intervening changes before any permit', a
   assert.equal(inspect(d.root, d.grant.operation).status,'refused')
 })
 
+test('a one-shot writer cannot pair against another file with the same title', async t => {
+  const d = await setup(t, {documentHash:digest('RequestedFile')})
+  d.figma.fileKey = 'AnotherFile'
+  await assert.rejects(attempt(d, assert.fail, { ...d.runtime, codeFromEditor:assert.fail },
+    {backgroundKey:'RequestedFile'}), /document-mismatch/)
+  untouched(d)
+})
+
+test('a file key change after preflight prevents a permit', async t => {
+  const d = await setup(t, {documentHash:digest('ExpectedFile')})
+  const backgroundKey = 'ExpectedFile'
+  d.figma.fileKey = backgroundKey
+  const driver = { async launch(options) {
+    return { ...await d.driver.launch(options), readPairingCode: async () => d.driver.code }
+  } }
+  await assert.rejects(attempt(d, () => {
+    d.figma.fileKey = 'AnotherFile'
+    return d.grant
+  }, { ...d.runtime, driver }, { backgroundKey }), /context-changed/)
+  assert.equal(d.stats.pages, 0)
+  assert.equal(existsSync(join(d.dir,'issued.json')),false)
+})
+
 test('background key pairs both launches and waits through repeated idle polls without a second question', async t => {
-  const d=await setup(t)
+  const d=await setup(t, {documentHash:digest('exampleFile')})
   let prompts=0, launches=0
   const driver={async launch(options) {
     assert.equal(options.backgroundKey,'exampleFile')

@@ -29,7 +29,7 @@ export const help = [
   '    Author sessions support review, revision, promotion and reconciliation. Every write is independently verified.',
   '  creative-figma resident start --from UUID [--background-key KEY] [--document]',
   '    --document accepts new recipes on the same file. Desktop requires a key. Chrome requires a bound owner.',
-  '  creative-figma resident status',
+  '  creative-figma resident status [--background-key KEY]',
   '  creative-figma resident hold --resident UUID  (keep a managed Desktop connection for 10 minutes while preparing work)',
   '  creative-figma resident release --resident UUID  (resume normal idle checks, without stopping the bridge)',
   '  creative-figma resident attach --resident UUID --from UUID  (start an author session without relaunching)',
@@ -111,6 +111,14 @@ export function backgroundBinding(backgroundKey) {
   if (backgroundKey === undefined) return {}
   check(key(backgroundKey), 'invalid-background-key')
   return { backgroundKey }
+}
+
+// A restricted plugin can lack fileKey. An older plugin that supplied no
+// signal at all has not checked the claimed key and cannot bind a writer.
+export function checkWriterIdentity(expected, signal) {
+  check(signal !== undefined, 'resident-handoff-required')
+  check(expected ? signal === 'matching' || signal === 'unavailable' : signal === 'unverified',
+    'document-mismatch')
 }
 const title = s => typeof s === 'string' && s.length <= 256 && s.trim() === s && s && !/[\x00-\x1f\x7f]/.test(s)
 

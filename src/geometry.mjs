@@ -236,6 +236,19 @@ export function roundedChild(node, seen, ancestor, key, derived, axis, size, tol
     if (endStep > step && endStep <= 1/256 && span <= endStep &&
         sharedEdges(src, dst, axis, size, delta, endStep)) return true
   }
+  // Promotion can also cross a grid boundary after the child origin has
+  // rounded. Bound the extra step by the unchanged layout extent, never
+  // by the observed paint. Both edges must agree on one child movement.
+  if (!derived && far && key === 'absoluteRenderBounds' && (Math.abs(offset) <= step || inherited) &&
+      (node.type === 'TEXT' || (node.type === 'VECTOR' && node.vectorPaths?.length)) &&
+      node.rotation === 0 && node.effects?.length === 0 && node[size] > 0 &&
+      node[size] === node.absoluteBoundingBox[size] && node[size] === seen.absoluteBoundingBox[size] &&
+      measured(src, axis, size) && measured(dst, axis, size)) {
+    const end = Math.max(Math.abs(a + node[size]), Math.abs(b + node[size]))
+    const endStep = 2 ** (Math.floor(Math.log2(end)) - 23)
+    if (endStep > step && endStep <= 1 / 256 && span <= endStep &&
+        sharedEdges(src, dst, axis, size, b - a, endStep)) return true
+  }
   if (key !== 'absoluteRenderBounds' || offset === 0 || span > step) return false
   // Opposite half-step errors can change the span by an entire step.
   // Both endpoint intervals must intersect, including midpoint parity.

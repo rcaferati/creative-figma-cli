@@ -1,6 +1,10 @@
+import { documentListener } from './pool.mjs'
+import { remaining } from './availability.mjs'
+import { distinct, otherDocument } from './routing.mjs'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { backgroundBinding, check, validate, sessionControl } from './commands.mjs'
+import { idleShutdown } from './resident-idle.mjs'
 import { persistent, sessionInfo } from './continuity.mjs'
 import { ready, record, digest } from './local.mjs'
 import { receiver } from './receiver.mjs'
@@ -45,20 +49,28 @@ export function retryingObserver(driver) {
       catch (error) {
         const code = reason(error)
         const unsent = code === 'pair-start-interrupted'
-        if (!unsent && (armed || !transient.has(code))) throw error
+        const busy = pairingBusy(code) || (options.park && ['route-view-busy','desktop-busy','launcher-busy'].includes(code))
+        if (!unsent && (armed || (!transient.has(code) && !busy))) throw error
         if (unsent) {
           if (!driver.health || (armed && typeof checkStage !== 'function')) throw error
           if (armed) checkStage()
         }
-        if ((unsent || pairingBusy(code)) && driver.health) {
-          if (attempt === waits.length) throw Error('pairing-deferred')
+        if (attempt === waits.length) {
+          if (code === 'editor-off-space') throw error
+          if ((unsent || busy) && driver.health) throw Error('pairing-deferred')
+          throw error
+        }
+        // No claim, no Pair press. Relinquish the shared launcher while
+        // waiting so another document can still start.
+        const resume = await options.park?.()
+        if ((unsent || busy) && driver.health) {
           budget ??= pairingBudget()
           const health = await waitForPairing(driver, options, { reason:code }, budget)
           check(canAttemptPairing(health), health.reason || 'editor-not-ready')
         } else {
-          if (attempt === waits.length) throw error
           await delay(waits[attempt], undefined, { signal })
         }
+        await resume?.()
         if (armed) checkStage()
       }
     }
@@ -86,7 +98,7 @@ export function captureBaseline(title, node, options, sources) {
 }
 
 async function session(job, {
-  root, driver, signal, number, idle = job.persistent ? persistent.idle : idleMs,
+  root, driver, signal, number, idle, readerIdlePolicy,
   pairing = pairMs, claimTimeout, onError = () => {}, codeFromEditor, autoReader = false
 }, capture) {
   validate(job)
@@ -110,19 +122,35 @@ async function session(job, {
   let busy = true
   const controller = new AbortController()
   const prompt = new AbortController()
+  // A short idle period is a chance to retire, not evidence that the next
+  // request can launch. Only the automatic keyed reader has a restart path.
+  const automatic = keyedResident && driver.restartHealth && idle === undefined
+    ? idleShutdown({
+      settleRenewal: signal => channel.settleRenewal(signal),
+      eligible() {
+        if (busy || !detached || failure || closing || Date.now() >= expires) return 'busy'
+        return channel.status().state === 'connected' ? null : 'connection'
+      },
+      probe: signal => driver.restartHealth({title:job.target.title, backgroundKey, signal}),
+      retire: () => close().catch(onError)
+    }, {quietMs:idleMs, burstMs:idleMs, ...readerIdlePolicy}) : undefined
+  idle ??= (job.persistent || automatic) ? persistent.idle : idleMs
   function close() {
     if (closing) return closing
     clearTimeout(timer)
+    automatic?.suspend()
     stopSocket?.()
     signal?.removeEventListener('abort', abort)
-    closing = (async () => {
-      try { await channel?.close() } finally {
-        if (!releasing) {
-          desktop?.close()
-          await desktop?.closed
-        }
+    async function releaseDesktop() {
+      if (automatic) await automatic.drain()
+      if (!releasing) {
+        desktop?.close()
+        await desktop?.closed
       }
-    })()
+    }
+    // A one-shot reader still owns the native launcher until cleanup has
+    // confirmed restoration. Keep its route registered through that check.
+    closing = channel ? channel.close(releaseDesktop) : releaseDesktop()
     return closing
   }
   function interrupt(error) {
@@ -173,6 +201,7 @@ async function session(job, {
       await desktop.closed
       active()
       detached = true
+      channel.released()
       until = Date.now() + persistent.lifetime
     }
     count++
@@ -183,25 +212,51 @@ async function session(job, {
       id, session, read: count, reused: count > 1, request: command.request, binding: paths.binding && binding !== 'paired-instance' ? 'browser-key' : binding,
       ...(paths.binding && { backend: 'browser', browser: paths.binding, instance: driver.instance }),
       titleHash: digest(job.target.title),
+      ...(backgroundKey && !paths.binding && {documentHash:digest(backgroundKey)}),
       documentWrites: 0, reader: last ? 'closed' : capture ? 'private' : detached ? 'persistent' : 'reusable',
+      ...(backgroundKey && count === 1 && desktop.route && (last || detached) &&
+        {desktopRoute:{method:desktop.route,restored:true}}),
       ...(backgroundKey && count === 1 ? { backgroundPaired: true } : {}),
       ...(detached ? { ...(paths.binding ? { browserVerified: true } : readiness()), expiresAt: new Date(until).toISOString(),
         idleTimeoutMs: idle, remainingReads: last ? 0 : maxReads - count } : {}),
       elapsedMs: Math.round(performance.now() - startTime),
       observedAt: new Date().toISOString()
     }, verified)
-    if (!last && !capture) await available(idle)
+    if (!last && !capture) {
+      await available(idle)
+      automatic?.detached()
+    }
     return receipt
   }
   async function handle(command) {
+    if (command?.action === 'reader-route' || command?.action === 'reader-yield') {
+      active()
+      const stop = command.action === 'reader-yield'
+      check(keyedResident && detached && !paths.binding && typeof command.forAuthor === 'boolean' &&
+        Object.keys(command).length === (stop ? 7 : 4), 'reader-session-required')
+      check(!busy && Date.now() < expires && channel.status().state === 'connected', 'reader-busy')
+      const same = command.titleHash === digest(job.target.title) && command.fileHash === digest(job.target.fileKey)
+      check((command.forAuthor && same) || distinct(command,job.target.title,job.target.fileKey), 'reader-target-mismatch')
+      if (!stop) return {reader:session, reads:count}
+      check(command.reader === session && command.reads === count, 'reader-busy')
+      // Delivery can outlast a successful readiness probe.
+      check(Number.isSafeInteger(command.deadline) && remaining(command.deadline)>0, 'pairing-deferred')
+      busy = true
+      await close()
+      return {reader:session, stopped:true}
+    }
     validate(command)
     if (keyedResident && command.action === 'health') {
       active()
+      const targetKey = command.backgroundKey ?? command.target.fileKey
+      if (targetKey && !paths.binding && command.target.title !== job.target.title &&
+        targetKey !== job.target.fileKey) return otherDocument('reader')
       check(command.target?.title === job.target.title &&
         (command.backgroundKey ?? command.target.fileKey) === job.target.fileKey, 'reader-target-mismatch')
       const ready = !!detached && !busy && Date.now() < expires && channel.status().state === 'connected'
       return { local:'initialized', manifest:paths.manifest, ready, identityVerified:false,
-        desktop:{ready,transport:'reader',desktopReleased:detached} }
+        desktop:{ready,transport:'reader',desktopReleased:detached},
+        ...(automatic && {idleShutdown:automatic.status()}) }
     }
     check(command.action === 'end-reads' || command.action === 'read' || sessionControl(command.action), 'read-only-session')
     active()
@@ -220,11 +275,14 @@ async function session(job, {
           if (failure) await close()
         }
       }
-      return { ...sessionInfo('reader', session, channel, idle, expires, until, paths.binding), remainingReads: maxReads - count }
+      return { ...sessionInfo('reader', session, channel, idle, expires, until, paths.binding),
+        ...(automatic && {idleShutdown:automatic.status()}), remainingReads: maxReads - count }
     }
     if (command.action === 'read') {
       if (detached) check(channel.status().state !== 'reconnecting', 'session-reconnecting')
-      check(command.target.title === job.target.title && command.target.fileKey === job.target.fileKey, 'reader-target-mismatch')
+      check(command.target.title === job.target.title &&
+        (command.target.fileKey === job.target.fileKey || (keyedResident && command.session === session)),
+      'reader-target-mismatch')
       if (job.persistent) {
         check(!command.once, 'conflicting-session')
         if (detached) check(command.session === session, 'reader-session-required')
@@ -233,6 +291,7 @@ async function session(job, {
       check(!command.once || (job.action === 'pair' && !count), 'end-reads-before-once')
     }
     busy = true
+    automatic?.suspend()
     clearTimeout(timer)
     try {
       if (command.action === 'end-reads') {
@@ -253,10 +312,12 @@ async function session(job, {
     // checks the URL, the plugin must also match any key it can report.
     const wire = autoReader ? { action:'pair', target:job.target, persistent:keyedResident } : job
     channel = await receiver({ paths, job:wire,
-      number, onFailure: interrupt, maxReads })
+      number:number ?? (backgroundKey && !capture ? documentListener({role:'reader',key:backgroundKey,
+        session,driver,title:job.target.title,signal:controller.signal,onFailure:interrupt}) : undefined), onFailure: interrupt, maxReads })
     active()
     const launcher = backgroundKey ? retryingObserver(driver) : driver
     desktop = await launcher.launch({
+      manifest: paths.manifest, park:channel.park,
       ...(autoReader ? {title:job.target.title} : job.target), ...(paths.binding && { reader: true }),
       ...(backgroundKey && { backgroundKey, write: false }),
       command: wire.action === 'pair' ? 'Pair' : 'Read only', signal: controller.signal,

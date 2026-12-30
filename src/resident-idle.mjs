@@ -114,7 +114,7 @@ export function idleShutdown({ eligible, probe, retire, settleRenewal, onHold },
   }
   // During handoff let a cancelled native check restore accessibility
   // reporting and release the launcher lock before another worker starts.
-  return { detached, suspend, hold, release,
+  return { detached, suspend, hold, release, blocker:eligible,
     creativeHoldUntil: () => heldUntil > Date.now() ? new Date(heldUntil).toISOString() : undefined,
     status: () => state, drain: () => Promise.allSettled(probes) }
 }

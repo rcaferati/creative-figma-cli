@@ -216,9 +216,9 @@ export function validReferenceMode(plan) {
     plan.referenceId === null && plan.referenceHash === null && plan.sources === undefined && plan.derive === undefined
 }
 
-export function loadPlan(root, operation) {
+export function loadPlan(root, operation, resolvePaths = ready) {
   check(uuid(operation), 'invalid-operation')
-  const paths = ready(root)
+  const paths = resolvePaths(root)
   const dir = privateDir(join(privateDir(join(paths.base, 'operations')), operation))
   const { plan, digest } = read(join(dir, 'plan.json'))
   check(plan.operation === operation && plan.action === 'explore' && plan.version === 1 &&

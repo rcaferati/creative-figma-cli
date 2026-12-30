@@ -266,7 +266,8 @@ test('operator reviews exact effects after writer verification and before observ
     assert.doesNotMatch(result.stderr, /[\x1b\u202e]/)
     if (recipe) assert.match(result.stderr, /trusted plugin code/)
     assert.deepEqual(JSON.parse(result.stdout), {
-      operation, status: 'verified', referenceUnchanged: true, next: 'creative-figma context --operation ' + operation
+      operation, status: 'verified', referenceUnchanged: true, next: 'creative-figma context --operation ' + operation,
+      routing: {connection:'unknown',dispatch:'acknowledged',verification:'verified',delivery:'verified'}
     })
   }
 })

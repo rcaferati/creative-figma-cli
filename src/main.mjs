@@ -1,15 +1,19 @@
+import { revalidateRoute } from './pool.mjs'
+import { progress } from './availability.mjs'
+import { yieldReader } from './routing.mjs'
 import { fork } from 'node:child_process'
 import { readPrivate } from './private-platform.mjs'
 import { join } from 'node:path'
 import { platform } from 'node:os'
 import * as desktop from '../desktop/mac.mjs'
 import { check, validate, sessionControl } from './commands.mjs'
-import { home, initialize, ready, paths, digest } from './local.mjs'
+import { currentRoute, home, initialize, ready, paths, digest } from './local.mjs'
 import { listen } from './receiver.mjs'
 import { reuse, reason } from './socket.mjs'
 import { browserHome } from './browser-home.mjs'
 import { taskTimeout } from './task-budget.mjs'
 import { browserRequest, browserStatus } from './browser-client.mjs'
+import { registrationHints } from './desktop-home.mjs'
 import { checkSetup } from './setup.mjs'
 import { pairingBusy } from './pair-readiness.mjs'
 
@@ -22,10 +26,11 @@ function worker(job) {
       child.disconnect()
       reject(new Error('worker-timeout'))
     }, 230000)
-    child.once('message', reply => {
+    child.on('message', reply => {
+      if (progress(reply)) return
       clearTimeout(timeout)
       child.unref()
-      if (reply.error) reject(new Error(reply.error))
+      if (reply.error) reject(Object.assign(new Error(reply.error),{navigation:reply.navigation}))
       else resolve(reply.result)
     })
     child.once('error', error => {
@@ -36,7 +41,7 @@ function worker(job) {
       clearTimeout(timeout)
       reject(new Error('worker-disconnected'))
     })
-    child.send(job)
+    child.send(currentRoute() ? { route:currentRoute(), job } : job)
   })
 }
 
@@ -53,6 +58,7 @@ export async function run(job, {
     if (job.target?.fileKey) check(job.target.fileKey === browser.binding.fileKey, 'document-mismatch')
   }
   if (job.action === 'init' || job.action === 'setup') {
+    if (job.action === 'setup') driver.registration?.(root)
     const lock = await listen((_req, res) => res.writeHead(403).end(), number)
     let held = true
     try {
@@ -83,11 +89,32 @@ export async function run(job, {
       manifest = ready(root).manifest
       local = 'initialized'
     } catch (error) { local = reason(error) }
-    const result = await driver.health(job.backgroundKey ? { ...job.target, backgroundKey: job.backgroundKey } : job.target)
-    return { platform: platform(), local, manifest, desktop: result,
+    let registration
+    try { registration = driver.registration?.(root) }
+    catch (error) {
+      const code = reason(error)
+      return { platform:platform(), local, manifest, ready:false, identityVerified:false,
+        desktop:{ ready:false, reason:code }, next:registrationHints[code] }
+    }
+    const result = await driver.health(key && driver.routeHealth ? { title:job.target.title, backgroundKey:key } :
+      job.backgroundKey ? { ...job.target, backgroundKey:job.backgroundKey } : job.target)
+    if (registration === 'missing' && result.registered) {
+      return { platform:platform(), local, manifest, ready:false, identityVerified:false,
+        desktop:{ ready:false, reason:'bridge-registration-unverified' }, next:registrationHints['bridge-registration-unverified'] }
+    }
+    return { platform: platform(), local, manifest, desktop: result, ...(registration && { registration }),
+      ...(key && manifest && !result.ready && driver.routeHealth &&
+        ['inactive-target-required','tab-unavailable'].includes(result.reason) && {
+          userActionRequired:false,
+          next:'Use the intended keyed command directly. The launcher checks whether a covered background route is safe. Never ask to switch tabs, cancel another project or change connectors.'
+        }),
       ...(key && manifest && !result.ready && pairingBusy(result.reason) && {
         userActionRequired:false,
         next:'Leave the editor alone. The intended keyed command handles a temporary busy editor automatically. Do not ask the user to switch apps, change pages or close a menu.'
+      }),
+      ...(key && manifest && result.reason === 'editor-off-space' && {
+        userActionRequired:false, queued:false,
+        next:'The keyed command waits for a reachable editor before pairing. A tab on another desktop can still report its key without running a new plugin. Leave windows and desktops alone. Do not force a handshake.'
       }),
       ready: !!job.target && result.ready === true && !!manifest, identityVerified: false }
   }
@@ -113,7 +140,26 @@ export async function run(job, {
     }
     const limits = ['layers', 'sources', 'render'].includes(job.request?.kind)
       ? { timeout: taskTimeout } : undefined
-    const response = socket && await reuse(socket, job, limits)
+    let response
+    try { response = socket && await reuse(socket, job, limits) }
+    catch (error) {
+      if (browser || job.action !== 'read' || !job.target.fileKey || job.code || job.session) throw error
+      if (reason(error) === 'reader-target-mismatch') {
+        if (currentRoute() || !await yieldReader(root,job.target.title,job.target.fileKey,{driver})) throw error
+      } else {
+        // The old reader had already been paired. Discard partial bytes,
+        // never resume a Pair command or a caller-pinned session.
+        if (!currentRoute() || !(['reader-disconnected','bridge-disconnected','session-reconnecting'].includes(reason(error)) ||
+            ['ECONNRESET','EPIPE'].includes(error.code))) throw error
+        const owner = await revalidateRoute(root,job.target.fileKey)
+        if (owner) {
+          check(owner.role === 'reader','resident-mismatch')
+          response = await reuse(socket,job,limits)
+          check(response && response.session === owner.session && response.documentHash === digest(job.target.fileKey),'reader-disconnected')
+        }
+        // Only an absent registration permits the normal keyed cold path.
+      }
+    }
     if (response) return response
     check(job.session === undefined, 'reader-session-unavailable')
     if (job.action === 'end-reads') return { ended: false }
@@ -121,12 +167,13 @@ export async function run(job, {
       const { browserDocument, observeDocument } = await import('./document.mjs')
       if (!browser || await browserDocument(root)) {
         const result = await observeDocument(root, { title:job.target.title, optional:true },
-          { backgroundKey:job.target.fileKey }, { action:'observe', target:job.target, request:job.request })
+          { driver, backgroundKey:job.target.fileKey, routeRead:true }, { action:'observe', target:job.target, request:job.request })
         if (result) return result
       }
     }
     check(job.target.fileKey && !job.code, 'pairing-required')
   }
+  if (!browser) driver.registration?.(root, true)
   ready(root)
   return browser ? browserRequest(root, { action: 'reader', job }) : launch(job)
 }

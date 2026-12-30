@@ -7,7 +7,7 @@ import { authCommand, authorizationStatus, automaticAuthorization, proposalAutho
 import { guidedResult } from '../src/onboarding.mjs'
 import { bindBrowser, browserHome } from '../src/browser-home.mjs'
 import { history, inspect } from '../src/journal.mjs'
-import { initialize } from '../src/local.mjs'
+import { digest, initialize } from '../src/local.mjs'
 import { checkGrant } from '../src/plan.mjs'
 import { runReadyWrite } from '../src/ready-write.mjs'
 import { setup } from './support/drawing.mjs'
@@ -138,8 +138,8 @@ test('scope expiry caps permit lifetime and never reverts to the autonomous defa
 })
 
 test('Desktop uses the exact key for both background launches and automatically verifies one scoped write', async t => {
-  const d = await setup(t)
   const backgroundKey = 'ExampleFile'
+  const d = await setup(t, {documentHash:digest(backgroundKey)})
   await authCommand(d.root, ['scoped', '--file-key', backgroundKey], async () => {})
   const { authorization } = automaticAuthorization(d.root, { action: 'explore' }, { backgroundKey })
   let launches = 0

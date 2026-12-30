@@ -302,6 +302,13 @@ export async function health(target) {
   })
   assert.equal(existsSync(registration), false)
   const idle = readFileSync(code, 'utf8')
+  async function expectRetired() {
+    // The shared launcher drains only after the last command and plugin exit.
+    const until = Date.now()+5000
+    while (readFileSync(code,'utf8') !== idle && Date.now() < until)
+      await new Promise(resolve=>setTimeout(resolve,50))
+    assert.ok(readFileSync(code,'utf8') === idle, 'Desktop entry did not return to idle')
+  }
   assert.match(idle, /figma\.closePlugin\(\)/)
   const fresh = run('setup', '--json')
   assert.equal(fresh.ready, true)
@@ -342,6 +349,9 @@ export async function health(target) {
     assert.throws(() => run('read', '--title', 'BusyFixture', '--file-key', 'SampleKey'), error => {
       const result = JSON.parse(error.stderr)
       assert.equal(result.error, 'pairing-deferred')
+      assert.equal(result.routing.connection,'deferred')
+      assert.equal(result.routing.queued,false)
+      assert.equal(result.routing.dispatch,'unknown')
       assert.equal(result.status, 'deferred')
       assert.equal(result.userActionRequired, false)
       assert.equal(result.queued, false)
@@ -349,7 +359,7 @@ export async function health(target) {
       assert.doesNotMatch(error.stderr, /BusyFixture|SampleKey/)
       return error.status === 1 && !error.stdout
     })
-    assert.equal(readFileSync(code, 'utf8'), idle)
+    await expectRetired()
     assert.throws(() => run('read', '--title', 'Copy', '--file-key', 'Copy123'), error =>
       JSON.parse(error.stderr).error === 'plugin-context-mismatch')
     const solo = run(...inspect, '--once')
@@ -371,7 +381,7 @@ export async function health(target) {
     assert.deepEqual(run('end-reads'), { ended: false })
     assert.throws(() => run('read', '--title', 'Last Light', '--session', first.session),
       error => JSON.parse(error.stderr).error === 'reader-session-unavailable')
-    assert.equal(readFileSync(code, 'utf8'), idle)
+    await expectRetired()
     const recipe = join(installed, 'examples', 'last-light', 'posters.mjs')
     const { plan } = run('explore', '--title', 'Last Light', '--index', first.id,
       '--reference', layers.id, '--recipe', recipe, '--page', 'New Review')
@@ -479,7 +489,7 @@ export async function health(target) {
       assert.equal(owner.writeAuthority, false)
       assert.equal(owner.attached, false)
       assert.equal(run('resident','stop','--resident',owner.resident).stopped, true)
-      assert.equal(readFileSync(code, 'utf8'), idle)
+      await expectRetired()
     }
     assert.equal(run('auth', 'revoke').mode, 'manual')
     assert.equal(run('auth', 'status').mode, 'manual')

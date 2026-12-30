@@ -33,14 +33,14 @@ test('only the keyed Pair item can be dispatched without the editor popup', () =
   assert.match(part('func clearForPairing(', 'func coldHealth()'), /notifications\(pin.editor\)\?\.isEmpty == true/)
   assert.match(code, /clearForPairing\(settle: true\).*\{ return reason \}/)
   assert.equal(code.match(/clearForPairing\(\)/g).length, 1)
-  assert.match(code, /arm\(\).*nativePairItem\(\).*CFEqual\(current, item\)/)
+  assert.match(code, /arm\(\).*nativeSurface\(pin.editor\),\s+let current = nativePairItem\(\), CFEqual\(current, item\)/)
   assert.match(code, /registered\(\), validTarget\(\), canPress\(current\), !incompleteAX, pipeStatus\(\) == 0\s+else \{ return "pair-start-interrupted" \}/)
   assert.match(code, /guard performPress\(current\) else \{ return "dispatch-interrupted" \}/)
   assert.equal(code.match(/performPress/g).length, 1)
   assert.doesNotMatch(source, /AXUIElementSetAttributeValue\([^\n]*(?:AXValue|AXSelected"|AXFocused|AXMain")/)
 })
 
-test('off-Space keyed Pair distinguishes pre-press refusals from uncertain delivery', {
+test('native keyed Pair checks the covered editor again after arming and never dispatches twice', {
   skip: process.platform !== 'darwin'
 }, () => {
   fixture(`
@@ -51,8 +51,11 @@ test('off-Space keyed Pair distinguishes pre-press refusals from uncertain deliv
     coldPin = ColdPin(offSpace: true, tab: "tab", editor: "editor")
     var scenario = "", armed = false, incompleteAX = false
     var actions: [String] = [], messages: [String] = []
-    func run(_ state: TabState) -> String? { fatalError("unexpected popup") }
+    func run(_ state: TabState) -> String? {actions.append("editor"); return nil}
     func nativePairItem() -> String? { armed && scenario == "replaced" ? "other" : "Pair" }
+    func stableNativeSurface() -> Bool { scenario != "covered" }
+    func nativeSurface(_ e:String) -> Bool { precondition(armed && e == "matching"); return scenario != "exposed" }
+    func coveredEditor() -> Bool { scenario != "exposed" }
     func clearForPairing(settle: Bool = false) -> String? {
       precondition(settle != armed)
       return armed && scenario == "notification" ? "editor-not-ready" : nil
@@ -81,16 +84,26 @@ test('off-Space keyed Pair distinguishes pre-press refusals from uncertain deliv
       precondition(sendColdPair() == reason, mode)
       precondition(actions == presses && messages == (sent ? ["SENT"] : []), mode)
     }
+    check("otherSpace", "editor-off-space", [])
+    precondition(!armed)
+    coldPin = ColdPin(offSpace:false, tab:"tab", editor:"matching")
     for mode in ["cancel", "notification", "target", "unregistered", "disabled", "eof", "incomplete", "replaced"] {
       check(mode, "pair-start-interrupted", [])
     }
     check("uncertain", "dispatch-interrupted", ["Pair"])
     check("expired", "desktop-context-lost", ["Pair"], true)
     check("normal", nil, ["Pair"], true)
+    check("covered", nil, ["editor"])
+    check("exposed", "pair-start-interrupted", [])
+    check("replaced", "pair-start-interrupted", [])
+    check("notification", "pair-start-interrupted", [])
+    check("uncertain", "dispatch-interrupted", ["Pair"])
+    check("expired", "desktop-context-lost", ["Pair"], true)
+    check("normal", nil, ["Pair"], true)
   `)
 })
 
-test('keyed health requires a pressable Main menu only on the current Space', {
+test('keyed health recognizes a covered native route only without an editor menu', {
   skip: process.platform !== 'darwin'
 }, () => {
   const swift = `
@@ -104,6 +117,8 @@ test('keyed health requires a pressable Main menu only on the current Space', {
     var registration = "ready", available = true
     var actions = ["AXShowMenu", "AXScrollToVisible"]
     var items = ["popup"]
+    var fallback = false
+    func nativeSurface(_ e:String) -> Bool { fallback && items.isEmpty && e == "matching" }
     func controls(_ node: String) -> [String] { items }
     func children(_ node: String) -> [String] { [] }
     func role(_ node: String) -> String { "AXPopUpButton" }
@@ -176,10 +191,15 @@ test('keyed health requires a pressable Main menu only on the current Space', {
     expanded = false
     items = []
     check("editor-not-ready", reportingRequired: true)
-    off = true
+    fallback = true
     check(nil)
     items = ["popup"]
-    check(nil)
+    check("editor-not-ready", reportingRequired: true)
+    items = []
+    off = true
+    check("editor-off-space")
+    items = ["popup"]
+    check("editor-off-space")
     available = false
     check("menu-unavailable")
     registration = "missing"
@@ -207,6 +227,8 @@ test('keyed dispatch and idle restart checks scope reporting and only dispatch c
     let target = request, window = "window"
     var pinned: String?, windowError: String?, beforeEnable: String?
     var actionable = true, observed = 0, uncertainSpace = false, matchingTitle = true
+    var native = false
+    func stableNativeSurface() -> Bool { native && flag }
     enum TabState { case missing, selected, conflict }
     func windowIssue() -> String? { windowError }
     func title(_ item: String) -> String { matchingTitle ? target.title : "Other" }
@@ -284,7 +306,10 @@ test('keyed dispatch and idle restart checks scope reporting and only dispatch c
     check(nil, ["pair"])
     popup = .pending
     off = true
-    check(nil, ["pair"])
+    check("editor-off-space", [])
+    beforeEnable = "tab-unavailable"
+    check("editor-off-space", [])
+    beforeEnable = nil
     off = false
     check(nil, ["enable", "pair", "restore"])
     failure = "dispatch-interrupted"
@@ -297,12 +322,12 @@ test('keyed dispatch and idle restart checks scope reporting and only dispatch c
     restoreFails = false
     failure = nil
     afterEnable = "editor-key-unavailable"
-    check("editor-not-ready", ["enable", "restore"])
+    check("editor-key-unavailable", ["enable", "restore"])
     afterEnable = "document-mismatch"
-    check("editor-not-ready", ["enable", "restore"])
+    check("document-mismatch", ["enable", "restore"])
     afterEnable = nil
     enableFails = true
-    check("editor-not-ready", ["enable", "restore"])
+    check("reporting-unavailable", ["enable", "restore"])
     enableFails = false
     restoreFails = true
     check("reporting-restore-failed", ["enable", "pair", "restore"])
@@ -318,7 +343,8 @@ test('keyed dispatch and idle restart checks scope reporting and only dispatch c
       events = []
       observed = 0
       let original = flag
-      precondition(restartReadiness() == reason)
+      let observedReason = restartReadiness()
+      precondition(observedReason == reason, "expected \\(String(describing: reason)), got \\(String(describing: observedReason))")
       precondition(events == expected)
       precondition(stuck || flag == original)
     }
@@ -344,14 +370,18 @@ test('keyed dispatch and idle restart checks scope reporting and only dispatch c
     restart("document-mismatch")
     pinned = nil
     beforeEnable = "editor-key-unavailable"
-    restart("editor-key-unavailable")
+    afterEnable = "editor-key-unavailable"
+    restart("editor-key-unavailable", ["enable", "restore"])
     beforeEnable = "tab-unavailable"
     afterEnable = "document-mismatch"
-    restart("editor-not-ready", ["enable", "restore"])
+    restart("document-mismatch", ["enable", "restore"])
     beforeEnable = nil
     afterEnable = nil
     actionable = false
     restart("editor-not-ready", ["enable", "restore"])
+    native = true
+    restart(nil, ["enable", "restore"])
+    native = false
     actionable = true
     restart(nil, ["enable", "restore"])
     precondition(observed == 2)
@@ -633,4 +663,217 @@ test('editor readiness waits passively and only the interrupted owner can close 
     }
   `
   fixture(swift)
+})
+
+test('coverage binds a single editor window and requires opaque coverage on every screen', {
+  skip:process.platform !== 'darwin'
+}, () => {
+  fixture(`
+    import Foundation
+    import CoreGraphics
+    ${part('func windowCovered(', 'struct RouteOrigin')}
+    let screens = [CGRect(x:0,y:0,width:700,height:900), CGRect(x:700,y:0,width:500,height:900)]
+    func row(_ owner:Int32, _ x:Double, _ width:Double, _ alpha:Double = 1)->[String:Any] {
+      let frame = CGRect(x:x,y:0,width:width,height:800)
+      return [kCGWindowOwnerPID as String:owner,kCGWindowBounds as String:frame.dictionaryRepresentation,
+         kCGWindowLayer as String:0,kCGWindowAlpha as String:alpha]
+    }
+    let left = row(1,0,700), right = row(1,700,500)
+    let main = row(2,320,800), accessory = row(2,400,100)
+    func covered(_ rows:[[String:Any]])->Bool { windowCovered(rows,screens,editor:2,caller:1) }
+    precondition(covered([left,right,main]))
+    precondition(!covered([left,main,right]))
+    precondition(!covered([left,row(1,700,500,0.9),main]))
+    precondition(!covered([left,accessory,main]))
+    precondition(!covered([left,right,main,accessory]))
+    precondition(!covered([left,right]))
+  `)
+})
+
+test('covered switching, keyed editor identity, failed dispatch and restoration use one guarded route', {
+  skip:process.platform !== 'darwin'
+}, () => {
+  const open = source.slice(source.indexOf('func openFile('),source.indexOf('func confirmTab('))
+  assert.match(open,/config.activates = false/)
+  assert.match(open,/config.createsNewApplicationInstance = false/)
+  assert.match(open,/config.promptsUserIfNeeded = false/)
+  assert.match(open,/opened\?\.processIdentifier == app.processIdentifier/)
+  const route = part('func routeToEditor(', 'if command == "Health"', text =>
+    text.slice(0,text.indexOf('  // A cleanup failure takes precedence'))+'  _ = prior\n  return perform()\n}')
+  fixture(`
+    import Foundation
+    struct Target { let title:String; var backgroundKey:String? }
+    typealias AXUIElement = Int
+    ${part('struct RouteOrigin', 'func currentEditorKey')}
+    let target = Target(title:"Destination",backgroundKey:"B")
+    var request = target, originalTitle = "Origin", selected = "Origin", scenario = ""
+    var events = [String](), routeKind = "", incompleteAX = false
+    var covered = true, clock = 0.0
+    let root = 3, window = 4, reporting = "reporting"
+    func attribute(_ r:Int,_ key:String) -> Any? {
+      key == "AXSelected" ? (r == 1 ? selected == "Origin" : selected == target.title) : true
+    }
+    func uptime() -> Double { clock += 0.6; return clock }
+    func tabs(_ e:Int) -> [Int] {
+      if scenario == "duplicate" { return [1,2,3] }
+      return scenario == "missing" && events.isEmpty ? [1] : [1,2]
+    }
+    func matches(_ e:Int,_ name:String) -> Bool { name == (e == 1 ? "Origin" : target.title) }
+    func tabGroup(_ e:Int) -> Int? { 0 }
+    func canPress(_ e:Int) -> Bool { true }
+    func nativePairItem() -> Int? { 5 }
+    ${part('func unique(', 'func submenu(')}
+    func CFEqual(_ a:Int,_ b:Int) -> Bool { a == b }
+    func title(_ w:Int) -> String { selected }
+    func windowIssue() -> String? { scenario == "active" ? "figma-foreground" : nil }
+    func registered() -> Bool { true }
+    func checkCoverage() -> Bool { covered && scenario != "visible" }
+    ${part('var routeCoverageLost', 'func checkCoverage(')}
+    func offSpaceState() -> Bool? { false }
+    func idleEditor(_ items:Int) -> Bool { true }
+    func controls(_ w:Int) -> Int { 1 }
+    func restartReadiness() -> String? { nil }
+    func coldDispatch() -> String? {
+      events.append("pair")
+      if scenario == "takeover" { selected = "Elsewhere" }
+      if scenario == "uncovered" {
+        covered = false
+        precondition(!coveredEditor())
+        covered = true
+      }
+      return scenario == "dispatch" ? "dispatch-interrupted" : nil
+    }
+    enum Readiness { case refused, pending, ready }
+    func waitFor(_ n:Int,_ body:()->Readiness) -> Bool { body() == .ready }
+    ${part('func sameDestination(', '// For an absent document')}
+    func pipeStatus() -> Int { 0 }
+    func performPress(_ item:Int) -> Bool {
+      events.append(item == 1 ? "restore" : "tab")
+      selected = item == 1 ? "Origin" : target.title
+      return true
+    }
+    func openFile(_ key:String) -> Bool { events.append("open-"+key); selected = target.title; return true }
+    ${part('func selectedEditorTab(', '// After a tab change')}
+    func routedEditor(_ key:String) -> String? {
+      precondition(key == currentEditorKey())
+      events.append("verify-" + key)
+      return scenario == "loading" ? "route-editor-unavailable" : nil
+    }
+    func emit(_ text:String) {}
+    func currentEditorKey() -> String? {
+      if selected == "Origin" { return "A" }
+      return scenario == "wrong-key" ? "C" : "B"
+    }
+    ${route}
+    func expect(_ mode:String, _ expected:[String], _ error:String? = nil, probe:Bool = false) {
+      scenario = mode; originalTitle = "Origin"; selected = originalTitle; events = []
+      routeKind = "selected"; routeCoverageLost = false
+      precondition(routeToEditor(probe) == error && events == expected, mode)
+      precondition(mode == "takeover" || mode == "uncovered" || selected == "Origin")
+    }
+    expect("active", [], "figma-foreground")
+    expect("visible", [], "route-view-busy")
+    expect("duplicate", [], "route-unavailable")
+    expect("missing", [], probe:true)
+    expect("missing", ["open-B","verify-B","pair","restore"])
+    expect("loading", ["tab","verify-B","restore"], "route-editor-unavailable")
+    expect("wrong-key", ["tab","restore"], "route-target-unconfirmed")
+    expect("existing", ["tab","verify-B","pair","restore"])
+    expect("dispatch", ["tab","verify-B","pair","restore"], "dispatch-interrupted")
+    expect("takeover", ["tab","verify-B","pair"], "route-restore-unconfirmed")
+    expect("uncovered", ["tab","verify-B","pair"], "route-restore-unconfirmed")
+  `)
+})
+
+test('a routed editor must settle before pinning even when the tab title and URL already match', {
+  skip:process.platform !== 'darwin'
+}, () => {
+  fixture(`
+    typealias AXUIElement = Int
+    enum Readiness { case ready, refused, pending }
+    struct Pin { let editor:Int; let offSpace:Bool }
+    let window = 0
+    var incompleteAX = false, current = 0, pins = 0
+    var coldPin:Pin?
+    var roots = [Int]()
+    func editorRoots(_ w:Int) -> [Int] { [current] }
+    func editorKey(_ e:Int) -> String? { e == 0 ? "wrong" : "B" }
+    func coveredEditor() -> Bool { true }
+    func CFEqual(_ a:Int, _ b:Int) -> Bool { a == b }
+    func coldContext() -> String? {
+      pins += 1; coldPin = Pin(editor:current,offSpace:false); return nil
+    }
+    func popupReadiness() -> Readiness { current == 1 ? .pending : .ready }
+    var alternative = false
+    func nativeSurface(_ e:Int) -> Bool { alternative && e == 1 }
+    func waitFor(_ n:Int,_ test:()->Readiness) -> Bool {
+      for root in roots {
+        current = root
+        if test() == .ready { return true }
+      }
+      return false
+    }
+    ${part('func routedEditor(', 'func routeToEditor(')}
+    roots = [0,0]; precondition(routedEditor("B") == "route-target-unconfirmed")
+    roots = [1,1]; precondition(routedEditor("B") == "route-editor-unavailable")
+    roots = [2,3,4]; precondition(routedEditor("B") != nil && pins == 0)
+    roots = [1,2,3,3]; precondition(routedEditor("B") == nil && current == 3 && pins == 1)
+    alternative = true
+    roots = [1,1]; precondition(routedEditor("B") == nil && current == 1 && pins == 2)
+  `)
+})
+
+test('restoration uses two fresh samples, never overwrites a takeover and never presses twice', {
+  skip:process.platform !== 'darwin'
+}, () => {
+  const restore = part('func restoreTab(', '// After a tab change')
+  fixture(`
+    import Foundation
+    typealias AXUIElement = Int
+    struct Target { let title:String; let backgroundKey:String? }
+    struct RouteOrigin { let tab:Int; let key:String; let destination:Int?; let name:String }
+    let target = Target(title:"Destination",backgroundKey:"B"), request = target
+    let origin = RouteOrigin(tab:1,key:"A",destination:2,name:"Origin")
+    let window = 4
+    var name = target.title, key = "B", incompleteAX = true
+    var presses = 0, samples = 0, clock = 0.0, scenario = ""
+    func uptime() -> Double { clock += 0.6; return clock }
+    func title(_ e:Int) -> String { name }
+    func currentEditorKey() -> String { key }
+    func CFEqual(_ a:Int, _ b:Int) -> Bool { a == b }
+    func coveredEditor() -> Bool { scenario != "uncovered" || samples == 0 }
+    func canPress(_ e:Int) -> Bool { true }
+    func tabs(_ e:Int) -> [Int] { scenario == "duplicate" ? [1,1,2] : [1,2] }
+    func tabGroup(_ e:Int) -> Int? { 0 }
+    func attribute(_ e:Int, _ key:String) -> Any? { false }
+    func matches(_ e:Int,_ s:String) -> Bool { e == 1 }
+    func unique(_ items:[Int], _ include:(Int)->Bool) -> Int? {
+      let candidates = items.filter(include)
+      return candidates.count == 1 ? candidates[0] : nil
+    }
+    func selectedEditorTab(_ t:String, _ k:String, _ e:Int?) -> Int? {
+      samples += 1
+      if scenario == "takeover" { name = "Elsewhere"; return nil }
+      if scenario == "stale" && samples == 1 { incompleteAX = true; return nil }
+      if scenario == "rename" && samples == 2 { key = "C" }
+      return key == k && name == t ? e : nil
+    }
+    func performPress(_ e:Int) -> Bool {
+      precondition(samples >= 2 && !incompleteAX && e == 1)
+      presses += 1
+      if scenario != "unanswered" { name = "Origin"; key = "A" }
+      return false // Transport failure can still mean the press arrived.
+    }
+    func emit(_ line:String) {}
+    ${restore}
+    for mode in ["stale","takeover","uncovered","duplicate","rename","unanswered","already"] {
+      scenario = mode; presses = 0; clock = 0; samples = 0; incompleteAX = true
+      name = mode == "already" ? "Origin" : target.title
+      key = mode == "already" ? "A" : "B"
+      let ok = restoreTab(origin)
+      precondition(ok == (mode == "stale" || mode == "already"))
+      precondition(presses == (mode == "stale" || mode == "unanswered" ? 1 : 0))
+      precondition(incompleteAX)
+    }
+  `)
 })

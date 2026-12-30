@@ -1,11 +1,12 @@
 import { taskBudget } from './task-budget.mjs'
+import { inlineAppendRecheck } from './write-attempt.mjs'
 import { join } from 'node:path'
 import { checkReference, pinReference } from './reference-ink.mjs'
 import { verify } from './verify.mjs'
 import { inspect as journalEntry, checkBrowserWrites, checkDesktopWrites } from './journal.mjs'
 import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual as equal } from 'node:util'
-import { check } from './commands.mjs'
+import { check, checkWriterIdentity } from './commands.mjs'
 import { fontFields } from './font-diagnostics.mjs'
 import { assertDecodable } from './pixel-diff.mjs'
 import { copyFields, protectedInk } from './verify-copy.mjs'
@@ -199,6 +200,7 @@ function checkSiblings(ctx, state, result, permit) {
 }
 
 function checkState(ctx, state, newPage, destination, reviewRequest, result) {
+  let siblings
   if (!equal(state?.reference, ctx.reference)) {
     if (ctx.plan.action === 'explore') {
       ctx.referenceChanges = []
@@ -226,7 +228,7 @@ function checkState(ctx, state, newPage, destination, reviewRequest, result) {
   if (plan.appendTo) {
     check(!newPage || newPage === plan.appendTo, 'wrong-draft')
     if (plan.action === 'explore') {
-      if (!newPage) appendSnapshot(ctx, state)
+      if (!newPage) siblings = appendSnapshot(ctx, state)
       else if (!reviewRequest || journalEntry(ctx.paths.base, plan.operation).status !== 'verified') {
         const permit = read(join(ctx.dir, 'issued.json'))
         checkSiblings(ctx, state, result, permit)
@@ -270,6 +272,7 @@ function checkState(ctx, state, newPage, destination, reviewRequest, result) {
     const view = ctx.plan.action === 'promote' ? state.before.source?.view : state.before.view
     check(state.index.pages.some(page => page.id === view?.page), 'invalid-view')
   }
+  return siblings
 }
 
 function validateCreation(plan, result) {
@@ -299,7 +302,7 @@ export async function dispatch(ctx, options) {
   }
 }
 
-async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, grant, request, prepare, link, backgroundKey, session }, step) {
+async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, grant, request, prepare, link, backgroundKey, session, startAppend }, step) {
   const revision = ctx.plan.action === 'revise'
   const promotion = ctx.plan.action === 'promote'
   const write = Boolean(source || prepare)
@@ -365,7 +368,8 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
       (!prior || total === prior.total), 'unexpected-bridge-message')
     counts.set(kind, { completed, total })
     link?.progress?.(completed, total)
-    deadline(budget.progress())
+    deadline(budget.progress(kind, completed === total))
+    if (write && phase === 'bound' && kind === 'append') step('capture-baseline')
   }
   const receive = async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*')
@@ -462,10 +466,11 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         step('pair')
         phase = 'claimed'
         deadline(60000)
-        return reply({ code })
+        return reply({ code, expectedKey:backgroundKey })
       }
       if (!link && req.url === '/bind') {
         active('claimed')
+        checkWriterIdentity(backgroundKey, data?.pluginKey)
         phase = 'pairing'
         await started.promise
         await desktop.checkContext()
@@ -485,10 +490,9 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         active('bound')
         phase = 'checking'
         step('capture-baseline')
-        checkState(ctx, data, request?.pageId)
+        baselineSiblings = checkState(ctx, data, request?.pageId)
         prepare?.(data.before, false)
         baseline = baselineHash(data)
-        if (source && plan.appendTo) baselineSiblings = appendSnapshot(ctx, data)
         await desktop.checkContext()
         active('checking')
         // The document-bound plugin now guards the file, selection and view.
@@ -530,28 +534,31 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         active(deferred ? 'rechecking' : 'bound')
         phase = 'authorizing'
         step('authorize')
-        checkState(ctx, data, request?.pageId)
+        pinned = checkState(ctx, data, request?.pageId)
         if (source && plan.appendTo && link) {
           check(link.appendPin?.operation === plan.operation, 'stale-baseline')
-          sameSiblings(link.appendPin.snapshot, appendSnapshot(ctx, data), 'stale-baseline')
+          sameSiblings(link.appendPin.snapshot, pinned, 'stale-baseline')
         }
         if (deferred) {
           check(baseline === baselineHash(data), 'stale-baseline')
-          if (baselineSiblings) sameSiblings(baselineSiblings, appendSnapshot(ctx, data), 'stale-baseline')
+          if (baselineSiblings) sameSiblings(baselineSiblings, pinned, 'stale-baseline')
         }
         writerPages = data.index.pages
         const before = prepare ? prepare(data.before) : undefined
         if (link) link.check(ctx)
         else if (!detached) await desktop.checkContext()
         active('authorizing')
-        pinned = source && plan.appendTo ? appendSnapshot(ctx, data) : undefined
+        if (source && inlineAppendRecheck(plan, link)) {
+          check(typeof startAppend === 'function', 'preflight-required')
+          startAppend()
+        }
         const siblings = pinned && pinSiblings(ctx, pinned)
         const pins = source && data.referenceImages ? pinReference(ctx, data.referenceImages) : undefined
         if (!source) ctx.issuedReference = data.reference
         // Capture can take minutes. A different operation may have been
         // issued since preflight. Revalidate the same document at issuance.
         if (plan.binding) checkBrowserWrites(paths.base, plan.binding, plan)
-        else checkDesktopWrites(paths.base, plan)
+        else checkDesktopWrites(paths.base, plan, backgroundKey)
         const permission = checkGrant(ctx, grant, { session, backgroundKey })
         const until = Math.min(permission.until, Date.now() + 10000)
         // Persist before replying. After this point a lost response cannot
@@ -644,6 +651,7 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
       if (privateProof) check(equal(checkpointResult, data.result), 'draft-checkpoint-invalid')
       if (pinned) expandSiblings(pinned, data.state?.append)
       if (write) check(equal(data.state?.index?.pages?.slice(0, writerPages.length), writerPages), 'index-changed')
+      let snapshot
       if (link && !write && request?.observe) {
         check(data.state === null && plan.action === 'explore', 'invalid-task')
       } else if (request?.observedFrame) {
@@ -654,17 +662,18 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
         check(prior.images.every((png,i) => !png || data.state.append.images?.[i]), 'destination-changed')
         checkState(ctx, data.state, plan.appendTo, undefined, undefined,
           { members:[request.observedFrame], order:[request.observedFrame] })
-      } else checkState(ctx, data.state, source || discovery ? data.result.pageId : request.pageId,
+      } else snapshot = checkState(ctx, data.state, source || discovery ? data.result.pageId : request.pageId,
         promotion ? data.result.destination : undefined,
         !write && plan.action === 'explore' ? (discovery && !data.result.missing
           ? { pageId: data.result.pageId, frameIds: data.result.frameIds } : request) : undefined, data.result)
       if (link && request?.baseline && plan.appendTo) {
         checkAdmission(data.state, true)
-        const snapshot = appendSnapshot(ctx, data.state)
+        check(snapshot, 'stale-baseline')
         if (link.appendPin) {
           check(link.appendPin.operation === plan.operation, 'stale-baseline')
           sameSiblings(link.appendPin.snapshot, snapshot, 'stale-baseline')
         } else link.appendPin = { operation:plan.operation, snapshot }
+        link.appendPin.measuredMs = Math.max(link.appendPin.measuredMs ?? 0, budget.elapsed())
       }
       if (revision || promotion) {
         const view = write ? data.view : promotion ? data.result.source.view : data.result.view
@@ -723,14 +732,15 @@ async function runOnce(ctx, { driver, number, codeFromEditor, signal, source, gr
       }
       phase = 'bound'
       step(write ? 'wait-for-task' : 'observe')
-      deadline(budget.begin(link.appendPin?.snapshot))
+      const pin = link.appendPin?.operation === plan.operation ? link.appendPin : undefined
+      deadline(budget.begin(pin?.snapshot, pin?.measuredMs))
       await link.submit(task())
       if (split) link.progress(0, request.frameIds.length)
       return await outcome.promise
     }
     step('launch')
     desktop = await driver.launch({
-      title: plan.title, command: 'Pair', write, signal: cancel.signal,
+      title: plan.title, manifest: paths.manifest, command: 'Pair', write, signal: cancel.signal,
       ...(backgroundKey && { backgroundKey }),
       onReady({ documentKey }) {
         active('opening')

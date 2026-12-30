@@ -21,14 +21,14 @@ function chunk(name, payload) {
 }
 
 // A vertical boundary at x=500. The blue channel is flat across it.
-function png(changes, height, alpha = 255) {
+function png(changes, height, alpha = 255, left = [176,96,24,alpha]) {
   const header = Buffer.alloc(13)
   header.writeUInt32BE(1000)
   header.writeUInt32BE(height, 4)
   header[8] = 8
   header[9] = 6
   const line = Buffer.alloc(4001)
-  line.fill(Buffer.from([176, 96, 24, alpha]), 1, 2001)
+  line.fill(Buffer.from(left), 1, 2001)
   line.fill(Buffer.from([24, 32, 24, alpha]), 2001)
   const scanlines = Buffer.alloc(line.length * height, line)
   for (const [y, value = [40, 40, 24, alpha], x = 500] of changes) {
@@ -81,6 +81,121 @@ test('the absolute limit still applies when the frame could allow more than 64 c
   const { renderEvidence } = verifyRenderedCopy(...args, { reportMismatch: true }).pixels
   assert.deepEqual(renderEvidence, { classification: 'mismatch', changedPixels: 65,
     totalPixels: 6500000, maxChannelDelta: 16, pixelLimit: 64 })
+})
+
+
+// A small rounded offset under a large parent translation. No difference in
+// local coordinates or editable fields is permitted by the layer check.
+function inkPair(changes, { x = 16384, left = 500.1, height = 400, alpha = 255 } = {}) {
+  const args = inputs(changes, { x, height, alpha })
+  for (const frame of args.slice(0, 2)) {
+    const root = frame.layers[0], local = Math.fround(left)
+    const bounds = { x:Math.fround(root.x + local), y:10, width:20, height:height-20 }
+    frame.layers.push({ id:frame.id.split(':')[0]+':2', type:'RECTANGLE', parentId:frame.id,
+      x:local, y:10, width:20, height:height-20, rotation:0, visible:true, opacity:1, isMask:false,
+      relativeTransform:[[1,0,local],[0,1,10]], effects:[], strokes:[],
+      fills:[{type:'SOLID', opacity:1, visible:true}], absoluteBoundingBox:bounds, absoluteRenderBounds:bounds })
+  }
+  return args
+}
+
+const trace = Array.from({length:24}, (_, i) => [i+20, [46,41,24,255]])
+test('a thin edge requires a matching translated child and retains the full pixel count', () => {
+  const args = inkPair(trace)
+  const proof = verifyRenderedCopy(...args).pixels.renderEvidence
+  assert.deepEqual(proof, {classification:'bounded-edge', method:'translated-ink',
+    changedPixels:24, totalPixels:400000, maxChannelDelta:22, pixelLimit:97, coverage:528})
+  assert.throws(() => verifyRenderedCopy(...args, { translatedInk:false }), /copy-pixels-mismatch/)
+  args[1].layers[1].x += 1/1024
+  assert.throws(() => verifyRenderedCopy(...args), /copy-layer-mismatch/)
+})
+
+test('rounded geometry cannot excuse off-layer, flat, dense, oversized, transparent or recoloured pixels', () => {
+  for (const args of [
+    inkPair(trace, { x:0 }), inkPair(trace, { x:1024 }), inkPair(trace, { left:500 }),
+    inkPair(trace, { left:520.1 }), inkPair(trace, { alpha:254 }),
+    inkPair([...trace, [50, [46,41,24,255], 510]]),
+    inkPair([...trace, [25, [46,41,24,255], 501]]),
+    inkPair([...trace, [80, [60,41,24,255]]]),
+    inkPair([...trace, [80, [46,41,24,250]]]),
+    inkPair([...trace, [80, [46,41,29,255]]]),
+    inkPair(Array.from({length:99}, (_, i) => [i+20])),
+    inkPair(Array.from({length:80}, (_, i) => [i+20, [50,41,24,255]]))
+  ]) assert.throws(() => verifyRenderedCopy(...args), /copy-pixels-mismatch/)
+  for (const props of [{visible:false}, {opacity:0}, {effects:[{type:'BLUR'}]}]) {
+    const args = inkPair(trace)
+    for (const frame of args.slice(0,2)) Object.assign(frame.layers[1],props)
+    assert.throws(() => verifyRenderedCopy(...args), /copy-pixels-mismatch/)
+  }
+})
+
+test('the streaming reader applies the same translated ink proof across scanlines', () => {
+  const result = verifyRenderedCopy(...inkPair(trace, {height:2200}))
+  assert.equal(result.pixels.renderEvidence.method, 'translated-ink')
+  assert.equal(result.pixels.changedPixels, trace.length)
+})
+
+function strokedPair(changes, data = 'M 0 0 L 0 380 L 20 380', props = {}) {
+  const args = inkPair(changes)
+  for (const frame of args.slice(0,2)) Object.assign(frame.layers[1], {
+    type:'VECTOR', vectorPaths:[{data}], fills:[], strokes:[{type:'SOLID',visible:true,opacity:1}],
+    strokeAlign:'CENTER', strokeWeight:1, ...props
+  })
+  return args
+}
+
+test('a long antialiased stroke needs the same real segment under the pixels in both renders', () => {
+  const run = Array.from({length:150}, (_, i) => [20+i, [46,41,24,255]])
+  const args = strokedPair(run)
+  const proof = verifyRenderedCopy(...args).pixels.renderEvidence
+  assert.equal(proof.method,'translated-stroke')
+  assert.equal(proof.pathPixels,run.length)
+  assert.equal(proof.pathCoverage,run.length*22)
+  for (const invalid of [
+    strokedPair(run, 'M 0 0 L 20 0 L 20 380'),
+    strokedPair(run, 'M 0 0 L 0 12 L 20 380'),
+    strokedPair(run, 'M 0 0 C 10 40 10 100 0 380'),
+    strokedPair(run, undefined, {dashPattern:[4,6]}),
+    strokedPair(run, undefined, {strokeWeight:20}),
+    strokedPair([...run, [24, [46,41,24,255],501], [25, [46,41,24,255],501]])
+  ]) assert.throws(() => verifyRenderedCopy(...invalid), /copy-pixels-mismatch/)
+})
+
+test('a dim edge needs the same translucent rectangle above the rounded artwork', () => {
+  const changes = Array.from({length:15}, (_, i) => [i+20, [27,35,24,255]])
+  const args = strokedPair(changes)
+  args[3] = png([],400,255,[42,50,24,255])
+  args[4] = png(changes,400,255,[42,50,24,255])
+  assert.throws(() => verifyRenderedCopy(...args), /copy-pixels-mismatch/)
+  const cover = inkPair([], {left:490.1})
+  for (let i = 0; i < 2; i++) {
+    const overlay = cover[i].layers[1]
+    overlay.id = (i+1) + ':3'
+    Object.assign(overlay, {opacity:.7, cornerRadius:0, blendMode:'NORMAL'})
+    overlay.fills[0].blendMode = 'NORMAL'
+    args[i].layers.push(overlay)
+  }
+  assert.equal(verifyRenderedCopy(...args).pixels.renderEvidence.method,'translated-ink')
+  for (const frame of args.slice(0,2)) frame.layers[2].opacity = 1
+  assert.throws(() => verifyRenderedCopy(...args), /copy-pixels-mismatch/)
+})
+
+test('a 2x2 group needs two independent crossing strokes in the same neighbourhood', () => {
+  const changes = [20,21].flatMap(y => [[y, [160,88,24,255],499],[y]])
+  const args = inkPair(changes,{left:490.1})
+  for (let i = 0; i < 2; i++) {
+    const node = args[i].layers[1]
+    Object.assign(node,{type:'VECTOR', strokeWeight:1, strokeAlign:'CENTER', strokes:node.fills,
+      fills:[], vectorPaths:[{data:'M 9.9 0 L 9.9 380'}]})
+    const sibling = structuredClone(node)
+    sibling.id = (i+1) + ':3'
+    args[i].layers.push(sibling)
+  }
+  assert.throws(() => verifyRenderedCopy(...args), /copy-pixels-mismatch/)
+  for (const f of args.slice(0,2)) f.layers[2].vectorPaths[0].data = 'M 0 11 L 20 11'
+  assert.equal(verifyRenderedCopy(...args).pixels.renderEvidence.method,'translated-stroke')
+  for (const f of args.slice(0,2)) f.layers[2].vectorPaths[0].data = 'M 0 90 L 20 90'
+  assert.throws(() => verifyRenderedCopy(...args), /copy-pixels-mismatch/)
 })
 
 const picks = [{ source: '1:1' }]

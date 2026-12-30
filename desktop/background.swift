@@ -101,12 +101,12 @@ func canPress(_ item: AXUIElement) -> Bool {
 
 signal(SIGPIPE, SIG_IGN)
 guard CommandLine.arguments.count == 2, let command = CommandLine.arguments.last,
-  ["Health", "RestartHealth", "Import", "SetupTitle"].contains(command) || commands.contains(command),
+  ["Health", "RestartHealth", "RouteHealth", "Import", "SetupTitle"].contains(command) || commands.contains(command),
   let line = readLine(), let request = try? JSONDecoder().decode(Target.self, from: Data(line.utf8)),
   (request.manifest != nil) == (command == "Import"),
-  command != "RestartHealth" || request.backgroundKey != nil,
+  !["RouteHealth","RestartHealth"].contains(command) || request.backgroundKey != nil,
   request.backgroundKey.map({ key in
-    ["Health", "RestartHealth", "Pair"].contains(command) && request.fileKey == nil && !request.title.isEmpty &&
+    ["Health", "RestartHealth", "RouteHealth", "Pair"].contains(command) && request.fileKey == nil && !request.title.isEmpty &&
       key.range(of: "\\A[A-Za-z0-9]{1,128}\\z", options: .regularExpression) != nil
   }) ?? true,
   !request.title.isEmpty || (!commands.contains(command) && request.fileKey == nil)
@@ -128,7 +128,7 @@ guard let originalMain = child(root, "AXMainWindow") else {
 let initial = caller.processIdentifier
 // A selected tab can belong to a second, already visible editor window.
 // Pin it separately. Neither the main nor focused window may be moved.
-let originalTitle = title(originalMain)
+var originalTitle = title(originalMain)
 let target = request.title.isEmpty && ["Import", "SetupTitle"].contains(command)
   ? Target(title: originalTitle, fileKey: nil, manifest: request.manifest) : request
 let visible = attribute(root, "AXWindows") as? [AXUIElement] ?? []
@@ -296,8 +296,9 @@ func pipeStatus(_ timeout: Int32 = 0) -> Int16 {
   if poll(&source, 1, timeout) < 0 { return errno == EINTR ? 0 : Int16(POLLERR) }
   return source.revents
 }
+var routeKind = "selected"
 func validTarget() -> Bool {
-  if request.backgroundKey != nil { return coldContext() == nil }
+  if request.backgroundKey != nil { return coldContext() == nil && (routeKind == "selected" || coveredEditor()) }
   return background() && tabState() == .selected && identity() != "mismatch" && background()
 }
 func uptime() -> Double { ProcessInfo.processInfo.systemUptime }
@@ -461,7 +462,8 @@ func press(_ label: String, _ menu: inout EditorMenu) -> Bool {
   return performPress(item)
 }
 func performPress(_ item: AXUIElement) -> Bool {
-  AXUIElementPerformAction(item, "AXPress" as CFString) == .success
+  if routeKind != "selected" && !coveredEditor() { return false }
+  return AXUIElementPerformAction(item, "AXPress" as CFString) == .success
 }
 
 func run(_ initial: TabState) -> String? {
@@ -488,7 +490,7 @@ func run(_ initial: TabState) -> String? {
 }
 
 // Explicit keyed pairing only. Pin the inactive main window, selected shell
-// tab and top-level editor together. Never select or raise a window or tab.
+// tab and top-level editor together before any plugin dispatch.
 struct ColdPin {
   let offSpace: Bool
   let tab: AXUIElement
@@ -554,6 +556,58 @@ func nativePairItem() -> AXUIElement? {
   return item
 }
 
+// The editor can expose a complete web area without its Main menu. A
+// disabled or expanded menu, an empty web area and a modal are different
+// states. None of those permit a native launch.
+func quietEditor(_ editor: AXUIElement) -> Bool {
+  var budget = 3000
+  let end = uptime() + 3
+  var interactive = false
+  func visit(_ node: AXUIElement, _ depth: Int) -> Bool {
+    budget -= 1
+    guard budget >= 0, depth <= 32, !incompleteAX, uptime() < end else { return false }
+    let kind = role(node)
+    if depth > 0 && kind == "AXWebArea" { return true }
+    if ["AXMenu", "AXMenuItem", "AXSheet", "AXDialog"].contains(kind) ||
+        attribute(node,"AXModal") as? Bool == true ||
+        ["AXDialog", "AXSystemDialog", "AXApplicationAlertDialog"].contains(
+          attribute(node,"AXSubrole") as? String ?? "") { return false }
+    if kind == "AXPopUpButton" {
+      guard !matches(node,"Main menu"), attribute(node,"AXExpanded") as? Bool == false else { return false }
+    }
+    if kind == "AXButton" || kind == "AXPopUpButton" {
+      if canPress(node) { interactive = true }
+    }
+    return children(node).allSatisfy { visit($0,depth + 1) }
+  }
+  return visit(editor,0) && interactive && !incompleteAX && uptime() < end
+}
+
+// Only the running app's registered Pair command is eligible. Never open
+// the app menu, press an overlay control or send a second command.
+func nativeSurface(_ editor: AXUIElement) -> Bool {
+  guard let key = request.backgroundKey, !incompleteAX, coveredEditor(),
+    CFEqual(window,originalMain), currentEditorKey() == key, editorKey(editor) == key,
+    controls(window).isEmpty, quietEditor(editor), nativePairItem() != nil,
+    !incompleteAX else { return false }
+  return coveredEditor() && !incompleteAX
+}
+
+func stableNativeSurface() -> Bool {
+  guard let pin = coldPin, !pin.offSpace, controls(window).isEmpty else { return false }
+  // A keyed web area can arrive before its controls. Use fresh samples
+  // on this same root. A popup appearing during startup takes precedence.
+  var previous: AXUIElement?
+  return waitFor(3) {
+    guard validTarget(), coveredEditor(), controls(window).isEmpty,
+      !incompleteAX, let item = nativePairItem() else { return .refused }
+    guard nativeSurface(pin.editor) else { previous = nil; return .pending }
+    if let old = previous, CFEqual(item,old) { return .ready }
+    previous = item
+    return .pending
+  }
+}
+
 // Inspect only this editor, and keep notification text inside the private
 // pipe. An incomplete or ambiguous scan cannot supply a challenge.
 func notifications(_ editor: AXUIElement) -> Set<String>? {
@@ -617,16 +671,25 @@ func coldHealth() {
   let registration = registrationState()
   let available = nativePairItem() != nil
   var reason = context
+  let off = offSpaceState()
+  // Even a matching accessibility tree can be stale on another Space.
+  // Desktop may accept AXPress there without starting the plugin.
+  let missingTree = context == "tab-unavailable" || context == "editor-key-unavailable"
+  if off == true && (missingTree || context == nil) {
+    if registration != "ready" { reason = "bridge-registration-required" }
+    else if !available { reason = "menu-unavailable" }
+    else { reason = "editor-off-space" }
+  }
   var needsPopup = false
   if reason == nil {
     if registration != "ready" { reason = "bridge-registration-required" }
     else if !available { reason = "menu-unavailable" }
     else if let blocked = clearForPairing(settle: true) { reason = blocked }
-    // On the current Space, sendColdPair uses the editor's Main menu.
-    else if coldPin?.offSpace == false {
+    else if let pin = coldPin, !pin.offSpace {
       let popup = popupReadiness()
-      needsPopup = popup == .pending && !incompleteAX
-      if popup != .ready || incompleteAX { reason = "editor-not-ready" }
+      let native = popup == .pending && nativeSurface(pin.editor)
+      needsPopup = popup == .pending && !native && !incompleteAX
+      if (popup != .ready && !native) || incompleteAX { reason = "editor-not-ready" }
     }
   }
   var result: [String: Any] = ["ready": reason == nil, "inactive": background(),
@@ -634,8 +697,9 @@ func coldHealth() {
     "selected": reason == nil, "menuAvailable": available, "menuBusy": reason == "menu-busy",
     "documentKey": reason == nil ? "matching" : "unavailable",
     "backgroundPairing": true, "launchVerified": false,
-    "reportingRequired": (context == "tab-unavailable" || needsPopup) && attribute(root, reporting) as? Bool == false]
-  if let off = offSpaceState() { result["offSpace"] = off }
+    "reportingRequired": (reason == "tab-unavailable" || reason == "editor-key-unavailable" || needsPopup) &&
+      attribute(root, reporting) as? Bool == false]
+  if let off { result["offSpace"] = off }
   if let reason { result["reason"] = reason }
   guard let data = try? JSONSerialization.data(withJSONObject: result) else { fail("probe-failed") }
   emit("HEALTH " + String(decoding: data, as: UTF8.self))
@@ -646,6 +710,7 @@ func coldDispatch() -> String? {
 }
 func withColdReporting(_ perform: () -> String?) -> String? {
   let context = coldContext()
+  if context == nil && coldPin?.offSpace == true { return "editor-off-space" }
   // The editor can expose the correct URL and labels before its actions.
   // Use the same scoped reporting path. Never dispatch until prepare()
   // sees the collapsed, actionable popup twice in the pinned editor.
@@ -657,21 +722,31 @@ func withColdReporting(_ perform: () -> String?) -> String? {
       guard nativePairItem() != nil else { return reason }
       if let blocked = clearForPairing(settle: true) { return blocked }
     }
-    guard reason == "tab-unavailable" || needsPopup, !incompleteAX, background(), registered(),
-      let off = offSpaceState(), !off || command == "Pair", attribute(root, reporting) as? Bool == false,
-      pipeStatus() == 0 else { return reason }
-    // Never enable reporting to switch documents. Wait only for the exact
-    // editor that was already selected, and release reporting on every exit.
+    guard reason == "tab-unavailable" || reason == "editor-key-unavailable" || needsPopup,
+      !incompleteAX, background(), registered(), let off = offSpaceState(), pipeStatus() == 0 else { return reason }
+    // The Space can change after the last health sample. Return to passive
+    // observation before acquiring any temporary reporting or arming Pair.
+    if off { return "editor-off-space" }
+    guard attribute(root, reporting) as? Bool == false else { return reason }
+    // This stage runs after any routing. Bind only the selected editor,
+    // then release temporary reporting on every exit.
     let enabled = AXUIElementSetAttributeValue(root, reporting as CFString, kCFBooleanTrue) == .success
+    var refusal = enabled ? "editor-not-ready" : "reporting-unavailable"
     let ready = enabled && waitFor(12) {
-      guard registered(), !incompleteAX else { return .refused }
-      switch coldContext() {
-      case nil: return .ready
-      case "tab-unavailable", "editor-key-unavailable": return .pending
-      default: return .refused
+      guard registered(), !incompleteAX else { refusal = "desktop-context-lost"; return .refused }
+      guard let issue = coldContext() else {
+        if coldPin?.offSpace == true { refusal = "editor-off-space"; return .refused }
+        return .ready
       }
+      if issue == "tab-unavailable" || issue == "editor-key-unavailable" {
+        if offSpaceState() == true { refusal = "editor-off-space"; return .refused }
+        refusal = issue
+        return .pending
+      }
+      refusal = issue
+      return .refused
     }
-    let outcome = ready ? perform() : "editor-not-ready"
+    let outcome = ready ? perform() : refusal
     guard AXUIElementSetAttributeValue(root, reporting as CFString, kCFBooleanFalse) == .success,
       attribute(root, reporting) as? Bool == false else { return "reporting-restore-failed" }
     return outcome
@@ -681,12 +756,14 @@ func withColdReporting(_ perform: () -> String?) -> String? {
 func sendColdPair() -> String? {
   guard let item = nativePairItem() else { return "background-bridge-unavailable" }
   if let reason = clearForPairing(settle: true) { return reason }
-  // When the editor is visible use the established document menu, with
-  // the same key and editor pin throughout. Never fall back after dispatch.
-  if coldPin?.offSpace == false { return run(.selected) }
-  guard arm(), clearForPairing() == nil, let current = nativePairItem(), CFEqual(current, item),
+  guard let pin = coldPin else { return "editor-not-ready" }
+  guard !pin.offSpace else { return "editor-off-space" }
+  if !stableNativeSurface() { return run(.selected) }
+  guard arm(), clearForPairing() == nil, nativeSurface(pin.editor),
+    let current = nativePairItem(), CFEqual(current, item),
     registered(), validTarget(), canPress(current), !incompleteAX, pipeStatus() == 0
     else { return "pair-start-interrupted" }
+  guard coveredEditor(), !incompleteAX else { return "pair-start-interrupted" }
   // AX can report failure after delivering Pair. No automatic second press.
   guard performPress(current) else { return "dispatch-interrupted" }
   emit("SENT")
@@ -723,7 +800,7 @@ func watchSession() -> String? {
 }
 
 func dispatch() -> String? {
-  if request.backgroundKey != nil { return coldDispatch() }
+  if request.backgroundKey != nil { return routeToEditor(false) }
   let importing = command == "Import"
   let required = importing ? "missing" : "ready"
   if let issue = windowIssue() { return issue }
@@ -766,7 +843,7 @@ func withDesktopLock(_ perform: () -> String?) -> String? {
 // Require the same editor and two actionable popup observations on this
 // Space. Stop before any press, arming handshake, or plugin dispatch.
 func restartReadiness() -> String? {
-  guard command == "RestartHealth", let key = request.backgroundKey else { return "invalid-request" }
+  guard ["RestartHealth","RouteHealth"].contains(command), let key = request.backgroundKey else { return "invalid-request" }
   if let issue = windowIssue() { return issue }
   guard let elsewhere = offSpaceState() else { return "desktop-unconfirmed" }
   guard !elsewhere else { return "other-desktop" }
@@ -779,11 +856,16 @@ func restartReadiness() -> String? {
   let result = withColdReporting {
     guard coldPin?.offSpace == false else { return "inactive-target-required" }
     if let issue = clearForPairing() { return issue }
-    guard prepare(.selected), nativePairItem() != nil, !incompleteAX else { return "editor-not-ready" }
+    guard stableNativeSurface() || prepare(.selected), nativePairItem() != nil, !incompleteAX else { return "editor-not-ready" }
     return clearForPairing()
   }
   if let result { return result }
   guard attribute(root, reporting) as? Bool == initial else { return "reporting-restore-failed" }
+  // The temporary AX tree may vanish as soon as reporting is restored.
+  // RouteHealth has already verified the title, key, editor and popup twice.
+  // Pair independently proves all of them again before dispatch.
+  if command == "RouteHealth" && !initial && background() &&
+    !incompleteAX && coldPin?.offSpace == false && pipeStatus() == 0 { return nil }
   if let issue = coldContext() { return issue }
   guard !incompleteAX, coldPin?.offSpace == false, pipeStatus() == 0 else { return "desktop-context-lost" }
   return nil
@@ -1135,8 +1217,295 @@ func chooseManifest(_ sheet: AXUIElement, _ path: String, _ manifest: Data) -> S
   return nil
 }
 
+// A later snapshot cannot re-establish control after a routed window
+// became visible, even if the same application is still in front.
+var routeCoverageLost = false
+func coveredEditor() -> Bool {
+  if routeCoverageLost { return false }
+  let covered = checkCoverage()
+  if !covered && routeKind != "selected" { routeCoverageLost = true }
+  return covered
+}
+
+func checkCoverage() -> Bool {
+  CFRunLoopRunInMode(.defaultMode, 0, false)
+  guard !focus.lost, !app.isActive, !app.isHidden, !app.isTerminated,
+    ws.frontmostApplication?.processIdentifier == initial, initial != app.processIdentifier,
+    CFEqual(window, originalMain), let main = child(root, "AXMainWindow"), CFEqual(main, originalMain),
+    let focused = child(root, "AXFocusedWindow"), CFEqual(focused, main),
+    attribute(main,"AXMinimized") as? Bool == false,
+    let windows = attribute(root, "AXWindows") as? [AXUIElement], windows.count == 1,
+    CFEqual(windows[0], main), pickerSheets().isEmpty,
+    let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+      kCGNullWindowID) as? [[String: Any]] else { return false }
+  let screens = NSScreen.screens.compactMap { screen -> CGRect? in
+    guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 else { return nil }
+    return CGDisplayBounds(id)
+  }
+  guard screens.count == NSScreen.screens.count else { return false }
+  return windowCovered(rows, screens, editor: app.processIdentifier, caller: initial)
+}
+
+// AXWindows and the window server can report different inventories. A
+// covered accessory must never stand in for a visible main editor.
+func windowCovered(_ rows: [[String: Any]], _ screens: [CGRect], editor: pid_t, caller: pid_t) -> Bool {
+  var covers: [CGRect] = []
+  var found = false
+  for row in rows {
+    guard let owner = row[kCGWindowOwnerPID as String] as? Int32,
+      owner == editor || owner == caller else { continue }
+    guard let layer = row[kCGWindowLayer as String] as? Int else { return false }
+    guard layer == 0 else { continue }
+    guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+      let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), !rect.isEmpty else { return false }
+    if owner == editor {
+      let visible = screens.map { $0.intersection(rect) }.filter { !$0.isEmpty }
+      guard !found, !visible.isEmpty, visible.allSatisfy({ part in covers.contains { $0.contains(part) } })
+        else { return false }
+      found = true
+    } else if row[kCGWindowAlpha as String] as? Double == 1 {
+      covers.append(rect)
+    }
+  }
+  return found
+}
+
+struct RouteOrigin {
+  let tab: AXUIElement
+  let name: String
+  let key: String
+  let destination: AXUIElement?
+}
+
+func currentEditorKey() -> String? {
+  let keys = editorRoots(window).compactMap(editorKey)
+  return keys.count == 1 ? keys[0] : nil
+}
+
+func sameDestination(_ a: AXUIElement?, _ b: AXUIElement?) -> Bool {
+  if let left = a, let right = b { return CFEqual(left,right) }
+  return a == nil && b == nil
+}
+
+func routeOrigin() -> RouteOrigin? {
+  let all = tabs(window)
+  guard !originalTitle.isEmpty, originalTitle != target.title, title(window) == originalTitle,
+    let original = unique(all, { matches($0,originalTitle) }),
+    canPress(original), let group = tabGroup(original),
+    let current = unique(tabs(group), { attribute($0,"AXSelected") as? Bool == true }),
+    CFEqual(original,current),
+    let key = currentEditorKey(), key != request.backgroundKey, idleEditor(controls(window)),
+    nativePairItem() != nil, !incompleteAX else { return nil }
+  let destinations = all.filter { matches($0, target.title) }
+  guard destinations.count <= 1 else { return nil }
+  if let tab = destinations.first {
+    guard let other = tabGroup(tab), CFEqual(group,other), !CFEqual(original,tab),
+      attribute(tab,"AXSelected") as? Bool == false, canPress(tab) else { return nil }
+  }
+  return RouteOrigin(tab:original,name:originalTitle,key:key,destination:destinations.first)
+}
+
+// For an absent document use the running app's file URL handler without
+// activation. Never accept a URL, page, callback or node from the caller.
+func openFile(_ key: String) -> Bool {
+  guard key.lowercased() != "new", let url = URL(string:"figma://file/" + key),
+    let bundle = app.bundleURL, app.bundleIdentifier == "com.figma.Desktop",
+    coveredEditor(), pipeStatus() == 0 else { return false }
+  let config = NSWorkspace.OpenConfiguration()
+  config.activates = false
+  config.addsToRecentItems = false
+  config.createsNewApplicationInstance = false
+  config.promptsUserIfNeeded = false
+  var completed: Bool?
+  ws.open([url], withApplicationAt:bundle, configuration:config) { opened, error in
+    completed = error == nil && opened?.processIdentifier == app.processIdentifier
+  }
+  let deadline = uptime() + 5
+  while completed == nil && uptime() < deadline && coveredEditor() {
+    RunLoop.current.run(until:Date(timeIntervalSinceNow:0.05))
+  }
+  return completed == true
+}
+
+// Shell selection and the web area's file URL change asynchronously.
+// A stale checked radio button, a title alone or a single sample is not proof.
+func selectedEditorTab(_ name: String, _ key: String, _ expected: AXUIElement?) -> AXUIElement? {
+  guard coveredEditor(), title(window) == name,
+    let tab = unique(tabs(window), { matches($0,name) }),
+    expected.map({ CFEqual(tab,$0) }) ?? true, let group = tabGroup(tab),
+    let selected = unique(tabs(group), { attribute($0,"AXSelected") as? Bool == true }),
+    CFEqual(tab,selected), currentEditorKey() == key, !incompleteAX,
+    title(window) == name, coveredEditor(), !incompleteAX else { return nil }
+  return tab
+}
+
+// A pre-existing tab can have the requested title but a different key.
+// Pin the observed key for cleanup only. It must never authorize Pair.
+func confirmTab(_ name: String, _ key: String, _ origin: RouteOrigin, seconds: Double) -> String? {
+  let deadline = uptime() + seconds
+  var prior: AXUIElement?
+  var observed: String?
+  while uptime() < deadline && coveredEditor() {
+    let current = title(window)
+    if origin.destination != nil && current != name && current != originalTitle && !current.isEmpty { break }
+    if current == name, let actual = currentEditorKey(), actual != origin.key,
+       actual == key || origin.destination != nil,
+       let tab = selectedEditorTab(name,actual,origin.destination) {
+      if let observed, observed != actual { return nil }
+      observed = actual
+      if let prior, CFEqual(tab,prior) { return actual }
+      prior = tab
+    } else { prior = nil }
+    RunLoop.current.run(until:Date(timeIntervalSinceNow:0.10))
+  }
+  return nil
+}
+
+// A failed AX read invalidates the launch. Cleanup can still take fresh,
+// independent samples of the captured tabs. Never reuse the launch decision
+// or reset a lost focus/coverage check. No second press, even on AX failure.
+func restoreTab(_ origin: RouteOrigin, observed: String? = nil) -> Bool {
+  guard let key = observed ?? request.backgroundKey, key != origin.key,
+    key == request.backgroundKey || origin.destination != nil else { return false }
+  let launchIncomplete = incompleteAX
+  defer { incompleteAX = launchIncomplete || incompleteAX }
+  var deadline = uptime() + 6
+  var destination: AXUIElement?
+  var returned = false
+  var originSeen = false
+  var pressed = false
+  while uptime() < deadline {
+    incompleteAX = false
+    guard coveredEditor() else { return false }
+    let name = title(window)
+    if name == origin.name {
+      originSeen = true
+      destination = nil
+      if selectedEditorTab(origin.name,origin.key,origin.tab) != nil {
+        if returned { return true }
+        returned = true
+      } else { returned = false }
+    } else {
+      if originSeen { return false }
+      guard origin.destination == nil || name == target.title || name.isEmpty else { return false }
+      if !pressed && !name.isEmpty, let current = selectedEditorTab(name,key,origin.destination),
+         let old = unique(tabs(window), { matches($0,origin.name) }), CFEqual(old,origin.tab),
+         let group = tabGroup(current), let originalGroup = tabGroup(old), CFEqual(group,originalGroup),
+         attribute(old,"AXSelected") as? Bool == false, canPress(old), !incompleteAX {
+        if let previous = destination, CFEqual(current,previous) {
+          guard title(window) == name, currentEditorKey() == key, coveredEditor(), !incompleteAX else { return false }
+          pressed = true
+          _ = performPress(old)
+          emit("RESTORE requested")
+          deadline = uptime() + 8
+        }
+        destination = current
+      } else { destination = nil }
+    }
+    RunLoop.current.run(until:Date(timeIntervalSinceNow:0.10))
+  }
+  return false
+}
+
+// After a tab change the shell may already show the new URL while the
+// previous web area is being replaced. Do not pin a provisional editor.
+// Wait for the same keyed root and the same launch path twice before arming.
+func routedEditor(_ key: String) -> String? {
+  var seen: AXUIElement?
+  var native = false
+  var reason = "route-editor-unavailable"
+  let stable = waitFor(20) {
+    guard coveredEditor(), !incompleteAX else { return .refused }
+    let roots = editorRoots(window).filter { editorKey($0) != nil }
+    guard roots.count == 1, let current = roots.first, editorKey(current) == key else {
+      seen = nil
+      reason = "route-target-unconfirmed"
+      return .pending
+    }
+    let state = popupReadiness()
+    let candidate = state == .pending && nativeSurface(current)
+    guard state == .ready || candidate else {
+      seen = nil
+      reason = "route-editor-unavailable"
+      return state
+    }
+    if let prior = seen, CFEqual(prior,current), native == candidate { return .ready }
+    seen = current
+    native = candidate
+    return .pending
+  }
+  guard stable, let prior = seen else { return reason }
+  guard coldContext() == nil, let pin = coldPin, CFEqual(prior,pin.editor),
+    pin.offSpace == false, coveredEditor() else { return "route-target-unconfirmed" }
+  return nil
+}
+
+func routeToEditor(_ probe: Bool) -> String? {
+  guard let key = request.backgroundKey else { return "invalid-request" }
+  if let issue = windowIssue() { return issue }
+  if originalTitle == target.title {
+    return probe ? restartReadiness() : coldDispatch()
+  }
+  guard registered() else { return "background-bridge-unavailable" }
+  guard !incompleteAX else { return "accessibility-incomplete" }
+  guard coveredEditor() else {
+    if let issue = windowIssue() { return issue }
+    if incompleteAX { return "accessibility-incomplete" }
+    return offSpaceState() == true ? "other-desktop" : "route-view-busy"
+  }
+  guard idleEditor(controls(window)) else { return "menu-busy" }
+  guard let prior = attribute(root,reporting) as? Bool else { return "reporting-unknown" }
+  guard !incompleteAX else { return "accessibility-incomplete" }
+  func perform() -> String? {
+    var origin: RouteOrigin?
+    let found = waitFor(8) {
+      guard coveredEditor(), !incompleteAX else { return .refused }
+      origin = routeOrigin()
+      return origin == nil ? .pending : .ready
+    }
+    guard found, let old = origin, let current = routeOrigin(), CFEqual(old.tab,current.tab),
+      current.key == old.key, sameDestination(current.destination,old.destination), !incompleteAX,
+      pipeStatus() == 0, coveredEditor() else { return "route-unavailable" }
+    guard old.destination != nil || key.lowercased() != "new" else { return "route-unavailable" }
+    routeKind = old.destination == nil ? "open" : "tab"
+    if probe { return nil }
+    // AXPress on a verified tab only. Never set AXValue or AXSelected.
+    let issued = old.destination.map(performPress) ?? openFile(key)
+    let arrived = confirmTab(target.title,key,old,seconds:old.destination == nil ? 23 : 8)
+    var outcome: String? = "route-target-unconfirmed"
+    if issued && arrived == key {
+      originalTitle = target.title
+      if let issue = routedEditor(key) { outcome = issue }
+      else {
+        emit("ROUTED " + routeKind)
+        outcome = coldDispatch()
+      }
+    }
+    // EOF is the normal reader/author release. Confirm restoration even
+    // then, before accepting a successful launch or authorizing a write.
+    emit("RESTORE checking")
+    let invalid = incompleteAX
+    guard restoreTab(old, observed:arrived) else { return "route-restore-unconfirmed" }
+    emit("RESTORE confirmed")
+    originalTitle = old.name
+    return invalid ? "desktop-context-lost" : outcome
+  }
+  // A cleanup failure takes precedence over a retriable pre-dispatch refusal.
+  let enabled = prior || AXUIElementSetAttributeValue(root, reporting as CFString, kCFBooleanTrue) == .success
+  let outcome = enabled ? perform() : "reporting-unavailable"
+  let restored = prior || AXUIElementSetAttributeValue(root, reporting as CFString, kCFBooleanFalse) == .success
+  guard restored, attribute(root,reporting) as? Bool == prior else { return "reporting-restore-failed" }
+  return outcome
+}
+
+
 if command == "Health" {
   if request.backgroundKey != nil { coldHealth() } else { health() }
+} else if command == "RouteHealth" {
+  if let issue = withDesktopLock({routeToEditor(true)}) { fail(issue) }
+  let result: [String:Any] = ["ready":true,"route":routeKind,"inactive":true,"registered":true,"launchVerified":false]
+  guard let data = try? JSONSerialization.data(withJSONObject:result) else { fail("probe-failed") }
+  emit("HEALTH " + String(decoding:data,as:UTF8.self))
 } else if command == "RestartHealth" {
   if let issue = withDesktopLock(restartReadiness) { fail(issue) }
   let result: [String: Any] = ["ready": true, "inactive": true, "accessibility": true,

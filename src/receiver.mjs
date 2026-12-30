@@ -12,11 +12,11 @@ const signals = ['matching', 'unavailable', 'unverified', 'mismatch']
 
 // One listener is also the exclusive lock on the development registration.
 // The body of a message is read only after the per-launch ticket checks out.
-export async function listen(handler, number = port) {
+export async function listen(handler, number = port, maxConnections = 12) {
   // Browser sessions exchange the same fixed envelopes entirely in memory.
   if (typeof number === 'function') return number(handler)
   const server = createServer({ requestTimeout: 30000, headersTimeout: 5000 }, handler)
-  server.maxConnections = 12
+  server.maxConnections = maxConnections
   server.listen(number, '127.0.0.1')
   try { await once(server, 'listening') } catch (e) {
     if (e.code === 'EADDRINUSE') throw new Error('bridge-busy')
@@ -142,11 +142,14 @@ export async function receiver({ paths, job, number, onFailure, maxReads = 4 }) 
   }, number)
 
   return {
+    park:server.park,
+    released() { server.released?.() },
     arm(signal) {
       check(phase === 'idle' && signals.includes(signal) && signal !== 'mismatch', 'unsafe-desktop-signal')
       check(job.target.fileKey && !pair ? signal !== 'unverified' : signal !== 'matching', 'invalid-desktop-signal')
       desktopKey = signal
-      reset = stage(paths, { url: server.url, proof, ticket, target: job.target, desktopKey,
+      reset = server.arm ? server.arm({ticket,proof,title:job.target.title,fileKey:job.target.fileKey,
+        desktopKey,persistent:!!job.persistent,maxReads}).reset : stage(paths, { url: server.url, proof, ticket, target: job.target, desktopKey,
         command: pair ? 'pair' : 'read', probe: job.action === 'probe',
         ...(job.persistent ? { persistent: true, maxReads } : {}) })
       phase = 'armed'
@@ -159,6 +162,7 @@ export async function receiver({ paths, job, number, onFailure, maxReads = 4 }) 
       await wait(waiting.promise, timeout)
       return { desktopKey, pluginKey, binding }
     },
+    settleRenewal(signal) { return channel.settleRenewal(signal) },
     status() { return channel.status() },
     reconnect() { return channel.reconnect() },
     async read(request, supplied, until = Infinity) {
@@ -182,7 +186,7 @@ export async function receiver({ paths, job, number, onFailure, maxReads = 4 }) 
       return { result, binding, id: inflight.id }
     },
     fail,
-    async close() {
+    async close(releaseDesktop) {
       try {
         if (phase === 'attached') await channel.ready(2000)
         if (phase === 'waiting' || phase === 'attached') {
@@ -195,7 +199,8 @@ export async function receiver({ paths, job, number, onFailure, maxReads = 4 }) 
         channel?.close()
         phase = 'closed'
         // Rewriting an active development plugin can make Desktop unload it.
-        try { reset() } finally { await server.close() }
+        try { await releaseDesktop?.() }
+        finally { try { reset() } finally { await server.close() } }
       }
     }
   }

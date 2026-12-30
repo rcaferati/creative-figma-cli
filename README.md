@@ -6,7 +6,7 @@
 
 **A command-line tool for AI agents to design, iterate and deliver editable Figma artwork.**
 
-**Version 0.2.1 includes [CAPE Render 0.1.1](https://github.com/rcaferati/cape-render).** Write a drawing in JavaScript, see the image and try another idea with Figma closed. Choose a direction and use the same recipe to create native layers in Figma. The CLI independently verifies every write.
+**Version 0.2.2 includes [CAPE Render 0.1.1](https://github.com/rcaferati/cape-render).** Write a drawing in JavaScript, see the image and try another idea with Figma closed. Choose a direction and use the same recipe to create native layers in Figma. The CLI independently verifies every write.
 
 [**The CAPE Principle**](#why-cape) · Creative Agency, Predictable Execution
 
@@ -230,7 +230,7 @@ Run `creative-figma preview --recipe last-light` to compare two posters that sha
 
 ---
 
-[Changes in 0.2.1](CHANGELOG.md) · [First session](docs/first-session.md) · [Prints and limits](docs/cape.md) · [Desktop setup](docs/local.md) · [Chrome setup](docs/browser.md) · [Operation contract](docs/operations.md) · [Recovery](docs/recovery.md)
+[Changes in 0.2.2](CHANGELOG.md) · [First session](docs/first-session.md) · [Prints and limits](docs/cape.md) · [Desktop setup](docs/local.md) · [Chrome setup](docs/browser.md) · [Operation contract](docs/operations.md) · [Recovery](docs/recovery.md)
 
 To uninstall the command, run `npm uninstall -g creative-figma`. This leaves the local journal, browser profile and Desktop plugin registration in place.
 

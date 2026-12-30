@@ -78,6 +78,7 @@ async function install(t) {
         }
       }
     })
+    state.document.fileKey = key
     state.document.root.children.push(draft)
     const desktop = await state.launch(options)
     if (!options.backgroundKey) return desktop

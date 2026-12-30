@@ -25,8 +25,8 @@ const sourceFile = new URL('background.swift', import.meta.url)
 // distinguish a missing SDK from a timed-out compiler without exposing them.
 const diagnostic = (code, message = code) => Object.assign(new Error(message), { code })
 
-async function toolchain() {
-  const locate = async (...args) => (await exec('/usr/bin/xcrun', args, { timeout: 10000 })).stdout.trim()
+async function toolchain(signal) {
+  const locate = async (...args) => (await exec('/usr/bin/xcrun', args, { signal, timeout: 10000 })).stdout.trim()
   const [compiler, sdk] = await Promise.all([
     locate('--find', 'swiftc'),
     locate('--sdk', 'macosx', '--show-sdk-path')
@@ -50,12 +50,18 @@ export async function compiledHelper({
   source = sourceFile,
   cache = join(tmpdir(), 'creative-figma-swift-' + process.getuid()),
   resolveToolchain = toolchain,
-  compile = exec
+  compile = exec,
+  signal
 } = {}) {
+  signal?.throwIfAborted()
   const bytes = readFileSync(source)
   let tools
-  try { tools = await resolveToolchain() }
-  catch { throw diagnostic('swift-toolchain-unavailable') }
+  try { tools = await resolveToolchain(signal) }
+  catch {
+    signal?.throwIfAborted()
+    throw diagnostic('swift-toolchain-unavailable')
+  }
+  signal?.throwIfAborted()
   const { compiler, sdk, version } = tools
   const key = digest(JSON.stringify(['v1', digest(bytes), compiler, sdk, version]))
   const index = join(cache, key + '.sha256')
@@ -82,10 +88,12 @@ export async function compiledHelper({
       try {
         await compile(compiler, [
           '-sdk', sdk, '-module-cache-path', join(cache, 'modules'), input, '-o', output
-        ], { timeout: 180000 })
+        ], { signal, timeout: 180000 })
       } catch (error) {
+        signal?.throwIfAborted()
         throw diagnostic(error?.killed || error?.code === 'ETIMEDOUT' ? 'swift-build-timeout' : 'swift-build-failed')
       }
+      signal?.throwIfAborted()
       chmodSync(output, 0o700)
       hash = digest(readFileSync(output))
       // Publish the complete executable before its digest. Concurrent builds

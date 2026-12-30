@@ -15,7 +15,7 @@ test('native import uses the verified picker once, with safe failure and alias c
   const swift = readFileSync(new URL('../desktop/background.swift', import.meta.url), 'utf8')
   // Run the actual menu, picker, alias and file checks against string IDs.
   // The compiler never sees the app, real home lookup or AX action APIs.
-  const picker = swift.slice(swift.indexOf('func importBridge()'), swift.indexOf('if command == "Health"'))
+  const picker = swift.slice(swift.indexOf('func importBridge()'), swift.indexOf('func coveredEditor()'))
     .replace(/func pickerHome\(\) -> URL\? \{[\s\S]*?\n\}/, 'func pickerHome() -> URL? { home }')
     .replaceAll('AXUIElementSetAttributeValue(', 'fixtureSelect(')
     .replaceAll('AXUIElementPerformAction(', 'fixtureAction(')

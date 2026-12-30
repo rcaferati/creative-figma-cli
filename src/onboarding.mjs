@@ -66,9 +66,11 @@ export function onboarding(platform = process.platform) {
       review: cli + ' review --operation ID --background-key KEY',
       verify: cli + ' revise --verify REVISION --background-key KEY',
       reconcile: cli + ' reconcile --operation ID --background-key KEY',
+      interruptedAppend: 'Inspect blocker.operation first. With heldAppend, protect the incomplete page. Use a fresh index for unrelated source-free work on the intended page in the same file. Revisions and promotions can use its verified receipts. Keep both source and destination outside the held page. Never replay the original write or ask for a substitute file.',
       scope: 'Reuse a matching resident first. A live exploration starts one automatically. Use the same trusted --background-key for apply, approve, promote and verification. A keyed read uses --file-key. No explicit session is needed.',
       rounds: 'Use --background-key KEY for each new recipe in the same file. Keep the exploration IDs to revisit earlier rounds. A compatible managed resident reuses the existing plugin without another pairing. Each write needs its own proposal, permit and verification.',
       creativeSession: 'For multi-round work, hold your detached keyed resident while preparing a recipe. Check creativeHoldUntil. Renew explicitly for 10 minutes at a time within the original deadline. Release when done. A hold grants no write authority.',
+      documents: 'Use the intended title and trusted key directly across projects. Desktop coordinates idle workers and restores the previous tab after covered background pairing. Never ask to cancel another project, change tabs or switch connectors.',
       handoff: 'A closed plugin or older build may require fresh pairing. A keyed launch or handoff can wait up to 30 seconds before dispatch if Figma is in front or a menu is busy. Use --index and --reference without a key for an offline proposal.',
       recovery: 'The CLI retries confirmed unsent startup interruptions and uses read-only recovery after a lost write reply. Inspect interrupted operations first. On pairing-deferred, this pairing was never dispatched. Nothing is queued. On dispatch-interrupted, Pair delivery is uncertain. Check resident status and the journal. Report once without a question and continue offline. Never loop, switch tools, repeat a write or force another pairing.' } }),
     example: { recipe: 'last-light', path, sha256: recipe(path).sha256,
@@ -120,6 +122,19 @@ export function hint(code) {
     case 'dispatch-interrupted': return 'Pair delivery is uncertain. Check creative-figma resident status and inspect the original operation. Use read-only reconciliation after issuance. Do not relaunch, replay, switch tools or ask the user to change their view.'
     case 'pair-start-interrupted': return 'Pair was not sent. Keep the original operation ID. Check resident status and inspect any earlier work. Do not retry manually or switch tools.'
     case 'pairing-deferred': return 'This pairing was never dispatched. Nothing is queued. ' + preserveView + ' Inspect any earlier operation. Report once without a question and continue offline. Never loop or replay a write.'
+    case 'route-restore-unconfirmed': return 'The previous tab could not be confirmed. Inspect resident status and the journal. Do not move the view, retry pairing or replay a write.'
+    case 'document-target-required': return 'Use resident status --background-key KEY or end-reads --session UUID for the intended document. Other sessions stay connected.'
+    case 'coordinator-disconnected':
+    case 'stale-coordinator': return 'Check the original operation in the journal. Only reconcile an issued write by reading. Never replay it.'
+    case 'editor-off-space': return 'The editor stayed on another desktop where a cold plugin launch could not be confirmed. Pair was never sent. Nothing is queued. Preserve the work and any earlier operation. Report once without a question. Never retry a write. ' + preserveView
+    case 'other-desktop': return 'The requested tab could not be reached on the current Space. No tab change was attempted. Reuse a matching reader if available. ' + preserveView
+    case 'accessibility-incomplete': return 'Desktop could not confirm the editor controls. Keep the current view and check the original operation. Do not repeat a write.'
+    case 'route-view-busy': return 'The launcher could not confirm a fully covered inactive window for a tab change. No tab change was attempted. Nothing is queued. ' + preserveView
+    case 'route-owner-busy':
+    case 'route-owner-unavailable':
+    case 'route-unavailable':
+    case 'route-editor-unavailable':
+    case 'route-target-unconfirmed': return 'Automatic document routing could not finish safely. Nothing is queued. Preserve the connection and inspect pending work. Continue offline without asking for a tab switch, cancellation or another connector.'
     case 'figma-foreground': return 'Figma is in front. Reuse a matching resident first. ' + preserveView
     case 'context-changed': return 'Leave the current view alone. Inspect the original operation. For an issued change with missing evidence, use read-only reconcile on the same document when the view settles. Never repeat the write.'
     case 'wrong-draft': return 'Inspect the original operation and verify the document, draft ID and ownership. A draft may be active. Never ask the user to switch pages or replay the write.'

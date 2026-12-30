@@ -19,11 +19,11 @@ import { comparisonHTML } from './layout-report.mjs'
 import { assertDecodable } from './pixel-diff.mjs'
 import { nonExecution, resolveUnused } from './non-execution.mjs'
 
-function reviewed(root, from, name) {
+function reviewed(root, from, name, resolvePaths = ready) {
   check(typeof name === 'string', 'invalid-review')
-  if (name.startsWith('review-')) return baseline(root, from, name)
+  if (name.startsWith('review-')) return baseline(root, from, name, resolvePaths)
   check(name.startsWith('after-') && uuid(name.slice(6)), 'invalid-review')
-  const revision = loadRevision(root, from)
+  const revision = loadRevision(root, from, resolvePaths)
   const dir = privateDir(join(revision.dir, name))
   const receipt = read(join(dir, 'verified.json'))
   checkBinding(receipt.binding, revision.plan.binding)
@@ -41,7 +41,7 @@ function reviewed(root, from, name) {
   if (Array.isArray(revision.plan.edit)) {
     check(digest(comparisonHTML(revision.plan.edit, after.data, proof.comparisons)) === receipt.comparisonHash, 'invalid-review')
   }
-  const { ctx } = baseline(root, revision.plan.parentOperation, revision.plan.baseline)
+  const { ctx } = baseline(root, revision.plan.parentOperation, revision.plan.baseline, resolvePaths)
   checkBinding(revision.plan.binding, ctx.plan.binding)
   return { ctx, request: revision.request, data: after.data, pngs: after.pngs, reviewHash: hash(receipt) }
 }
@@ -140,9 +140,9 @@ function proposal(paths, operation) {
   return { plan, digest, dir }
 }
 
-function load(root, operation) {
-  const { plan, digest, dir } = proposal(ready(root), operation)
-  const base = reviewed(root, plan.from, plan.baseline)
+export function loadPromotion(root, operation, resolvePaths = ready) {
+  const { plan, digest, dir } = proposal(resolvePaths(root), operation)
+  const base = reviewed(root, plan.from, plan.baseline, resolvePaths)
   const { ctx, request } = base
   checkBinding(plan.binding, ctx.plan.binding)
   const dest = plan.destination
@@ -184,7 +184,7 @@ function prepare(ctx, result, persist = true) {
 }
 
 export async function preflightPromotion(root, operation, runtime) {
-  const ctx = load(root, operation)
+  const ctx = loadPromotion(root, operation)
   assertResolved(ctx)
   return preflightPrepared(ctx, runtime, prepare)
 }
@@ -234,7 +234,7 @@ async function observation(ctx, root, runtime, before, prior, acknowledged) {
 }
 
 export async function reconcile(root, operation, runtime, prior = viewportBaseline(inspect(root, operation))) {
-  const ctx = load(root, operation)
+  const ctx = loadPromotion(root, operation)
   check(existsSync(join(ctx.dir, 'issued.json')), 'promotion-not-issued')
   const resolved = { status: 'not-executed', action: 'promote', operation, execution: 'not-executed',
     replayed: false, next: 'This permit is spent. To promote the master, prepare a new proposal from a fresh review.' }
@@ -288,8 +288,8 @@ export async function reconcile(root, operation, runtime, prior = viewportBaseli
 }
 
 export async function applyPromotion(root, operation, grant, runtime) {
-  const ctx = load(root, operation)
-  return writeAttempt(ctx, grant, () => load(root, operation), async permission => {
+  const ctx = loadPromotion(root, operation)
+  return writeAttempt(ctx, grant, () => loadPromotion(root, operation), async permission => {
     assertResolved(ctx)
     await dispatch(ctx, { ...runtime, grant: permission, request: ctx.request, source: undefined,
       prepare: (result, persist) => prepare(ctx, result, persist) })

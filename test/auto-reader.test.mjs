@@ -134,3 +134,27 @@ test('a mismatched plugin key blocks cold pairing before any content is read', a
   await assert.rejects(cli(...read), /document-mismatch|plugin-context-mismatch/)
   assert.equal(driver.endpoints.includes('/result'), false)
 })
+
+test('an automatic reader yields across projects only after probing and rechecking the same idle epoch',async t => {
+  const {root,driver,cli} = fixture(t)
+  const first = await cli(...read)
+  const route = (title = 'Other project', key = 'OtherKey') => run(
+    parse(['read','--title',title,'--file-key',key]),{root,driver,launch:async () => ({cold:true})})
+  const health = {ready:true,route:'open',inactive:true,registered:true,launchVerified:false}
+  driver.routeHealth = async () => health
+  const other = await cli('health','--title','Other project','--background-key','OtherKey')
+  assert.equal(other.desktop.reason,'another-document')
+  assert.equal(other.userActionRequired,false)
+  await assert.rejects(route('Last Light'), /reader-target-mismatch/)
+  await assert.rejects(route('Renamed','SampleKey'), /reader-target-mismatch/)
+  driver.routeHealth = async () => ({ready:false,reason:'route-view-busy'})
+  await assert.rejects(route(),/route-view-busy/)
+  driver.routeHealth = async () => {
+    assert.equal((await cli(...read)).session,first.session)
+    return health
+  }
+  await assert.rejects(route(),/reader-busy/)
+  driver.routeHealth = async () => health
+  assert.deepEqual(await route(),{cold:true})
+  assert.equal((await cli('end-reads')).ended,false)
+})

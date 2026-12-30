@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util'
 import { createInterface } from 'node:readline'
 import { backgroundBinding, check, sourceRequest } from './commands.mjs'
 import { home } from './local.mjs'
+import { desktopTitle } from './desktop-home.mjs'
 import { browserHome } from './browser-home.mjs'
 import { browserRequest } from './browser-client.mjs'
 import { dispatch } from './one-shot.mjs'
@@ -31,8 +32,8 @@ export async function apply(root, operation, recipePath, grant, runtime) {
   return writeAttempt(ctx, grant, () => {
     check(recipe(recipePath).sha256 === sha256, 'recipe-changed')
     return loadPlan(root, operation)
-  }, async permission => {
-    await dispatch(ctx, { ...runtime, grant: permission, source })
+  }, async (permission, startAppend) => {
+    await dispatch(ctx, { ...runtime, grant: permission, source, startAppend })
     return review(root, operation, runtime)
   }, runtime)
 }
@@ -74,6 +75,8 @@ export async function prepareExplore(root, values, runtime, checked) {
   const input = { title, page, ...(appendTo !== undefined && { appendTo }), options, recipe: resolveRecipe(values.recipe), ...(values.derive && { derive: true }) }
   validateExplore(input)
   if (explicit) return preview(root, { ...input, index, reference })
+  if (process.platform === 'darwin' && runtime.driver === desktop && runtime.backgroundKey && !browserHome(root))
+    input.title = desktopTitle(title, runtime.backgroundKey)
 
   // Rendering is local and precedes any editor connection. Only an explicit
   // write command may submit a proposal. Never render again during recovery.
